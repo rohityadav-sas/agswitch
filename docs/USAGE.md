@@ -73,6 +73,20 @@ ag list --json         # refresh first, then JSON
 ag status --json       # active account + language server details
 ```
 
+## Updating
+
+```bash
+ag update --check   # report current and latest versions
+ag update           # download, verify, and replace the running binary
+ag update --force   # reinstall the current release
+```
+
+`ag update` downloads the single `ag-linux-x86_64` or
+`ag-windows-x86_64.exe` asset, verifies it against `SHA256SUMS`, and atomically
+replaces the executable. Accounts, config, and quota history are left alone. It
+refuses corrupt downloads and fails cleanly when the install directory is not
+writable.
+
 ## Global flags
 
 | Flag | Meaning |

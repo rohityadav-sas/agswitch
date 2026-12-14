@@ -43,6 +43,13 @@ Release assets are single binaries: `ag-linux-x86_64`,
 `ag-windows-x86_64.exe`, and `SHA256SUMS`. Official Linux builds are x86_64
 only; build from source for ARM64.
 
+Update an existing install in place:
+
+```sh
+ag update          # download, verify, and replace the running binary
+ag update --check  # only report whether a newer release exists
+```
+
 ### Build from source
 
 ```bash
@@ -95,6 +102,9 @@ ag rm 2
 # Live table, refreshed every minute:
 ag -w
 
+# Update ag itself:
+ag update --check
+
 # Refresh the app window without switching (if the label looks stale):
 ag reload
 ```
@@ -124,6 +134,7 @@ restarting only the language server, and finally the whole app.
 | `ag rename <account> <name>` | Set a custom name |
 | `ag monitor [--interval 5m] [--once]` | Poll quotas, record history, notify |
 | `ag log [--account X] [--since 7d]` | Quota history |
+| `ag update [--check] [--force]` | Update ag in place from GitHub Releases |
 | `ag doctor` | Diagnose keyring, tokens, OAuth, LS, and APIs |
 | `ag logout` | Sign out of the active keyring slot |
 | `ag help` | Full command list |
@@ -189,6 +200,19 @@ If a fast switch cannot be verified, `ag` falls back to a language-server
 restart (about 3–5 seconds), and then to a full app restart if the language
 server will not come back. Every switch saves the previous credential in the
 encrypted vault first; a failed verification restores it from there.
+
+## Releasing
+
+`Cargo.toml` is the single source of truth for the version. To publish a release:
+
+1. Bump `version` in `Cargo.toml`.
+2. Add a matching section at the top of `CHANGELOG.md`.
+3. Run `cargo check` so `Cargo.lock` picks up the new version.
+4. Push to `main`.
+
+CI verifies that `Cargo.toml`, `Cargo.lock`, and `CHANGELOG.md` agree, runs the
+tests, builds the single binaries, and creates `v<version>` with release notes
+taken from the changelog. Pushing a `v*` tag directly does the same.
 
 ## Documentation
 

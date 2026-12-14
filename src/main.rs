@@ -7,6 +7,7 @@ mod onboarding;
 mod quota;
 mod render;
 mod store;
+mod update;
 mod util;
 
 use anyhow::{Context, Result, bail};
@@ -29,7 +30,7 @@ use util::Styled;
     long_about = None,
     subcommand_precedence_over_arg = true,
     override_usage = "ag [OPTIONS] [ACCOUNT]\n       ag <COMMAND>",
-    after_help = "Examples:\n  ag              usage table\n  ag 1            switch to account 1\n  ag alice        switch by email prefix\n  ag add          add a Google account\n  ag login 4      refresh an expired session\n  ag rm 2         remove a saved account\n  ag -w           live table, refresh every 60s"
+    after_help = "Examples:\n  ag              usage table\n  ag 1            switch to account 1\n  ag alice        switch by email prefix\n  ag add          add a Google account\n  ag login 4      refresh an expired session\n  ag rm 2         remove a saved account\n  ag -w           live table, refresh every 60s\n  ag update       update ag in place"
 )]
 struct Cli {
     /// Account to switch to: number, saved name, email, or unique prefix
@@ -168,6 +169,16 @@ enum Command {
     },
     /// Diagnose setup
     Doctor,
+    /// Update ag to the latest release
+    #[command(alias = "upgrade")]
+    Update {
+        /// Only check for a newer release
+        #[arg(long)]
+        check: bool,
+        /// Reinstall even if the current version is latest
+        #[arg(long)]
+        force: bool,
+    },
     /// Sign out active slot
     Logout {
         #[arg(long, short = 'y')]
@@ -308,6 +319,7 @@ fn run_command(command: Command, cli: &Cli) -> Result<()> {
             limit,
         } => cmd_log(account.as_deref(), &since, limit, cli),
         Command::Doctor => cmd_doctor(cli),
+        Command::Update { check, force } => cmd_update(check, force, cli),
         Command::Logout { yes } => cmd_logout(yes, cli),
     }
 }
@@ -864,6 +876,29 @@ fn cmd_doctor(cli: &Cli) -> Result<()> {
         }))?;
     } else {
         render::print_doctor(&lines);
+    }
+    Ok(())
+}
+
+fn cmd_update(check: bool, force: bool, cli: &Cli) -> Result<()> {
+    let outcome = update::run(check, force)?;
+    if cli.json {
+        print_json(&outcome)?;
+    } else if outcome.updated {
+        println!(
+            "{} Updated ag {} -> {}",
+            "[ok]".green().bold(),
+            outcome.current.dimmed(),
+            outcome.latest.bold()
+        );
+    } else if outcome.update_available {
+        println!(
+            "ag {} is available (current {}). Run `ag update` to install.",
+            outcome.latest.bold(),
+            outcome.current.dimmed()
+        );
+    } else {
+        println!("ag {} is up to date.", outcome.current.bold());
     }
     Ok(())
 }

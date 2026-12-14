@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.1.0 - 2026-12-14
+
+### Added
+
+- `ag update` downloads the latest release, verifies its SHA-256 checksum, and
+  atomically replaces the running binary. `ag update --check` only reports
+  whether a newer version exists, and `--force` reinstalls the current release.
+- `ag upgrade` is an alias for `ag update`.
+
+### Changed
+
+- Releases are now created automatically when the `Cargo.toml` version changes
+  on `main`, or when a `v*` tag is pushed. The tag and release name are derived
+  from that single version value.
+- CI checks that `Cargo.toml`, `Cargo.lock`, `CHANGELOG.md`, and the release tag
+  all agree before building or publishing.
+- Release notes are rendered from the matching `CHANGELOG.md` section.
+- Installers use GitHub's `releases/latest/download` URL instead of the API,
+  retry failed downloads, and refuse to install without a valid `SHA256SUMS`
+  entry.
+- The Linux and Windows installers report the installed version and show whether
+  an existing install was updated.
+
 ## 1.0.1 - 2026-12-14
 
 Packaging release that matches the sdm release layout.

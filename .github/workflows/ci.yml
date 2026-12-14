@@ -1,14 +1,54 @@
-name: CI
+# Build and test on Linux and Windows. Pushing a new Cargo.toml version to main
+# creates the matching v<version> release automatically, as does pushing a v* tag.
+name: ci
 
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
 
 permissions:
   contents: read
 
 jobs:
+  version:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+      release: ${{ steps.check.outputs.release }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate version files
+        run: scripts/check-version.sh
+
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            tag="$GITHUB_REF_NAME"
+          else
+            tag="v$(scripts/version.sh)"
+          fi
+          scripts/check-version.sh "$tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          fi
+
   linux:
     name: Linux
     runs-on: ubuntu-latest
@@ -20,6 +60,9 @@ jobs:
           components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
+
+      - name: Version files
+        run: scripts/check-version.sh
 
       - name: Format
         run: cargo fmt --check
@@ -34,7 +77,60 @@ jobs:
         run: cargo build --locked --release
 
   windows:
-    name: Windows (compile smoke test)
+    name: Windows (x86_64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build
+        run: cargo build --locked --release
+
+      - name: Smoke test
+        run: .\target\release\ag.exe --version
+
+  build-linux:
+    name: Build Linux x86_64
+    needs: version
+    if: needs.version.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build
+        uses: houseabsolute/actions-rust-cross@v1
+        with:
+          command: build
+          target: x86_64-unknown-linux-gnu
+          args: --locked --release
+          # Use cross's older-glibc image so the release runs on distributions
+          # older than the current ubuntu-latest runner.
+          force-use-cross: true
+
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp target/x86_64-unknown-linux-gnu/release/ag dist/ag-linux-x86_64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ag-linux-x86_64
+          path: dist/*
+
+  build-windows:
+    name: Build Windows x86_64
+    needs: version
+    if: needs.version.outputs.release == 'true'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -46,5 +142,46 @@ jobs:
       - name: Build
         run: cargo build --locked --release
 
-      - name: Smoke test
-        run: .\target\release\ag.exe --version
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          Copy-Item target/release/ag.exe dist/ag-windows-x86_64.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ag-windows-x86_64
+          path: dist/*
+
+  release:
+    name: Publish release
+    needs: [version, linux, windows, build-linux, build-windows]
+    if: needs.version.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum ag-* > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          scripts/release-notes.sh "$TAG" > "$RUNNER_TEMP/release-notes.md"
+          gh release create "$TAG" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "$TAG" \
+            --notes-file "$RUNNER_TEMP/release-notes.md"

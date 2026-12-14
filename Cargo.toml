@@ -1,6 +1,6 @@
 [package]
 name = "agswitch"
-version = "1.0.1"
+version = "1.1.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Fast account switcher and usage dashboard for the Antigravity desktop app"
@@ -28,6 +28,7 @@ open = "5.4.5"
 rand = "0.9"
 reqwest = { version = "0.13", features = ["blocking", "form", "json"] }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
+self-replace = "1.5"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.11.3"
