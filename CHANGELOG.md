@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.1.1 - 2026-12-14
+
+### Changed
+
+- `ag update --force` reports a reinstall when the latest release is already
+  installed, instead of showing the same version on both sides of an arrow.
+- Release builds smoke-test the packaged Linux and Windows binaries before
+  uploading them.
+- The unwritable-directory error from `ag update` no longer has doubled
+  punctuation.
+
 ## 1.1.0 - 2026-12-14
 
 ### Added

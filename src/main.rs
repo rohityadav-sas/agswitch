@@ -884,6 +884,12 @@ fn cmd_update(check: bool, force: bool, cli: &Cli) -> Result<()> {
     let outcome = update::run(check, force)?;
     if cli.json {
         print_json(&outcome)?;
+    } else if outcome.updated && outcome.current == outcome.latest {
+        println!(
+            "{} Reinstalled ag {}",
+            "[ok]".green().bold(),
+            outcome.latest.bold()
+        );
     } else if outcome.updated {
         println!(
             "{} Updated ag {} -> {}",

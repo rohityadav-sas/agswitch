@@ -138,8 +138,8 @@ fn ensure_writable(exe: &Path) -> Result<()> {
     let probe = dir.join(format!(".ag-update-probe-{}", std::process::id()));
     File::create(&probe).with_context(|| {
         format!(
-            "cannot write to {}. Reinstall with install.sh, or run the update \
-             with enough permissions.",
+            "cannot write to {}; reinstall with install.sh or run the update \
+             with enough permissions",
             dir.display()
         )
     })?;

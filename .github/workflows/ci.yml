@@ -121,6 +121,7 @@ jobs:
           set -euo pipefail
           mkdir -p dist
           cp target/x86_64-unknown-linux-gnu/release/ag dist/ag-linux-x86_64
+          ./dist/ag-linux-x86_64 --version
 
       - uses: actions/upload-artifact@v4
         with:
@@ -147,6 +148,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Path dist -Force | Out-Null
           Copy-Item target/release/ag.exe dist/ag-windows-x86_64.exe
+          .\dist\ag-windows-x86_64.exe --version
 
       - uses: actions/upload-artifact@v4
         with:
