@@ -7,7 +7,6 @@
   <p>
     <a href="https://github.com/rohityadav-sas/agswitch/releases/latest"><img src="https://img.shields.io/github/v/release/rohityadav-sas/agswitch?style=for-the-badge&label=release&color=6366F1&logo=github&logoColor=white" alt="Latest release"></a>
     <img src="https://img.shields.io/badge/platform-Linux%20x86__64-0EA5E9?style=for-the-badge&logo=linux&logoColor=white" alt="Linux x86_64">
-    <img src="https://img.shields.io/badge/license-MIT-22C55E?style=for-the-badge&logo=opensourceinitiative&logoColor=white" alt="MIT license">
     <img src="https://img.shields.io/badge/keyring-secured-8B5CF6?style=for-the-badge&logo=gnome&logoColor=white" alt="System keyring secured">
     <img src="https://img.shields.io/badge/telemetry-none-EF4444?style=for-the-badge" alt="No telemetry">
   </p>
