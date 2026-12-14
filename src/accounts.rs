@@ -231,9 +231,10 @@ fn views_from(
             .map(|e| e.eq_ignore_ascii_case(&account.email))
             .unwrap_or(false);
         let active_cred = if is_active { active } else { None };
-        let token_expires_at = account
-            .credential()
-            .ok()
+        let credential = account.credential().ok();
+        let credential_invalid = credential.is_none();
+        let token_expires_at = credential
+            .as_ref()
             .and_then(|c| c.expires_at())
             .map(|d| d.timestamp())
             .or_else(|| {
@@ -242,9 +243,8 @@ fn views_from(
                     .map(|d| d.timestamp())
             })
             .or_else(|| cache.and_then(|c| c.token_expires_at));
-        let refresh_token_present = account
-            .credential()
-            .ok()
+        let refresh_token_present = credential
+            .as_ref()
             .and_then(|c| c.refresh_token().map(str::to_string))
             .is_some();
         out.push(AccountView {
@@ -261,8 +261,13 @@ fn views_from(
             models: cache.and_then(|c| c.models.clone()),
             credits: cache.and_then(|c| c.credits.clone()),
             fetched_at: cache.and_then(|c| c.fetched_at),
-            error: cache.and_then(|c| c.last_error.clone()),
-            reauth_required: cache.map(|c| c.reauth_required).unwrap_or(false),
+            error: if credential_invalid {
+                Some("saved credential is missing or invalid".into())
+            } else {
+                cache.and_then(|c| c.last_error.clone())
+            },
+            reauth_required: credential_invalid
+                || cache.map(|c| c.reauth_required).unwrap_or(false),
             token_expires_at,
             refresh_token_present,
             plan_name: cache.and_then(|c| c.plan_name.clone()),
@@ -1390,17 +1395,34 @@ pub fn doctor(config: &Config) -> Vec<DoctorLine> {
                     if cred.refresh_token().is_none() {
                         lines.push(DoctorLine::new(
                             DoctorLevel::Warn,
-                            format!("Vault: {}", account.display_label()),
+                            format!("Account: {}", account.display_label()),
                             "no refresh token; re-add this account",
                         ));
                     }
                 } else {
                     lines.push(DoctorLine::new(
                         DoctorLevel::Bad,
-                        format!("Vault: {}", account.display_label()),
+                        format!("Account: {}", account.display_label()),
                         "credential JSON is invalid",
                     ));
                 }
+            }
+            match store::index_backup_ok() {
+                Ok(true) => lines.push(DoctorLine::new(
+                    DoctorLevel::Good,
+                    "Account index backup",
+                    "in sync",
+                )),
+                Ok(false) => lines.push(DoctorLine::new(
+                    DoctorLevel::Warn,
+                    "Account index backup",
+                    "missing or stale; run `ag list` to refresh it",
+                )),
+                Err(e) => lines.push(DoctorLine::new(
+                    DoctorLevel::Warn,
+                    "Account index backup",
+                    e.to_string(),
+                )),
             }
         }
         Err(e) => lines.push(DoctorLine::new(
@@ -1772,6 +1794,34 @@ mod tests {
         );
         assert_eq!(email.as_deref(), Some("alice@home.example"));
         assert!(!mismatch);
+    }
+
+    #[test]
+    fn invalid_saved_credentials_surface_an_error() {
+        let vault = Vault {
+            version: 2,
+            accounts: vec![SavedAccount {
+                email: "alice@home.example".into(),
+                name: None,
+                label: "alice".into(),
+                credential: serde_json::json!({}),
+                added_at: String::new(),
+                last_used_at: None,
+                order: 0,
+            }],
+        };
+        let views = views_from(&vault, &State::default(), None, None);
+        assert_eq!(views.len(), 1);
+        assert!(
+            views[0]
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("credential"),
+            "{:?}",
+            views[0].error
+        );
+        assert!(views[0].reauth_required);
     }
 
     #[test]

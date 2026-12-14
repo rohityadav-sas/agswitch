@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.2.1 - 2026-12-14
+
+### Fixed
+
+- A saved account whose keyring credential is missing or unreadable is now
+  shown with a clear `ag login` warning instead of displaying stale cached
+  quota as if the account were healthy.
+- `ag doctor` reports whether the keyring metadata backup is in sync.
+- `ag update` allows slow-but-healthy downloads (15-minute cap) and retries a
+  failed download, instead of giving up after five minutes.
+
 ## 1.2.0 - 2026-12-14
 
 ### Changed

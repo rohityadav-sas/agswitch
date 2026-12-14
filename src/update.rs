@@ -64,9 +64,21 @@ fn http() -> Result<reqwest::blocking::Client> {
     reqwest::blocking::Client::builder()
         .user_agent(format!("ag/{CURRENT}"))
         .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(300))
+        .timeout(Duration::from_secs(60))
         .build()
         .context("building the update HTTP client")
+}
+
+fn download_http() -> Result<reqwest::blocking::Client> {
+    reqwest::blocking::Client::builder()
+        .user_agent(format!("ag/{CURRENT}"))
+        .connect_timeout(Duration::from_secs(15))
+        // A release is ~12 MB and some connections are slow but healthy; a
+        // five-minute cap failed real updates. `download` retries a stalled
+        // attempt.
+        .timeout(Duration::from_secs(900))
+        .build()
+        .context("building the download HTTP client")
 }
 
 fn latest_tag(client: &reqwest::blocking::Client) -> Result<String> {
@@ -148,7 +160,7 @@ fn ensure_writable(exe: &Path) -> Result<()> {
     Ok(())
 }
 
-fn download(client: &reqwest::blocking::Client, url: &str, path: &Path) -> Result<()> {
+fn download_once(client: &reqwest::blocking::Client, url: &str, path: &Path) -> Result<()> {
     let mut response = client
         .get(url)
         .send()
@@ -160,6 +172,23 @@ fn download(client: &reqwest::blocking::Client, url: &str, path: &Path) -> Resul
         .with_context(|| format!("writing {}", path.display()))?;
     file.flush()?;
     Ok(())
+}
+
+fn download(client: &reqwest::blocking::Client, url: &str, path: &Path) -> Result<()> {
+    let mut last = None;
+    for attempt in 0..3 {
+        match download_once(client, url, path) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                last = Some(error);
+                let _ = fs::remove_file(path);
+                if attempt < 2 {
+                    std::thread::sleep(Duration::from_secs(2));
+                }
+            }
+        }
+    }
+    Err(last.expect("download attempted at least once"))
 }
 
 /// Check for or install the latest release. `check_only` stops after reporting,
@@ -194,7 +223,8 @@ pub fn run(check_only: bool, force: bool) -> Result<UpdateOutcome> {
     let result = (|| -> Result<()> {
         let base = format!("https://github.com/{GITHUB_REPO}/releases/download/{tag}");
         eprintln!("Downloading ag v{latest}...");
-        download(&client, &format!("{base}/{asset}"), &temp)?;
+        let download_client = download_http()?;
+        download(&download_client, &format!("{base}/{asset}"), &temp)?;
 
         let sums = client
             .get(format!("{base}/SHA256SUMS"))

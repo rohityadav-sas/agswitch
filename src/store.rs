@@ -143,6 +143,15 @@ fn read_index_backup() -> Result<Option<VaultIndex>> {
     }
 }
 
+/// Whether the metadata backup matches the on-disk index. An absent local
+/// index (fresh install) counts as in sync.
+pub fn index_backup_ok() -> Result<bool> {
+    let Some(index) = read_index()? else {
+        return Ok(true);
+    };
+    Ok(read_index_backup()?.as_ref() == Some(&index))
+}
+
 fn write_index_backup(index: &VaultIndex) -> Result<()> {
     let e = entry(VAULT_SERVICE, INDEX_USER)?;
     e.set_password(&serde_json::to_string(index)?)
