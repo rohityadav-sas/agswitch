@@ -87,6 +87,20 @@ ag update --force   # reinstall the current release
 quota history are left alone. It refuses corrupt downloads and fails cleanly
 when the install directory is not writable.
 
+## Uninstalling
+
+```bash
+ag uninstall              # confirm, then remove the CLI and its saved data
+ag uninstall --yes        # skip the confirmation prompt
+ag uninstall --keep-data  # remove the CLI but keep accounts and history
+```
+
+`ag uninstall` removes the running executable and the `agswitch` alias, saved
+account credentials from the system keyring, and the `agswitch` config, cache,
+and data directories. It leaves Antigravity's active credential in the keyring
+untouched, so the desktop app stays signed in. Stop any running `ag monitor` or
+`ag -w` session before uninstalling.
+
 ## Global flags
 
 | Flag | Meaning |

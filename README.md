@@ -56,7 +56,7 @@ curl -fsSL https://raw.githubusercontent.com/rohityadav-sas/agswitch/main/instal
 
 Then run `ag` to see your accounts. You’ll need the **Antigravity desktop app** (the Hub app, not the IDE) and a running **system keyring** such as GNOME Keyring.
 
-Update anytime with `ag update`.
+Update anytime with `ag update`, or uninstall with `ag uninstall`.
 
 ## ⚡ Quick start
 

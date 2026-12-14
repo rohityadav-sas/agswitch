@@ -7,6 +7,7 @@ mod onboarding;
 mod quota;
 mod render;
 mod store;
+mod uninstall;
 mod update;
 mod util;
 
@@ -30,7 +31,7 @@ use util::Styled;
     long_about = None,
     subcommand_precedence_over_arg = true,
     override_usage = "ag [OPTIONS] [ACCOUNT]\n       ag <COMMAND>",
-    after_help = "Examples:\n  ag              usage table\n  ag 1            switch to account 1\n  ag alice        switch by email prefix\n  ag add          add a Google account\n  ag login 4      refresh an expired session\n  ag rm 2         remove a saved account\n  ag -w           live table, refresh every 60s\n  ag update       update ag in place"
+    after_help = "Examples:\n  ag              usage table\n  ag 1            switch to account 1\n  ag alice        switch by email prefix\n  ag add          add a Google account\n  ag login 4      refresh an expired session\n  ag rm 2         remove a saved account\n  ag -w           live table, refresh every 60s\n  ag update       update ag in place\n  ag uninstall    remove ag and its saved data"
 )]
 struct Cli {
     /// Account to switch to: number, saved name, email, or unique prefix
@@ -184,6 +185,15 @@ enum Command {
         #[arg(long, short = 'y')]
         yes: bool,
     },
+    /// Remove ag and its saved data
+    Uninstall {
+        /// Skip the confirmation prompt
+        #[arg(long, short = 'y')]
+        yes: bool,
+        /// Keep saved accounts, config, and history
+        #[arg(long = "keep-data")]
+        keep_data: bool,
+    },
 }
 
 fn main() {
@@ -331,6 +341,7 @@ fn run_command(command: Command, cli: &Cli) -> Result<()> {
         Command::Doctor => cmd_doctor(cli),
         Command::Update { check, force } => cmd_update(check, force, cli),
         Command::Logout { yes } => cmd_logout(yes, cli),
+        Command::Uninstall { yes, keep_data } => cmd_uninstall(yes, keep_data, cli),
     }
 }
 
@@ -984,6 +995,58 @@ fn cmd_update(check: bool, force: bool, cli: &Cli) -> Result<()> {
     } else {
         println!("ag {} is up to date.", outcome.current.bold());
     }
+    Ok(())
+}
+
+fn cmd_uninstall(yes: bool, keep_data: bool, cli: &Cli) -> Result<()> {
+    let binary = uninstall::binary_path()?;
+    if !yes {
+        if cli.json || !io::stdin().is_terminal() {
+            bail!("pass --yes to uninstall in a non-interactive shell");
+        }
+        let prompt = if keep_data {
+            format!(
+                "Remove {}? Saved accounts and history will be kept. [y/N]: ",
+                binary.display()
+            )
+        } else {
+            "Uninstall ag and delete saved accounts, config, and history?\n\
+             Antigravity stays signed in. [y/N]: "
+                .to_string()
+        };
+        let answer = util::select_with_prompt(&prompt)?;
+        if !matches!(answer.as_str(), "y" | "Y" | "yes" | "YES") {
+            println!("Cancelled.");
+            return Ok(());
+        }
+    }
+
+    let outcome = uninstall::run(keep_data)?;
+    if cli.json {
+        print_json(&outcome)?;
+        return Ok(());
+    }
+
+    println!("{} Uninstalled ag", "[ok]".green().bold());
+    for path in &outcome.removed_paths {
+        println!("  {} {}", "removed".dimmed(), path.display());
+    }
+    if outcome.kept_data {
+        println!(
+            "  {} saved accounts, config, cache, and history",
+            "kept".dimmed()
+        );
+    } else {
+        match outcome.keyring_entries_removed {
+            0 => {}
+            1 => println!("  {} 1 keyring entry", "removed".dimmed()),
+            count => println!("  {} {count} keyring entries", "removed".dimmed()),
+        }
+    }
+    for warning in &outcome.warnings {
+        eprintln!("{} {}", "warning:".yellow().bold(), warning);
+    }
+    println!("  {} Antigravity stays signed in", "note:".blue().bold());
     Ok(())
 }
 

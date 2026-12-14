@@ -365,6 +365,76 @@ pub fn update_vault<T>(f: impl FnOnce(&mut Vault) -> Result<T>) -> Result<(T, Va
     Ok((out, vault))
 }
 
+pub struct PurgeOutcome {
+    pub removed: usize,
+    pub warnings: Vec<String>,
+}
+
+fn remove_keyring_entry(user: &str, removed: &mut usize, warnings: &mut Vec<String>) {
+    match entry(VAULT_SERVICE, user) {
+        Ok(e) => match e.delete_credential() {
+            Ok(()) => *removed += 1,
+            Err(keyring::Error::NoEntry) => {}
+            Err(error) => warnings.push(format!(
+                "could not remove keyring entry {VAULT_SERVICE}/{user}: {error}"
+            )),
+        },
+        Err(error) => warnings.push(format!(
+            "could not open keyring entry {VAULT_SERVICE}/{user}: {}",
+            error.root_cause()
+        )),
+    }
+}
+
+/// Delete every credential owned by ag (`service=agswitch`).
+///
+/// Antigravity's active credential (`service=gemini, username=antigravity`)
+/// is deliberately left alone so the desktop app stays signed in.
+pub fn purge_saved_credentials() -> PurgeOutcome {
+    let mut emails = BTreeSet::new();
+    let mut warnings = Vec::new();
+
+    match read_index() {
+        Ok(Some(index)) => {
+            emails.extend(
+                index
+                    .accounts
+                    .into_iter()
+                    .map(|meta| account_key(&meta.email)),
+            );
+        }
+        Ok(None) => {}
+        Err(error) => warnings.push(format!("could not read saved accounts: {error:#}")),
+    }
+    // The keyring backup and the legacy vault catch installs whose local
+    // index was already removed.
+    if let Ok(Some(index)) = read_index_backup() {
+        emails.extend(
+            index
+                .accounts
+                .into_iter()
+                .map(|meta| account_key(&meta.email)),
+        );
+    }
+    if let Ok(Some(vault)) = read_legacy_vault() {
+        emails.extend(
+            vault
+                .accounts
+                .into_iter()
+                .map(|account| account_key(&account.email)),
+        );
+    }
+
+    let mut removed = 0;
+    for email in emails {
+        remove_keyring_entry(&account_user(&email), &mut removed, &mut warnings);
+    }
+    remove_keyring_entry(INDEX_USER, &mut removed, &mut warnings);
+    remove_keyring_entry(LEGACY_VAULT_USER, &mut removed, &mut warnings);
+
+    PurgeOutcome { removed, warnings }
+}
+
 pub fn load_config() -> Result<Config> {
     let path = util::config_path();
     let mut cfg = util::read_json::<Config>(&path)?.unwrap_or_default();

@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.2.3 - 2026-12-15
+
+### Added
+
+- `ag uninstall` removes the CLI, its `agswitch` alias, saved account
+  credentials from the keyring, and the config, cache, and data directories.
+  Use `--keep-data` to keep saved accounts and history, or `--yes` to skip the
+  confirmation prompt. Antigravity's active credential is left untouched, so
+  the desktop app stays signed in.
+
 ## 1.2.2 - 2026-12-14
 
 ### Changed
