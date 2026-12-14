@@ -1,8 +1,6 @@
 <div align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/banner-dark.svg">
-    <img src="assets/readme/banner-light.svg" alt="ag — Antigravity account switcher and live quota dashboard" width="100%">
-  </picture>
+  <h1>ag</h1>
+  <p><strong>Antigravity account switcher and live quota dashboard</strong></p>
 
   <p>
     <a href="https://github.com/rohityadav-sas/agswitch/releases/latest"><img src="https://img.shields.io/github/v/release/rohityadav-sas/agswitch?style=for-the-badge&label=release&color=6366F1&logo=github&logoColor=white" alt="Latest release"></a>
@@ -21,10 +19,10 @@
   </p>
 </div>
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/readme/wave-dark.svg">
-  <img src="assets/readme/wave-light.svg" alt="" width="100%">
-</picture>
+<p align="center">
+  <img src="assets/readme/usage.svg" alt="ag usage table showing weekly and 5-hour quota for five accounts" width="100%">
+</p>
+<p align="center"><sub>Every account. Every quota. One table.</sub></p>
 
 ## ✨ What you get
 
@@ -34,11 +32,19 @@
 - 🔐 **Private by default** — sessions stay in your system keyring, never in plaintext files.
 - 🔔 **Stay ahead of limits** — live watch mode, low-quota alerts, and local usage history.
 
-## 🖥️ Preview
+## 🔁 Switch in seconds
 
 <p align="center">
-  <img src="assets/readme/preview.svg" alt="ag dashboard preview" width="100%">
+  <img src="assets/readme/switch.svg" alt="Switching accounts with ag work in 2.4 seconds" width="100%">
 </p>
+<p align="center"><sub>No logout. No browser. Antigravity stays open.</sub></p>
+
+## 📊 Know where you stand
+
+<p align="center">
+  <img src="assets/readme/card.svg" alt="ag card showing detailed quota for one account" width="100%">
+</p>
+<p align="center"><sub><code>ag card</code> shows both quota windows, credits, and token health for one account.</sub></p>
 
 ## 🚀 Install
 
@@ -65,11 +71,6 @@ ag monitor      # low-quota alerts
 ```
 
 Need more? See the [usage guide](docs/USAGE.md) for every command and troubleshooting.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/readme/wave-dark.svg">
-  <img src="assets/readme/wave-light.svg" alt="" width="100%">
-</picture>
 
 <div align="center">
   <sub>Official releases are Linux x86_64 only. Made for the Antigravity desktop app.</sub>
