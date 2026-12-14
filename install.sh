@@ -39,7 +39,8 @@ else
 fi
 
 if [ "$VERSION" = "latest" ]; then
-    VERSION=$(fetch "https://api.github.com/repos/$REPO/releases/latest" |
+    RELEASE_JSON=$(fetch "https://api.github.com/repos/$REPO/releases/latest")
+    VERSION=$(printf '%s\n' "$RELEASE_JSON" |
         grep -m1 '"tag_name"' |
         sed -E 's/.*"v?([^"]+)".*/\1/')
 fi
