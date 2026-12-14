@@ -29,6 +29,7 @@ ag login alice --via-cli      # same, using agy
 ag adopt                      # save the account Antigravity already uses
 ag rename 2 work              # set a friendly name
 ag rm 2                       # remove a saved account (not the active one)
+ag rm 2 --yes                 # skip the confirmation (scripts)
 ```
 
 `ag login` keeps the existing name and position. If the account is active, the
@@ -62,8 +63,8 @@ The table uses the cache so it is instant. Run `ag list` to refresh it, or
   app up · LS 2.39.0 :35747 · updated 15:42 · next refresh in 42s · Ctrl+C to stop
 ```
 
-It records quota samples in the local history database and sends a desktop
-notification when a bucket crosses the configured low threshold.
+It records quota samples in the local history database. For low-quota desktop
+notifications, use `ag monitor` (optionally with `--interval 5m` or `--once`).
 
 ## JSON
 
@@ -81,11 +82,10 @@ ag update           # download, verify, and replace the running binary
 ag update --force   # reinstall the current release
 ```
 
-`ag update` downloads the single `ag-linux-x86_64` or
-`ag-windows-x86_64.exe` asset, verifies it against `SHA256SUMS`, and atomically
-replaces the executable. Accounts, config, and quota history are left alone. It
-refuses corrupt downloads and fails cleanly when the install directory is not
-writable.
+`ag update` downloads the single `ag-linux-x86_64` asset, verifies it against
+`SHA256SUMS`, and atomically replaces the executable. Accounts, config, and
+quota history are left alone. It refuses corrupt downloads and fails cleanly
+when the install directory is not writable.
 
 ## Global flags
 
@@ -129,6 +129,7 @@ seconds. A normal hot swap should finish in roughly 3-4 seconds.
 ag doctor          # keyring, token, OAuth client, language server, APIs
 ag status          # active account and app/LS state
 ag reload          # refresh the app window without switching
+ag logout --yes    # sign out without the interactive confirmation
 ```
 
 - **Window label is stale:** enable `--remote-debugging-port=9333` in
@@ -144,15 +145,12 @@ ag reload          # refresh the app window without switching
   `AGSWITCH_CLIENT_SECRET`. `AGSWITCH_LS_BINARY` can point at a custom
   language-server path.
 
-## Windows
+## Platform support
 
-Windows x64 has an experimental build and installer. The same commands work,
-but process discovery and the Antigravity install path are less battle-tested
-than on Linux. If `ag` cannot find the app, set `AGSWITCH_APP_BINARY` to the full
-path of `Antigravity.exe`.
-
-Linux x86_64 is the fully tested platform. Official Linux releases do not
-include an ARM64 build; build from source if you need one.
+Linux x86_64 is the only officially supported release target. Official assets
+do not include ARM64 or Windows builds; build from source if you need another
+platform. Historical releases may still contain a Windows binary, but it is no
+longer built, tested, or updated.
 
 ## Files
 
@@ -161,5 +159,3 @@ include an ARM64 build; build from source if you need one.
 | `~/.config/agswitch/config.json` | Configuration |
 | `~/.cache/agswitch/state.json` | Quota/account metadata cache |
 | `~/.local/share/agswitch/history.db` | Quota samples and switch events |
-
-On Windows these live under `%APPDATA%\agswitch` and `%LOCALAPPDATA%\agswitch`.

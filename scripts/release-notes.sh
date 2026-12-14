@@ -29,11 +29,6 @@ Antigravity desktop app.
 curl -fsSL https://raw.githubusercontent.com/rohityadav-sas/agswitch/main/install.sh | sh
 ```
 
-**Windows (x64, experimental)**
-```powershell
-irm https://raw.githubusercontent.com/rohityadav-sas/agswitch/main/install.ps1 | iex
-```
-
 You can also run `ag update` to replace an existing install in place.
 
 ### Changes
@@ -46,9 +41,7 @@ cat <<'EOF'
 ### Downloads
 
 - `ag-linux-x86_64` - Linux x86_64 binary
-- `ag-windows-x86_64.exe` - Windows x64 binary
 - `SHA256SUMS` - SHA-256 checksums
 
-Linux x86_64 is the fully tested platform. Windows support is experimental
-and uses the native Antigravity install location.
+Official releases are Linux x86_64 only.
 EOF

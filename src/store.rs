@@ -60,6 +60,19 @@ pub fn write_vault(vault: &Vault) -> Result<()> {
         .context("writing the agswitch vault to the keyring")
 }
 
+/// Lock the store, re-read the vault, apply a change, and write it back.
+///
+/// Network work must happen before this call; the lock is only held for the
+/// read-modify-write itself. This prevents a command that spent minutes in
+/// OAuth from overwriting a switch or refresh that finished in the meantime.
+pub fn update_vault<T>(f: impl FnOnce(&mut Vault) -> Result<T>) -> Result<(T, Vault)> {
+    let _lock = util::lock_exclusive()?;
+    let mut vault = read_vault()?;
+    let out = f(&mut vault)?;
+    write_vault(&vault)?;
+    Ok((out, vault))
+}
+
 pub fn load_config() -> Result<Config> {
     let path = util::config_path();
     let mut cfg = util::read_json::<Config>(&path)?.unwrap_or_default();

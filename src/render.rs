@@ -23,9 +23,9 @@ impl Level {
     }
 
     fn from_pct(pct: u8) -> Self {
-        if pct > 50 {
+        if pct >= 50 {
             Level::Good
-        } else if pct >= 15 {
+        } else if pct >= 20 {
             Level::Warn
         } else {
             Level::Bad
@@ -276,7 +276,9 @@ fn best_accounts(views: &[AccountView], names: &[String]) -> Vec<Option<usize>> 
         .map(|name| {
             let mut best: Option<(usize, u8)> = None;
             for (index, view) in views.iter().enumerate() {
-                if view.error.is_some() {
+                // Cached quota is still useful for choosing the best account
+                // even when the latest refresh failed.
+                if view.quota.is_none() {
                     continue;
                 }
                 let Some(group) = find_group(view, name) else {
@@ -363,9 +365,14 @@ fn table_lines(views: &[AccountView]) -> Vec<String> {
         let num = util::pad_left_visible(&number.to_string(), 2).dimmed();
         let email = util::pad_display(&util::truncate_display(&view.email, ew), ew);
         let email = if view.active { email.bold() } else { email };
-        let head = format!("{marker} {num}  {email} ");
+        let warn = if view.error.is_some() {
+            " !".red().bold().to_string()
+        } else {
+            String::new()
+        };
+        let head = format!("{marker} {num}  {email}{warn} ");
 
-        if let Some(error) = &view.error {
+        if let Some(error) = view.error.as_ref().filter(|_| view.quota.is_none()) {
             body.push(format!(
                 "{head}{} {}  {}",
                 "│".dimmed(),
@@ -418,13 +425,16 @@ fn compact_lines(views: &[AccountView]) -> Vec<String> {
         let email = util::pad_display(&util::truncate_display(&view.email, ew), ew);
         let email = if view.active { email.bold() } else { email };
         let mut line = format!("{marker} {} {email}  ", (index + 1).to_string().dimmed());
-        if let Some(error) = &view.error {
+        if let Some(error) = view.error.as_ref().filter(|_| view.quota.is_none()) {
             line.push_str(&format!(
                 "{} {}",
                 "✗".red().bold(),
                 util::truncate_display(error, 40).red()
             ));
         } else {
+            if view.error.is_some() {
+                line.push_str(&format!("{} ", "!".red().bold()));
+            }
             let mut cells = Vec::new();
             for name in &names {
                 let Some(group) = find_group(view, name) else {
@@ -509,7 +519,7 @@ fn card_lines(view: &AccountView, number: usize) -> Vec<String> {
         "─╮".dimmed()
     )];
 
-    if let Some(error) = &view.error {
+    if let Some(error) = view.error.as_ref().filter(|_| view.quota.is_none()) {
         lines.push(card_row(""));
         lines.push(card_row(&format!(
             "  {} {}",
@@ -517,6 +527,14 @@ fn card_lines(view: &AccountView, number: usize) -> Vec<String> {
             util::truncate_display(error, 52).red()
         )));
     } else {
+        if let Some(error) = &view.error {
+            lines.push(card_row(""));
+            lines.push(card_row(&format!(
+                "  {} {}",
+                "!".yellow().bold(),
+                util::truncate_display(error, 52).yellow()
+            )));
+        }
         let groups = groups_of(view);
         if groups.is_empty() {
             lines.push(card_row(""));

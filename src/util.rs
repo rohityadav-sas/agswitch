@@ -358,12 +358,18 @@ fn asar_package_version(path: &Path) -> Option<String> {
     let mut head = [0u8; 8];
     file.read_exact(&mut head).ok()?;
     let header_size = u32::from_le_bytes(head[4..8].try_into().ok()?) as usize;
-    if header_size == 0 || header_size > 32 * 1024 * 1024 {
+    if !(8..=32 * 1024 * 1024).contains(&header_size) {
         return None;
     }
     let mut header = vec![0u8; header_size];
     file.read_exact(&mut header).ok()?;
-    let json: serde_json::Value = serde_json::from_slice(&header).ok()?;
+    // The ASAR header is a Chromium pickle: the JSON string starts after two
+    // u32 length prefixes, at byte 8 of the pickle.
+    let json_len = u32::from_le_bytes(header[4..8].try_into().ok()?) as usize;
+    if json_len == 0 || json_len > header_size - 8 {
+        return None;
+    }
+    let json: serde_json::Value = serde_json::from_slice(&header[8..8 + json_len]).ok()?;
     let entry = find_asar_entry(&json, "package.json")?;
     let size: u64 = entry.get("size")?.as_str()?.parse().ok()?;
     let offset: u64 = entry.get("offset")?.as_str()?.parse().ok()?;
@@ -987,4 +993,56 @@ pub fn lock_exclusive() -> Result<File> {
     let file = options.open(lock_path())?;
     fs2::FileExt::lock_exclusive(&file)?;
     Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_test_asar(version: &str) -> PathBuf {
+        let pkg = format!("{{\"name\":\"antigravity\",\"version\":\"{version}\"}}");
+        let json = format!(
+            "{{\"files\":{{\"package.json\":{{\"size\":\"{}\",\"offset\":\"0\"}}}}}}",
+            pkg.len()
+        );
+        let json_len = json.len() as u32;
+        let padding = (4 - json_len as usize % 4) % 4;
+        let payload = 4 + json_len as usize + padding;
+        let header_size = 4 + payload;
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("ag-asar-test-{}-{stamp}.asar", std::process::id()));
+        let mut file = File::create(&path).unwrap();
+        file.write_all(&4u32.to_le_bytes()).unwrap();
+        file.write_all(&(header_size as u32).to_le_bytes()).unwrap();
+        file.write_all(&(payload as u32).to_le_bytes()).unwrap();
+        file.write_all(&json_len.to_le_bytes()).unwrap();
+        file.write_all(json.as_bytes()).unwrap();
+        file.write_all(&vec![0u8; padding]).unwrap();
+        file.write_all(pkg.as_bytes()).unwrap();
+        path
+    }
+
+    #[test]
+    fn reads_asar_package_version() {
+        let path = write_test_asar("2.39.0");
+        assert_eq!(asar_package_version(&path).as_deref(), Some("2.39.0"));
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn rejects_truncated_asar_headers() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("ag-asar-bad-{}-{stamp}.asar", std::process::id()));
+        fs::write(&path, [4u8, 0, 0, 0, 8, 0, 0, 0]).unwrap();
+        assert_eq!(asar_package_version(&path), None);
+        let _ = fs::remove_file(path);
+    }
 }

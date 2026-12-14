@@ -79,6 +79,26 @@ impl DoctorLine {
     }
 }
 
+/// Choose the identity to show for the active keyring credential.
+///
+/// The credential's own e-mail wins. The language server is only a fallback
+/// when the credential has no embedded address, and a disagreement is
+/// reported so callers never save one account's tokens under another's e-mail.
+fn active_identity(
+    credential_email: Option<String>,
+    reported_email: Option<String>,
+    last_active: Option<String>,
+) -> (Option<String>, bool) {
+    let mismatch = match (&credential_email, &reported_email) {
+        (Some(credential), Some(reported)) => !credential.eq_ignore_ascii_case(reported),
+        _ => false,
+    };
+    (
+        credential_email.or(reported_email).or(last_active),
+        mismatch,
+    )
+}
+
 pub fn load_context() -> Result<AppContext> {
     util::ensure_layout()?;
     let config = store::load_config()?;
@@ -86,7 +106,7 @@ pub fn load_context() -> Result<AppContext> {
     let mut state = store::load_state()?;
     let active = store::read_active_credential()?;
     let daemon = util::current_daemon();
-    let mut active_email = active.as_ref().and_then(|c| c.email());
+    let credential_email = active.as_ref().and_then(|c| c.email());
     let mut ls_status: Option<Value> = None;
 
     if active.is_some()
@@ -94,16 +114,21 @@ pub fn load_context() -> Result<AppContext> {
         && let Ok(client) = LsClient::new(d)
         && let Ok(status) = client.get_user_status()
     {
-        if let Some(email) = ls_email(&status) {
-            active_email = Some(email);
-        }
         ls_status = Some(status);
     }
-    if active.is_some() && active_email.is_none() {
-        active_email = state.last_active.clone();
-    }
+    let reported_email = ls_status.as_ref().and_then(ls_email);
+    // Display the keyring credential's account when we know it. The language
+    // server can lag behind a switch and must never supply the identity that
+    // the credential is saved under.
+    let (active_email, identity_mismatch) = active_identity(
+        credential_email.clone(),
+        reported_email,
+        state.last_active.clone(),
+    );
 
-    if let (Some(cred), Some(email)) = (&active, &active_email) {
+    if let (Some(cred), Some(email)) = (&active, &credential_email)
+        && !identity_mismatch
+    {
         let ls_name = ls_status.as_ref().and_then(ls_name);
         let existing = vault.find_email(email);
         let vault_expiry = existing
@@ -121,25 +146,52 @@ pub fn load_context() -> Result<AppContext> {
             }
         };
         if needs {
-            let mut account = SavedAccount {
-                email: email.clone(),
-                name: ls_name,
-                label: existing
-                    .map(|a| a.label.clone())
-                    .filter(|l| !l.trim().is_empty())
-                    .unwrap_or_else(|| suggest_label(email)),
-                credential: cred.value.clone(),
-                added_at: util::now_rfc3339(),
-                last_used_at: None,
-                order: existing.map(|a| a.order).unwrap_or(i64::MAX),
-            };
-            if let Some(a) = existing {
-                account.added_at = a.added_at.clone();
-                account.last_used_at = a.last_used_at.clone();
-                account.order = a.order;
-            }
-            vault.upsert(account);
-            store::write_vault(&vault)?;
+            let email = email.clone();
+            let credential = cred.clone();
+            let (_, updated) = store::update_vault(|vault| {
+                let existing = vault.find_email(&email).cloned();
+                let vault_expiry = existing
+                    .as_ref()
+                    .and_then(|a| a.credential().ok())
+                    .and_then(|c| c.expires_at());
+                let keyring_is_newer = match vault_expiry {
+                    Some(vault_exp) => credential
+                        .expires_at()
+                        .map(|keyring_exp| keyring_exp > vault_exp)
+                        .unwrap_or(false),
+                    None => true,
+                };
+                let needs = match &existing {
+                    None => true,
+                    Some(a) => {
+                        (keyring_is_newer && a.credential != credential.value)
+                            || (a.name.is_none() && ls_name.is_some())
+                    }
+                };
+                if needs {
+                    let mut account = SavedAccount {
+                        email: email.clone(),
+                        name: ls_name.clone(),
+                        label: existing
+                            .as_ref()
+                            .map(|a| a.label.clone())
+                            .filter(|label| !label.trim().is_empty())
+                            .unwrap_or_else(|| suggest_label(&email)),
+                        credential: credential.value.clone(),
+                        added_at: util::now_rfc3339(),
+                        last_used_at: None,
+                        order: existing.as_ref().map(|a| a.order).unwrap_or(i64::MAX),
+                    };
+                    if let Some(previous) = &existing {
+                        account.added_at = previous.added_at.clone();
+                        account.last_used_at = previous.last_used_at.clone();
+                        account.order = previous.order;
+                    }
+                    vault.upsert(account);
+                }
+                Ok(())
+            })?;
+            vault = updated;
         }
     }
 
@@ -220,7 +272,6 @@ fn views_from(
 }
 
 struct Job {
-    index: usize,
     email: String,
     credential: Credential,
     cached_tier: Option<TierData>,
@@ -229,6 +280,7 @@ struct Job {
 
 struct AccountFetch {
     credential: Credential,
+    credential_valid: bool,
     name: Option<String>,
     tier: Option<TierData>,
     tier_fetched_at: Option<i64>,
@@ -243,6 +295,7 @@ struct AccountFetch {
 }
 
 fn refresh_one(job: Job, config: &Config, api: &ApiClient, include_models: bool) -> AccountFetch {
+    let original_credential = job.credential.clone();
     let mut cred = job.credential;
     let mut error = None;
     let mut reauth = false;
@@ -269,12 +322,21 @@ fn refresh_one(job: Job, config: &Config, api: &ApiClient, include_models: bool)
             error = Some(msg);
         }
     }
+    let mut credential_valid = cred.belongs_to(&job.email);
+    if !credential_valid {
+        error = Some(format!(
+            "saved credential belongs to {}, not {}",
+            cred.email().unwrap_or_else(|| "another account".into()),
+            job.email
+        ));
+        name = None;
+    }
     let mut token_expires_at = cred.expires_at().map(|d| d.timestamp());
 
     let mut tier = job.cached_tier.clone();
     let mut tier_fetched_at = job.tier_fetched_at;
     let needs_tier = tier.is_none() || tier_fetched_at.map(|ts| now - ts > 600).unwrap_or(true);
-    if needs_tier && !reauth {
+    if needs_tier && !reauth && credential_valid {
         match api.load_code_assist(&cred) {
             Ok(v) => {
                 let t = TierData::from_load_code_assist(&v);
@@ -294,9 +356,12 @@ fn refresh_one(job: Job, config: &Config, api: &ApiClient, include_models: bool)
     let project = tier.as_ref().and_then(|t| t.project.clone());
     let mut quota = None;
     let mut models = None;
-    if !reauth {
+    if !reauth && credential_valid {
         match api.quota(&cred, project.as_deref()) {
-            Ok(q) => quota = Some(q),
+            Ok(q) => {
+                quota = Some(q);
+                error = None;
+            }
             Err(QuotaError::Unauthorized) => {
                 if let Some(rt) = cred.refresh_token().map(str::to_string) {
                     match auth::refresh_token(config, &rt) {
@@ -308,17 +373,30 @@ fn refresh_one(job: Job, config: &Config, api: &ApiClient, include_models: bool)
                                 t.id_token.as_deref(),
                             );
                             token_expires_at = cred.expires_at().map(|d| d.timestamp());
-                            if let Some(idt) = t.id_token.as_deref()
-                                && let Some(claims) = crate::model::decode_jwt_payload(idt)
-                            {
-                                name = claims
-                                    .get("name")
-                                    .and_then(Value::as_str)
-                                    .map(str::to_string);
-                            }
-                            match api.quota(&cred, project.as_deref()) {
-                                Ok(q) => quota = Some(q),
-                                Err(e) => error = Some(e.to_string()),
+                            credential_valid = cred.belongs_to(&job.email);
+                            if !credential_valid {
+                                error = Some(format!(
+                                    "refreshed credential belongs to {}, not {}",
+                                    cred.email().unwrap_or_else(|| "another account".into()),
+                                    job.email
+                                ));
+                                name = None;
+                            } else {
+                                if let Some(idt) = t.id_token.as_deref()
+                                    && let Some(claims) = crate::model::decode_jwt_payload(idt)
+                                {
+                                    name = claims
+                                        .get("name")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_string);
+                                }
+                                match api.quota(&cred, project.as_deref()) {
+                                    Ok(q) => {
+                                        quota = Some(q);
+                                        error = None;
+                                    }
+                                    Err(e) => error = Some(e.to_string()),
+                                }
                             }
                         }
                         RefreshOutcome::ReauthRequired(msg) => {
@@ -337,11 +415,12 @@ fn refresh_one(job: Job, config: &Config, api: &ApiClient, include_models: bool)
         }
     }
 
-    if include_models && quota.is_some() && !reauth {
+    if include_models && quota.is_some() && !reauth && credential_valid {
         match api.models(&cred, project.as_deref()) {
             Ok(m) => models = Some(m),
             Err(e) => {
-                if error.is_none() {
+                // Model data is optional; a failure here must not hide quota.
+                if quota.is_none() && error.is_none() {
                     error = Some(format!("could not list models: {e}"));
                 }
             }
@@ -350,7 +429,12 @@ fn refresh_one(job: Job, config: &Config, api: &ApiClient, include_models: bool)
 
     let has_quota = quota.is_some();
     AccountFetch {
-        credential: cred,
+        credential: if credential_valid {
+            cred
+        } else {
+            original_credential
+        },
+        credential_valid,
         name,
         tier,
         tier_fetched_at,
@@ -366,24 +450,25 @@ fn refresh_one(job: Job, config: &Config, api: &ApiClient, include_models: bool)
 }
 
 pub fn refresh_views(ctx: &AppContext, force: bool, include_models: bool) -> Result<RefreshOutput> {
-    let _lock = util::lock_exclusive()?;
-    let mut vault = store::read_vault()?;
-    let mut state = store::load_state()?;
-    let active = store::read_active_credential()?;
-    let active_email = active
-        .as_ref()
-        .and_then(|c| c.email())
-        .or_else(|| ctx.active_email.clone());
     let config = ctx.config.clone();
     let now = util::now_ts();
     let ttl = config.cache_ttl().as_secs() as i64;
 
-    let jobs: Vec<Job> = vault
+    // Snapshot for deciding what is stale and doing network work without
+    // holding the vault lock. The lock is re-taken only for the merge below.
+    let snapshot_vault = store::read_vault()?;
+    let snapshot_state = store::load_state()?;
+    let snapshot_active = store::read_active_credential()?;
+    let snapshot_active_email = snapshot_active
+        .as_ref()
+        .and_then(|c| c.email())
+        .or_else(|| ctx.active_email.clone());
+
+    let jobs: Vec<Job> = snapshot_vault
         .accounts
         .iter()
-        .enumerate()
-        .filter_map(|(index, account)| {
-            let cache = state.get_cache(&account.email);
+        .filter_map(|account| {
+            let cache = snapshot_state.get_cache(&account.email);
             let stale = force
                 || cache
                     .and_then(|c| c.fetched_at)
@@ -394,7 +479,6 @@ pub fn refresh_views(ctx: &AppContext, force: bool, include_models: bool) -> Res
             }
             let credential = account.credential().ok()?;
             Some(Job {
-                index,
                 email: account.email.clone(),
                 credential,
                 cached_tier: cache.and_then(|c| c.tier.clone()),
@@ -404,7 +488,7 @@ pub fn refresh_views(ctx: &AppContext, force: bool, include_models: bool) -> Res
         .collect();
 
     let api = ApiClient::new(&config)?;
-    let results: Vec<(usize, AccountFetch)> = if jobs.is_empty() {
+    let results: Vec<(String, AccountFetch)> = if jobs.is_empty() {
         Vec::new()
     } else {
         std::thread::scope(|scope| {
@@ -412,63 +496,124 @@ pub fn refresh_views(ctx: &AppContext, force: bool, include_models: bool) -> Res
             for job in jobs {
                 let cfg = config.clone();
                 let api = api.clone();
-                let index = job.index;
                 handles.push(scope.spawn(move || {
                     let email = job.email.clone();
-                    (index, email, refresh_one(job, &cfg, &api, include_models))
+                    (email, refresh_one(job, &cfg, &api, include_models))
                 }));
             }
-            handles
-                .into_iter()
-                .filter_map(|h| h.join().ok())
-                .map(|(index, _email, fetch)| (index, fetch))
-                .collect()
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
         })
     };
 
-    for (index, fetch) in results {
-        if index >= vault.accounts.len() {
+    // Fetch language-server data before taking the lock. Only accept it when
+    // the server reports the same account as the active keyring credential.
+    let mut ls_sync: Option<(String, Value, Option<QuotaData>)> = None;
+    if let (Some(daemon), Some(active_email)) = (&ctx.daemon, &snapshot_active_email)
+        && let Ok(ls) = LsClient::new(daemon)
+        && let Ok(status) = ls.get_user_status()
+        && let Some(reported) = ls_email(&status)
+        && reported.eq_ignore_ascii_case(active_email)
+    {
+        let quota_is_stale = force
+            || snapshot_state
+                .get_cache(active_email)
+                .and_then(|c| c.fetched_at)
+                .map(|ts| now - ts >= ttl)
+                .unwrap_or(true);
+        let quota = if quota_is_stale {
+            ls.quota().ok()
+        } else {
+            None
+        };
+        ls_sync = Some((reported, status, quota));
+    }
+
+    let _lock = util::lock_exclusive()?;
+    let mut vault = store::read_vault()?;
+    let mut state = store::load_state()?;
+    let active = store::read_active_credential()?;
+    let active_email = active
+        .as_ref()
+        .and_then(|c| c.email())
+        .or_else(|| ctx.active_email.clone());
+    let mut history_updates: Vec<(String, QuotaData, &'static str)> = Vec::new();
+
+    for (email, fetch) in results {
+        let Some(index) = vault
+            .accounts
+            .iter()
+            .position(|account| account.email.eq_ignore_ascii_case(&email))
+        else {
             continue;
+        };
+        let current_credential = vault.accounts[index].credential.clone();
+        let snapshot_credential = snapshot_vault
+            .find_email(&email)
+            .map(|account| account.credential.clone());
+        let credential_unchanged = snapshot_credential.as_ref() == Some(&current_credential);
+
+        if fetch.credential_valid && credential_unchanged {
+            if vault.accounts[index].credential != fetch.credential.value {
+                vault.accounts[index].set_credential(&fetch.credential);
+            }
+            if let Some(name) = fetch.name.clone()
+                && vault.accounts[index].name.as_deref() != Some(name.as_str())
+            {
+                vault.accounts[index].name = Some(name);
+            }
         }
-        let email = vault.accounts[index].email.clone();
-        if let Some(name) = fetch.name {
-            vault.accounts[index].name = Some(name);
+
+        let cache = state.cache_for(&email);
+        if !fetch.credential_valid {
+            // Do not keep showing quota that may have come from the account
+            // this credential actually belongs to.
+            cache.quota = None;
+            cache.models = None;
+            cache.credits = None;
+            cache.plan_name = None;
+            cache.tier = None;
+            cache.tier_fetched_at = None;
         }
-        vault.accounts[index].set_credential(&fetch.credential);
-        {
-            let cache = state.cache_for(&email);
-            if let Some(q) = fetch.quota {
-                history::record_quota(&email, &q, "api")?;
-                cache.quota = Some(q);
-                cache.fetched_at = fetch.fetched_at;
+        if let Some(quota) = fetch.quota {
+            history_updates.push((email.clone(), quota.clone(), "api"));
+            cache.quota = Some(quota);
+            cache.fetched_at = fetch.fetched_at;
+        }
+        if fetch.tier.is_some() {
+            cache.tier = fetch.tier;
+            cache.tier_fetched_at = fetch.tier_fetched_at;
+        }
+        if fetch.models.is_some() {
+            cache.models = fetch.models;
+        }
+        if fetch.credits.is_some() {
+            cache.credits = fetch.credits;
+        }
+        if fetch.plan_name.is_some() {
+            cache.plan_name = fetch.plan_name;
+        }
+        if credential_unchanged {
+            if fetch.credential_valid {
+                cache.token_expires_at = fetch.token_expires_at;
             }
-            if fetch.tier.is_some() {
-                cache.tier = fetch.tier;
-                cache.tier_fetched_at = fetch.tier_fetched_at;
-            }
-            if fetch.models.is_some() {
-                cache.models = fetch.models;
-            }
-            if fetch.credits.is_some() {
-                cache.credits = fetch.credits;
-            }
-            if fetch.plan_name.is_some() {
-                cache.plan_name = fetch.plan_name;
-            }
-            cache.token_expires_at = fetch.token_expires_at;
             cache.reauth_required = fetch.reauth;
             cache.last_error = fetch.error;
         }
     }
 
-    if let (Some(d), Some(active_email)) = (&ctx.daemon, &active_email)
-        && let Ok(ls) = LsClient::new(d)
-    {
-        if let Ok(status) = ls.get_user_status() {
-            let cache = state.cache_for(active_email);
-            if let Some(name) = ls_name(&status) {
+    if let Some((reported, status, quota)) = ls_sync {
+        let still_active = active
+            .as_ref()
+            .and_then(|credential| credential.email())
+            .or_else(|| active_email.clone())
+            .map(|email| email.eq_ignore_ascii_case(&reported))
+            .unwrap_or(false);
+        if still_active {
+            let cache = state.cache_for(&reported);
+            let name = ls_name(&status);
+            if let Some(name) = name.clone() {
                 cache.user_name = Some(name.clone());
-                if let Some(account) = vault.find_email_mut(active_email) {
+                if let Some(account) = vault.find_email_mut(&reported) {
                     account.name = Some(name);
                 }
             }
@@ -481,39 +626,45 @@ pub fn refresh_views(ctx: &AppContext, force: bool, include_models: bool) -> Res
                     .to_string();
                 let project = cache.tier.as_ref().and_then(|t| t.project.clone());
                 let upgrade = cache.tier.as_ref().and_then(|t| t.upgrade_url.clone());
+                let paid = cache.tier.as_ref().map(|t| t.paid).unwrap_or(false);
                 cache.tier = Some(TierData {
                     id,
                     name: tier_name,
                     description: None,
                     project,
-                    paid: true,
+                    paid,
                     upgrade_url: upgrade,
                 });
             }
             cache.credits = crate::model::credits_from_ls(&status);
             cache.reauth_required = false;
-            if let Some(exp) = active.as_ref().and_then(|c| c.expires_at()) {
-                cache.token_expires_at = Some(exp.timestamp());
+            if let Some(expiry) = active
+                .as_ref()
+                .and_then(|credential| credential.expires_at())
+            {
+                cache.token_expires_at = Some(expiry.timestamp());
             }
-        }
-        let quota_is_stale = force
-            || state
-                .get_cache(active_email)
-                .and_then(|c| c.fetched_at)
-                .map(|ts| now - ts >= ttl)
-                .unwrap_or(true);
-        if quota_is_stale && let Ok(q) = ls.quota() {
-            history::record_quota(active_email, &q, "ls")?;
-            let cache = state.cache_for(active_email);
-            cache.quota = Some(q);
-            cache.fetched_at = Some(util::now_ts());
-            cache.last_error = None;
-            cache.reauth_required = false;
+            if let Some(quota) = quota {
+                history_updates.push((reported.clone(), quota.clone(), "ls"));
+                let cache = state.cache_for(&reported);
+                cache.quota = Some(quota);
+                cache.fetched_at = Some(util::now_ts());
+                cache.last_error = None;
+                cache.reauth_required = false;
+            }
         }
     }
 
     store::write_vault(&vault)?;
     store::save_state(&state)?;
+    drop(_lock);
+
+    // History is useful, but a locked or corrupt database must never discard
+    // freshly refreshed tokens or fail a switch.
+    for (email, quota, source) in history_updates {
+        let _ = history::record_quota(&email, &quota, source);
+    }
+
     let views = views_from(&vault, &state, active_email.as_deref(), active.as_ref());
     Ok(RefreshOutput { views, vault })
 }
@@ -523,44 +674,56 @@ pub fn list_views(force: bool, include_models: bool) -> Result<RefreshOutput> {
     refresh_views(&ctx, force, include_models)
 }
 
-pub fn adopt_active(config: &Config, label: Option<&str>) -> Result<SavedAccount> {
+pub fn adopt_active(label: Option<&str>) -> Result<SavedAccount> {
     let ctx = load_context()?;
-    let _ = config;
     let cred = ctx
         .active
         .clone()
         .context("no active Antigravity credential was found")?;
-    let email = ctx
-        .active_email
-        .clone()
-        .or_else(|| cred.email())
-        .context("could not determine the active account's email")?;
-    let name = ctx
+    let email = cred
+        .email()
+        .context("the active credential has no email address; use `ag login` instead")?;
+    let status = ctx
         .daemon
         .as_ref()
-        .and_then(|d| LsClient::new(d).ok())
-        .and_then(|c| c.get_user_status().ok())
-        .and_then(|v| ls_name(&v));
-    let mut vault = ctx.vault.clone();
-    let existing = vault.find_email(&email);
-    let account = SavedAccount {
-        email: email.clone(),
-        name: name.or_else(|| existing.and_then(|a| a.name.clone())),
-        label: label
-            .map(str::to_string)
-            .filter(|l| !l.trim().is_empty())
-            .or_else(|| existing.map(|a| a.label.clone()))
-            .unwrap_or_else(|| suggest_label(&email)),
-        credential: cred.value.clone(),
-        added_at: existing
-            .map(|a| a.added_at.clone())
-            .unwrap_or_else(util::now_rfc3339),
-        last_used_at: existing.and_then(|a| a.last_used_at.clone()),
-        order: existing.map(|a| a.order).unwrap_or(i64::MAX),
-    };
-    vault.upsert(account.clone());
-    store::write_vault(&vault)?;
-    Ok(vault.find_email(&email).cloned().unwrap_or(account))
+        .and_then(|daemon| LsClient::new(daemon).ok())
+        .and_then(|client| client.get_user_status().ok());
+    if let Some(reported) = status.as_ref().and_then(ls_email)
+        && !reported.eq_ignore_ascii_case(&email)
+    {
+        bail!(
+            "the language server reports {reported}, but the keyring credential belongs to {email}; refusing to save a mismatched account"
+        );
+    }
+    let name = status.as_ref().and_then(ls_name);
+    let email_for_update = email.clone();
+    let label = label.map(str::to_string).filter(|l| !l.trim().is_empty());
+    let (_, vault) = store::update_vault(|vault| {
+        let existing = vault.find_email(&email_for_update).cloned();
+        let account = SavedAccount {
+            email: email_for_update.clone(),
+            name: name
+                .clone()
+                .or_else(|| existing.as_ref().and_then(|a| a.name.clone())),
+            label: label
+                .clone()
+                .or_else(|| existing.as_ref().map(|a| a.label.clone()))
+                .unwrap_or_else(|| suggest_label(&email_for_update)),
+            credential: cred.value.clone(),
+            added_at: existing
+                .as_ref()
+                .map(|a| a.added_at.clone())
+                .unwrap_or_else(util::now_rfc3339),
+            last_used_at: existing.as_ref().and_then(|a| a.last_used_at.clone()),
+            order: existing.as_ref().map(|a| a.order).unwrap_or(i64::MAX),
+        };
+        vault.upsert(account);
+        Ok(())
+    })?;
+    vault
+        .find_email(&email)
+        .cloned()
+        .context("adopted account disappeared from the vault")
 }
 
 pub fn switch_to(
@@ -610,6 +773,25 @@ pub fn switch_to(
 
     progress(&format!("Preparing {}...", target_label));
     let mut target = vault.accounts[idx].credential()?;
+    if let Some(saved_email) = target.email()
+        && !saved_email.eq_ignore_ascii_case(&target_email)
+    {
+        bail!(
+            "the saved credential for {target_email} belongs to {saved_email}; refusing to switch. Run `ag login {target_email}` to repair it."
+        );
+    }
+    // When forcing a switch/reload on the active account, use whichever copy
+    // is newest instead of downgrading the keyring to the vault's older token.
+    if already_active && let Some(active_cred) = &active {
+        let active_newer = match (active_cred.expires_at(), target.expires_at()) {
+            (Some(active_exp), Some(target_exp)) => active_exp > target_exp,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        if active_newer {
+            target = active_cred.clone();
+        }
+    }
     match auth::ensure_fresh(&mut target, config) {
         RefreshOutcome::StillValid | RefreshOutcome::Refreshed(_) => {}
         RefreshOutcome::ReauthRequired(msg) => {
@@ -621,6 +803,13 @@ pub fn switch_to(
         RefreshOutcome::Error(msg) => {
             bail!("could not refresh {target_email}: {msg}");
         }
+    }
+    if let Some(saved_email) = target.email()
+        && !saved_email.eq_ignore_ascii_case(&target_email)
+    {
+        bail!(
+            "refreshing {target_email} returned a credential for {saved_email}; refusing to switch"
+        );
     }
     vault.accounts[idx].set_credential(&target);
     stamp("target credential ready");
@@ -644,7 +833,7 @@ pub fn switch_to(
             .clone()
             .or_else(|| active_cred.email())
             .unwrap_or_else(|| "active".into());
-        history::record_event(Some(&email), "snapshot", None)?;
+        let _ = history::record_event(Some(&email), "snapshot", None);
     }
     store::write_vault(&vault)?;
     stamp("vault saved");
@@ -764,10 +953,14 @@ pub fn switch_to(
 
     progress("Verifying the active account...");
     if let Err(e) = verify_active(&new_daemon, &target_email) {
-        let _ = restore_previous(active.as_ref(), app_pid.is_some());
-        return Err(
-            e.context("the switch could not be verified; the previous account was restored")
-        );
+        return match restore_previous(active.as_ref(), app_pid.is_some()) {
+            Ok(()) => Err(
+                e.context("the switch could not be verified; the previous account was restored"),
+            ),
+            Err(restore_error) => Err(e.context(format!(
+                "the switch could not be verified, and restoring the previous account failed: {restore_error:#}"
+            ))),
+        };
     }
     stamp("account verified");
 
@@ -940,7 +1133,7 @@ fn finish_switch(
     state.last_switch_ts = Some(util::now_ts());
     store::write_vault(vault)?;
     store::save_state(state)?;
-    history::record_event(Some(email), "switch", None)?;
+    let _ = history::record_event(Some(email), "switch", None);
     Ok(())
 }
 
@@ -1047,6 +1240,12 @@ fn restore_previous(previous: Option<&Credential>, app_was_running: bool) -> Res
     Ok(())
 }
 
+pub fn find_account(query: &str) -> Result<SavedAccount> {
+    let vault = store::read_vault()?;
+    let idx = resolve_index(&vault.accounts, query)?;
+    Ok(vault.accounts[idx].clone())
+}
+
 pub fn remove_account(query: &str) -> Result<SavedAccount> {
     let _lock = util::lock_exclusive()?;
     let mut vault = store::read_vault()?;
@@ -1062,23 +1261,32 @@ pub fn remove_account(query: &str) -> Result<SavedAccount> {
             "{target_email} is the active account. Switch to another account first, or run `ag logout` to sign out."
         );
     }
-    let removed = vault.remove(query)?;
+    let removed = vault.accounts.remove(idx);
     store::write_vault(&vault)?;
-    history::record_event(Some(&removed.email), "remove", None)?;
+    let _ = history::record_event(Some(&removed.email), "remove", None);
     Ok(removed)
 }
 
 pub fn rename_account(query: &str, label: &str) -> Result<SavedAccount> {
-    if label.trim().is_empty() {
+    let label = label.trim();
+    if label.is_empty() {
         bail!("the new name cannot be empty");
     }
     let _lock = util::lock_exclusive()?;
     let mut vault = store::read_vault()?;
     let idx = resolve_index(&vault.accounts, query)?;
-    vault.accounts[idx].label = label.trim().to_string();
+    if vault
+        .accounts
+        .iter()
+        .enumerate()
+        .any(|(i, account)| i != idx && account.display_label().eq_ignore_ascii_case(label))
+    {
+        bail!("another account already uses the name '{label}'");
+    }
+    vault.accounts[idx].label = label.to_string();
     let out = vault.accounts[idx].clone();
     store::write_vault(&vault)?;
-    history::record_event(Some(&out.email), "rename", Some(label))?;
+    let _ = history::record_event(Some(&out.email), "rename", Some(label));
     Ok(out)
 }
 
@@ -1103,7 +1311,7 @@ pub fn logout() -> Result<Option<String>> {
     }
     state.last_active = None;
     store::save_state(&state)?;
-    history::record_event(email.as_deref(), "logout", None)?;
+    let _ = history::record_event(email.as_deref(), "logout", None);
     Ok(email)
 }
 
@@ -1445,8 +1653,20 @@ pub fn watch(config: &Config, interval: Duration, once: bool) -> Result<()> {
     let mut previous: HashMap<(String, String), f64> = HashMap::new();
     let mut previous_reauth: HashMap<String, bool> = HashMap::new();
     loop {
-        let ctx = load_context()?;
-        let out = refresh_views(&ctx, true, false)?;
+        let result = load_context().and_then(|ctx| refresh_views(&ctx, true, false));
+        let out = match result {
+            Ok(out) => out,
+            Err(error) => {
+                // A transient network or keyring failure must not kill a
+                // monitor that is meant to run for hours.
+                eprintln!(
+                    "[{}] refresh failed: {error:#}",
+                    chrono::Local::now().format("%H:%M")
+                );
+                std::thread::sleep(interval);
+                continue;
+            }
+        };
         let mut current = HashMap::new();
         let mut current_reauth = HashMap::new();
         for view in &out.views {
@@ -1525,4 +1745,43 @@ fn notify(config: &Config, title: &str, body: &str) {
     let _ = std::process::Command::new("notify-send")
         .args(["-a", "ag", "-u", "normal", title, body])
         .status();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_identity_prefers_the_credential() {
+        let (email, mismatch) = active_identity(
+            Some("alice@home.example".into()),
+            Some("bob@work.example".into()),
+            Some("carol@work.example".into()),
+        );
+        assert_eq!(email.as_deref(), Some("alice@home.example"));
+        assert!(mismatch);
+
+        let (email, mismatch) = active_identity(
+            Some("alice@home.example".into()),
+            Some("ALICE@home.example".into()),
+            None,
+        );
+        assert_eq!(email.as_deref(), Some("alice@home.example"));
+        assert!(!mismatch);
+    }
+
+    #[test]
+    fn active_identity_falls_back_when_the_credential_has_no_email() {
+        let (email, mismatch) = active_identity(
+            None,
+            Some("bob@work.example".into()),
+            Some("alice@home.example".into()),
+        );
+        assert_eq!(email.as_deref(), Some("bob@work.example"));
+        assert!(!mismatch);
+
+        let (email, mismatch) = active_identity(None, None, Some("alice@home.example".into()));
+        assert_eq!(email.as_deref(), Some("alice@home.example"));
+        assert!(!mismatch);
+    }
 }

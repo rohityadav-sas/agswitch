@@ -1,8 +1,8 @@
 //! Self-update from GitHub Releases.
 //!
-//! Releases contain one raw binary per platform (`ag-linux-x86_64`,
-//! `ag-windows-x86_64.exe`) and a `SHA256SUMS` file. The download is verified
-//! before it replaces the running executable.
+//! Official releases contain one raw Linux x86_64 binary (`ag-linux-x86_64`)
+//! and a `SHA256SUMS` file. The download is verified before it replaces the
+//! running executable.
 
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
@@ -27,7 +27,6 @@ pub struct UpdateOutcome {
 pub fn asset_name() -> Option<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("linux", "x86_64") => Some("ag-linux-x86_64"),
-        ("windows", "x86_64") => Some("ag-windows-x86_64.exe"),
         _ => None,
     }
 }
@@ -97,8 +96,10 @@ fn latest_tag(client: &reqwest::blocking::Client) -> Result<String> {
 fn expected_sha(sums: &str, asset: &str) -> Option<String> {
     for line in sums.lines() {
         let mut fields = line.split_whitespace();
-        let hash = fields.next()?;
-        let name = fields.next()?.trim_start_matches('*');
+        let (Some(hash), Some(name)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        let name = name.trim_start_matches('*');
         if name == asset && hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()) {
             return Some(hash.to_ascii_lowercase());
         }
@@ -165,7 +166,7 @@ fn download(client: &reqwest::blocking::Client, url: &str, path: &Path) -> Resul
 /// `force` reinstalls even when the current version is already latest.
 pub fn run(check_only: bool, force: bool) -> Result<UpdateOutcome> {
     let asset = asset_name().context(
-        "self-update is only supported on Linux x86_64 and Windows x86_64. \
+        "self-update is only supported on Linux x86_64. \
          Build from source for other platforms.",
     )?;
     let client = http()?;
@@ -282,7 +283,17 @@ mod tests {
             assert_eq!(asset_name(), Some("ag-linux-x86_64"));
         }
         if cfg!(all(windows, target_arch = "x86_64")) {
-            assert_eq!(asset_name(), Some("ag-windows-x86_64.exe"));
+            assert_eq!(asset_name(), None);
         }
+    }
+
+    #[test]
+    fn skips_blank_and_malformed_lines() {
+        let sha = "a".repeat(64);
+        let sums = format!("\n   \nnot-a-hash ag-linux-x86_64\n{sha}  ag-linux-x86_64\n");
+        assert_eq!(
+            expected_sha(&sums, "ag-linux-x86_64").as_deref(),
+            Some(sha.as_str())
+        );
     }
 }

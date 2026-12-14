@@ -1,5 +1,6 @@
-# Build and test on Linux and Windows. Pushing a new Cargo.toml version to main
-# creates the matching v<version> release automatically, as does pushing a v* tag.
+# Build and test on Linux. Pushing a new Cargo.toml version to main creates the
+# matching v<version> release automatically, as does pushing a v* tag.
+# Official releases are Linux x86_64 only.
 name: ci
 
 on:
@@ -76,25 +77,6 @@ jobs:
       - name: Build
         run: cargo build --locked --release
 
-  windows:
-    name: Windows (x86_64)
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Test
-        run: cargo test --locked
-
-      - name: Build
-        run: cargo build --locked --release
-
-      - name: Smoke test
-        run: .\target\release\ag.exe --version
-
   build-linux:
     name: Build Linux x86_64
     needs: version
@@ -128,36 +110,9 @@ jobs:
           name: ag-linux-x86_64
           path: dist/*
 
-  build-windows:
-    name: Build Windows x86_64
-    needs: version
-    if: needs.version.outputs.release == 'true'
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Build
-        run: cargo build --locked --release
-
-      - name: Package
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Path dist -Force | Out-Null
-          Copy-Item target/release/ag.exe dist/ag-windows-x86_64.exe
-          .\dist\ag-windows-x86_64.exe --version
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ag-windows-x86_64
-          path: dist/*
-
   release:
     name: Publish release
-    needs: [version, linux, windows, build-linux, build-windows]
+    needs: [version, linux, build-linux]
     if: needs.version.outputs.release == 'true'
     runs-on: ubuntu-latest
     permissions:

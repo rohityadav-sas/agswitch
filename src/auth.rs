@@ -307,6 +307,7 @@ pub fn add_account(
     config: &crate::model::Config,
     label: Option<&str>,
     email_hint: Option<&str>,
+    interactive: bool,
 ) -> Result<SavedAccount> {
     let client_id = config.oauth_client_id();
     let client_secret = config.oauth_client_secret();
@@ -343,13 +344,13 @@ pub fn add_account(
         }
     }
 
-    println!("Opening your browser to sign in to Google...");
-    println!("If it does not open, visit:\n  {url}\n");
+    eprintln!("Opening your browser to sign in to Google...");
+    eprintln!("If it does not open, visit:\n  {url}\n");
     if let Err(e) = open::that(url.as_str()) {
         eprintln!("Could not open the browser automatically: {e}");
     }
     let code = wait_for_callback(&listener, &state, Duration::from_secs(300))?;
-    println!("Authorization received. Exchanging it for tokens...");
+    eprintln!("Authorization received. Exchanging it for tokens...");
     let token = exchange_code(config, &code, &verifier, &redirect_uri)?;
     let mut credential = Credential::from_value(json!({
         "token": {},
@@ -377,7 +378,7 @@ pub fn add_account(
     let suggested = suggest_label(&email);
     let label = match label {
         Some(l) if !l.trim().is_empty() => l.trim().to_string(),
-        _ if std::io::stdin().is_terminal() => {
+        _ if interactive && std::io::stdin().is_terminal() => {
             let answer = util::select_with_prompt(&format!("Name this account [{suggested}]: "))?;
             if answer.is_empty() { suggested } else { answer }
         }
@@ -410,6 +411,10 @@ fn wait_for_callback(
     while start.elapsed() < timeout {
         match listener.accept() {
             Ok((stream, _)) => {
+                // accept(2) usually returns a blocking socket on Linux, but be
+                // explicit so a platform that inherits non-blocking mode cannot
+                // drop the callback.
+                let _ = stream.set_nonblocking(false);
                 if let Some(result) = handle_callback_connection(stream, expected_state) {
                     return result;
                 }
@@ -463,10 +468,10 @@ fn handle_callback_connection(
         return Some(Err(anyhow::anyhow!("Google sign-in failed: {msg}")));
     }
     if state.as_deref() != Some(expected_state) {
+        // A stale tab, favicon request, or another local request must not abort
+        // the sign-in that is still waiting for the real callback.
         let _ = respond(&mut stream, 400, "State mismatch. Please retry.");
-        return Some(Err(anyhow::anyhow!(
-            "OAuth state mismatch; a stale browser tab may have responded"
-        )));
+        return None;
     }
     let Some(code) = code else {
         let _ = respond(&mut stream, 400, "No authorization code received.");
@@ -569,43 +574,69 @@ pub fn add_via_cli(
     _config: &crate::model::Config,
     label: Option<&str>,
     email_hint: Option<&str>,
+    interactive: bool,
 ) -> Result<SavedAccount> {
     let agy = find_agy()?;
+    // The active keyring slot is temporarily emptied while the official CLI
+    // signs in. Prevent a concurrent switch or login from racing that window.
+    let _lock = util::lock_exclusive()?;
     let previous = store::read_active_credential()?;
-    println!(
+    eprintln!(
         "Temporarily signing out of the active account to capture a new one with the official CLI."
     );
-    println!("Do not use Antigravity until this finishes.");
+    eprintln!("Do not use Antigravity until this finishes.");
     let _ = Command::new(&agy).arg("logout").status();
     let mut cmd = Command::new(&agy);
     cmd.args(["login", "--no-browser"]);
     if let Some(email) = email_hint {
-        println!("Tip: sign in with {email} in the browser window.");
+        eprintln!("Tip: sign in with {email} in the browser window.");
     }
-    if std::io::stdin().is_terminal() {
+    if interactive && std::io::stdin().is_terminal() {
         cmd.stdin(Stdio::inherit());
+    } else {
+        cmd.stdin(Stdio::null());
     }
-    cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
-    let status = cmd.status().context("running `agy login --no-browser`")?;
-    if !status.success() {
-        if let Some(prev) = previous {
-            let _ = store::write_active_credential(&prev);
+    if interactive {
+        cmd.stdout(Stdio::inherit());
+    } else {
+        cmd.stdout(Stdio::null());
+    }
+    cmd.stderr(Stdio::inherit());
+    let captured = (|| -> Result<Credential> {
+        let status = cmd.status().context("running `agy login --no-browser`")?;
+        if !status.success() {
+            bail!("`agy login` failed with {status}");
         }
-        bail!("`agy login` failed with {status}");
-    }
-    let fresh = store::read_active_credential()?
-        .context("agy login finished but no credential appeared in the keyring")?;
+        store::read_active_credential()
+            .context("reading the credential captured by `agy login`")?
+            .context("agy login finished but no credential appeared in the keyring")
+    })();
+    let had_previous = previous.is_some();
+    let restored = previous
+        .map(|prev| store::write_active_credential(&prev))
+        .transpose()
+        .context("restoring the previous active account");
+    let fresh = match (captured, restored) {
+        (Ok(fresh), Ok(_)) => {
+            if had_previous {
+                eprintln!("Restored the previously active account.");
+            }
+            fresh
+        }
+        (Err(error), Ok(_)) | (Ok(_), Err(error)) => return Err(error),
+        (Err(error), Err(restore_error)) => {
+            return Err(error.context(format!(
+                "the previous active account also could not be restored: {restore_error:#}"
+            )));
+        }
+    };
     let email = fresh
         .email()
         .context("the captured credential has no email address")?;
-    if let Some(prev) = previous {
-        store::write_active_credential(&prev).context("restoring the previous active account")?;
-        println!("Restored the previously active account.");
-    }
     let suggested = suggest_label(&email);
     let label = match label {
         Some(l) if !l.trim().is_empty() => l.trim().to_string(),
-        _ if std::io::stdin().is_terminal() => {
+        _ if interactive && std::io::stdin().is_terminal() => {
             let answer = util::select_with_prompt(&format!("Name this account [{suggested}]: "))?;
             if answer.is_empty() { suggested } else { answer }
         }

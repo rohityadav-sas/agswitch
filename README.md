@@ -19,7 +19,7 @@ A fast account switcher and usage dashboard for the **Antigravity desktop app**.
 - Dense usage table with weekly and five-hour headroom for every provider group
 - Detailed cards with plan, token expiry, credits, and exact reset times
 - Live table (`ag -w`) refreshed in place every minute with a countdown
-- Credentials live in the GNOME keyring or Windows Credential Manager — no plaintext token files
+- Credentials live in the GNOME keyring — no plaintext token files
 - Quota history and low-quota notifications (`ag monitor`)
 
 ## Install
@@ -30,18 +30,12 @@ A fast account switcher and usage dashboard for the **Antigravity desktop app**.
 curl -fsSL https://raw.githubusercontent.com/rohityadav-sas/agswitch/main/install.sh | sh
 ```
 
-**Windows (x64, experimental)**
-
-```powershell
-irm https://raw.githubusercontent.com/rohityadav-sas/agswitch/main/install.ps1 | iex
-```
-
-The Linux installer puts `ag` in `~/.local/bin` and keeps `agswitch` as an alias.
+The installer puts `ag` in `~/.local/bin` and keeps `agswitch` as an alias.
 Set `AGSWITCH_INSTALL_DIR` to use a different directory.
 
-Release assets are single binaries: `ag-linux-x86_64`,
-`ag-windows-x86_64.exe`, and `SHA256SUMS`. Official Linux builds are x86_64
-only; build from source for ARM64.
+Release assets are a single binary, `ag-linux-x86_64`, plus `SHA256SUMS`.
+Official releases are Linux x86_64 only; build from source for other platforms
+or architectures.
 
 Update an existing install in place:
 
@@ -65,13 +59,12 @@ name keeps working; `ag` is the short command used by the examples below.
 
 ## Requirements
 
-- Linux x86_64 with a running Secret Service provider (GNOME Keyring), or Windows 10/11 x64
+- Linux x86_64 with a running Secret Service provider (GNOME Keyring)
 - The Antigravity desktop app (the Hub app, not the IDE)
 - Rust 1.88+ to build (edition 2024)
 
-Linux x86_64 is the fully tested platform. Windows x64 builds and basic
-commands are tested in CI, but process discovery and switching are experimental.
-See [docs/USAGE.md](docs/USAGE.md) for details and troubleshooting.
+Linux x86_64 is the only officially supported platform. See
+[docs/USAGE.md](docs/USAGE.md) for details and troubleshooting.
 
 ## Quick start
 
@@ -126,7 +119,7 @@ restarting only the language server, and finally the whole app.
 | `ag <account>` | Switch |
 | `ag add [--label NAME] [--use]` | Add a Google account |
 | `ag login <account>` | Sign in again to refresh a saved session |
-| `ag rm <account>` | Remove a saved account |
+| `ag rm <account> [--yes]` | Remove a saved account (asks first) |
 | `ag status` | Active account, exact token expiry, app state |
 | `ag reload` | Refresh Antigravity's window without switching |
 | `ag usage [account] [--all] [--models]` | Quota-only rows |
@@ -136,7 +129,7 @@ restarting only the language server, and finally the whole app.
 | `ag log [--account X] [--since 7d]` | Quota history |
 | `ag update [--check] [--force]` | Update ag in place from GitHub Releases |
 | `ag doctor` | Diagnose keyring, tokens, OAuth, LS, and APIs |
-| `ag logout` | Sign out of the active keyring slot |
+| `ag logout [--yes]` | Sign out of the active keyring slot (asks first) |
 | `ag help` | Full command list |
 
 ### Reading the table
@@ -226,9 +219,6 @@ taken from the changelog. Pushing a `v*` tag directly does the same.
 | `~/.config/agswitch/config.json` | Configuration |
 | `~/.cache/agswitch/state.json` | Quota/account metadata cache |
 | `~/.local/share/agswitch/history.db` | Quota samples and switch events |
-
-On Windows these live under `%APPDATA%\agswitch` and `%LOCALAPPDATA%\agswitch`;
-Antigravity's onboarding storage is `%APPDATA%\Antigravity\app_storage.json`.
 
 The config is created with defaults on first run:
 

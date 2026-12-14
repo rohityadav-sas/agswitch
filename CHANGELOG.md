@@ -1,5 +1,44 @@
 # Changelog
 
+## 1.1.2 - 2026-12-14
+
+### Fixed
+
+- The active account is now identified from the keyring credential rather than
+  the language server. A delayed language-server response can no longer save
+  one account's tokens under another account's email.
+- Vault writes from `ag add`, `ag login`, `ag adopt`, and quota refresh re-read
+  and merge under the store lock, so long-running commands cannot overwrite a
+  concurrent switch. Refresh no longer holds the lock during network calls.
+- `ag 7` with only three accounts reports an error instead of falling through
+  to a matching email or label. Duplicate labels and local parts are reported
+  as ambiguous instead of silently selecting the first account.
+- `ag rm` and `ag logout` ask for confirmation in interactive shells and
+  require `--yes` otherwise.
+- Switching or reloading the active account keeps the newer credential instead
+  of replacing it with an older vault copy. A credential whose embedded email
+  does not match its saved account is refused.
+- Language-server quota, name, and tier data is only applied when it belongs to
+  the active credential. Cached quota stays visible with a warning when a
+  refresh fails.
+- History write failures no longer abort a refresh or discard freshly saved
+  tokens.
+- `--json` output is clean: OAuth progress goes to stderr, and `ag add --use`
+  and `ag login` include the switch outcome.
+- `ag doctor` reads the Antigravity version from `app.asar` again; the ASAR
+  pickle header was parsed eight bytes too early.
+- `ag update` skips blank or malformed `SHA256SUMS` lines. The monitor rejects
+  a zero interval and survives transient refresh failures.
+
+### Changed
+
+- Official releases are Linux x86_64 only. Windows builds, assets, the
+  PowerShell installer, and release-path claims were removed.
+- `ag add --via-cli` holds the store lock while the keyring is temporarily
+  signed out, and restores the previous credential even when login fails.
+- Regression tests cover account resolution, vault upserts, credential
+  identity, ASAR parsing, and checksum parsing.
+
 ## 1.1.1 - 2026-12-14
 
 ### Changed

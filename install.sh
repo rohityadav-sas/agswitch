@@ -19,7 +19,7 @@ die() {
 case "$(uname -s)" in
     Linux) ;;
     *)
-        die "this installer is for Linux. On Windows use install.ps1."
+        die "this installer is for Linux x86_64 only."
         ;;
 esac
 

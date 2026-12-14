@@ -433,49 +433,82 @@ fn cmd_add(
     if cli.skip_onboarding {
         config.skip_onboarding = true;
     }
+    let interactive = !cli.json;
     let account = if via_cli {
-        auth::add_via_cli(&ctx.config, label, email)
+        auth::add_via_cli(&ctx.config, label, email, interactive)
             .context("adding the account with the official CLI failed")?
     } else {
-        auth::add_account(&ctx.config, label, email)
+        auth::add_account(&ctx.config, label, email, interactive)
             .with_context(|| "native OAuth add failed; retry with `ag add --via-cli` if needed")?
     };
-    let mut vault = ctx.vault;
-    let was_new = vault.find_email(&account.email).is_none();
-    vault.upsert(account.clone());
-    store::write_vault(&vault)?;
+    let account_email = account.email.clone();
+    let ((was_new, saved), _) = store::update_vault(|vault| {
+        let existing = vault.find_email(&account_email).cloned();
+        let was_new = existing.is_none();
+        let mut next = account.clone();
+        if let Some(previous) = &existing {
+            // Keep the saved name when adding an existing account with the
+            // default label, but honor a name the user typed at the prompt.
+            if label.is_none() && next.label == model::suggest_label(&account_email) {
+                next.label = previous.label.clone();
+            }
+            if next.name.is_none() {
+                next.name = previous.name.clone();
+            }
+        }
+        if let Some(label) = label.map(str::trim).filter(|label| !label.is_empty())
+            && vault.accounts.iter().any(|saved| {
+                !saved.email.eq_ignore_ascii_case(&account_email)
+                    && saved.display_label().eq_ignore_ascii_case(label)
+            })
+        {
+            bail!("another account already uses the name '{label}'");
+        }
+        vault.upsert(next);
+        let saved = vault
+            .find_email(&account_email)
+            .cloned()
+            .context("the added account disappeared from the vault")?;
+        Ok((was_new, saved))
+    })?;
+
+    let switched = if use_account {
+        Some(accounts::switch_to(
+            &saved.email,
+            &config,
+            false,
+            false,
+            &progress_fn(cli.json),
+        )?)
+    } else {
+        None
+    };
+    clear_progress(cli.json);
+
     if cli.json {
-        print_json(&json!({
+        let mut value = json!({
             "added": was_new,
-            "email": account.email,
-            "label": account.display_label(),
-            "name": account.name,
-        }))?;
+            "email": saved.email,
+            "label": saved.display_label(),
+            "name": saved.name,
+        });
+        if let Some(outcome) = &switched {
+            value["switch"] = serde_json::to_value(outcome)?;
+        }
+        print_json(&value)?;
     } else {
         println!(
             "{} {} {}",
             "[ok]".green().bold(),
             if was_new { "Added" } else { "Updated" },
-            format!("{} ({})", account.display_label().bold(), account.email).dimmed()
+            format!("{} ({})", saved.display_label().bold(), saved.email).dimmed()
         );
         println!(
             "  {}",
-            format!("Switch with: ag {}", account.display_label()).dimmed()
+            format!("Switch with: ag {}", saved.display_label()).dimmed()
         );
-    }
-    if use_account {
-        let outcome = accounts::switch_to(
-            &account.email,
-            &config,
-            false,
-            false,
-            &progress_fn(cli.json),
-        )?;
-        clear_progress(cli.json);
-        if cli.json {
-            print_json(&outcome)?;
-        } else {
-            render::print_switch(&outcome);
+        if let Some(outcome) = &switched {
+            render::print_switch(outcome);
         }
     }
     Ok(())
@@ -486,20 +519,23 @@ fn cmd_login(account: &str, via_cli: bool, cli: &Cli) -> Result<()> {
     let index = model::resolve_index(&ctx.vault.accounts, account)?;
     let target = ctx.vault.accounts[index].clone();
     let label = target.display_label();
-    let is_active = ctx
-        .active_email
-        .as_deref()
-        .map(|email| email.eq_ignore_ascii_case(&target.email))
-        .unwrap_or(false);
+    let mut config = ctx.config.clone();
+    if cli.no_ui_reload {
+        config.ui_reload = false;
+    }
+    if cli.skip_onboarding {
+        config.skip_onboarding = true;
+    }
+    let interactive = !cli.json;
 
     if !cli.json {
         println!("Refreshing {} <{}>...", label.bold(), target.email.dimmed());
     }
     let fresh = if via_cli {
-        auth::add_via_cli(&ctx.config, Some(&label), Some(&target.email))
+        auth::add_via_cli(&ctx.config, Some(&label), Some(&target.email), interactive)
             .context("refreshing the account with the official CLI failed")?
     } else {
-        auth::add_account(&ctx.config, Some(&label), Some(&target.email))
+        auth::add_account(&ctx.config, Some(&label), Some(&target.email), interactive)
             .context("refreshing the account with native OAuth failed")?
     };
     if !fresh.email.eq_ignore_ascii_case(&target.email) {
@@ -510,31 +546,51 @@ fn cmd_login(account: &str, via_cli: bool, cli: &Cli) -> Result<()> {
         );
     }
 
-    let mut vault = ctx.vault.clone();
-    if let Some(saved) = vault.find_email_mut(&target.email) {
+    let target_email = target.email.clone();
+    let (saved, _) = store::update_vault(|vault| {
+        let saved = vault
+            .find_email_mut(&target_email)
+            .context("the account was removed while signing in")?;
         saved.credential = fresh.credential.clone();
         if fresh.name.is_some() {
             saved.name = fresh.name.clone();
         }
-    }
-    store::write_vault(&vault)?;
+        Ok(saved.clone())
+    })?;
 
-    if is_active {
-        let config = store::load_config()?;
-        let progress = progress_fn(cli.json);
-        let outcome = accounts::switch_to(&target.email, &config, true, false, &progress)?;
-        clear_progress(cli.json);
-        if cli.json {
-            print_json(&outcome)?;
-        } else {
-            render::print_switch(&outcome);
-        }
-    } else if cli.json {
-        print_json(&json!({
+    // Re-check after the browser flow: the user may have switched accounts in
+    // another terminal while signing in.
+    let is_active = store::read_active_credential()?
+        .and_then(|credential| credential.email())
+        .or_else(|| ctx.active_email.clone())
+        .map(|email| email.eq_ignore_ascii_case(&saved.email))
+        .unwrap_or(false);
+    let switched = if is_active {
+        Some(accounts::switch_to(
+            &saved.email,
+            &config,
+            true,
+            cli.restart,
+            &progress_fn(cli.json),
+        )?)
+    } else {
+        None
+    };
+    clear_progress(cli.json);
+
+    if cli.json {
+        let mut value = json!({
             "refreshed": true,
-            "email": target.email,
-            "label": label,
-        }))?;
+            "email": saved.email,
+            "label": saved.display_label(),
+            "name": saved.name,
+        });
+        if let Some(outcome) = &switched {
+            value["switch"] = serde_json::to_value(outcome)?;
+        }
+        print_json(&value)?;
+    } else if let Some(outcome) = &switched {
+        render::print_switch(outcome);
     } else {
         println!(
             "{} Refreshed {} <{}>",
@@ -547,8 +603,7 @@ fn cmd_login(account: &str, via_cli: bool, cli: &Cli) -> Result<()> {
 }
 
 fn cmd_adopt(label: Option<&str>, cli: &Cli) -> Result<()> {
-    let config = store::load_config()?;
-    let account = accounts::adopt_active(&config, label)?;
+    let account = accounts::adopt_active(label)?;
     if cli.json {
         print_json(&json!({
             "email": account.email,
@@ -567,12 +622,22 @@ fn cmd_adopt(label: Option<&str>, cli: &Cli) -> Result<()> {
 }
 
 fn cmd_remove(account: &str, yes: bool, cli: &Cli) -> Result<()> {
-    let config = store::load_config()?;
-    let _ = config;
-    let removed = accounts::remove_account(account)?;
-    if !yes && !cli.json {
-        // Removal is already done; in the future this can use the vault preview.
+    let target = accounts::find_account(account)?;
+    if !yes {
+        if cli.json || !io::stdin().is_terminal() {
+            bail!("pass --yes to remove an account in a non-interactive shell");
+        }
+        let answer = util::select_with_prompt(&format!(
+            "Remove {} <{}>? [y/N]: ",
+            target.display_label().bold(),
+            target.email.dimmed()
+        ))?;
+        if !matches!(answer.as_str(), "y" | "Y" | "yes" | "YES") {
+            println!("Cancelled.");
+            return Ok(());
+        }
     }
+    let removed = accounts::remove_account(&target.email)?;
     if cli.json {
         print_json(&json!({
             "removed": true,
@@ -780,6 +845,9 @@ fn cmd_watch(interval: Option<&str>, once: bool) -> Result<()> {
         Some(value) => util::parse_human_duration(value)?,
         None => config.poll_interval(),
     };
+    if duration.is_zero() {
+        bail!("the monitor interval must be greater than zero");
+    }
     accounts::watch(&config, duration, once)
 }
 
@@ -910,8 +978,8 @@ fn cmd_update(check: bool, force: bool, cli: &Cli) -> Result<()> {
 }
 
 fn cmd_logout(yes: bool, cli: &Cli) -> Result<()> {
-    if !yes && !cli.json {
-        if !io::stdin().is_terminal() {
+    if !yes {
+        if cli.json || !io::stdin().is_terminal() {
             bail!("pass --yes to sign out in a non-interactive shell");
         }
         let answer =

@@ -61,6 +61,16 @@ impl Credential {
         self.value.get("writer_id").and_then(Value::as_str)
     }
 
+    /// Whether this credential is allowed to represent `email`.
+    ///
+    /// Credentials without an embedded address are accepted for backward
+    /// compatibility; a known address must match.
+    pub fn belongs_to(&self, email: &str) -> bool {
+        self.email()
+            .map(|saved| saved.eq_ignore_ascii_case(email))
+            .unwrap_or(true)
+    }
+
     pub fn expires_at(&self) -> Option<DateTime<Utc>> {
         self.token()
             .and_then(|t| t.get("expiry"))
@@ -223,11 +233,6 @@ impl Vault {
         }
     }
 
-    pub fn remove(&mut self, query: &str) -> Result<SavedAccount> {
-        let idx = resolve_index(&self.accounts, query)?;
-        Ok(self.accounts.remove(idx))
-    }
-
     pub fn sort(&mut self) {
         self.accounts.sort_by(|a, b| {
             a.order
@@ -247,49 +252,9 @@ pub fn suggest_label(email: &str) -> String {
         .to_string()
 }
 
-pub fn resolve_index(accounts: &[SavedAccount], query: &str) -> Result<usize> {
-    let q = query.trim();
-    if q.is_empty() {
-        bail!("no account specified");
-    }
-    if let Ok(n) = q.parse::<usize>()
-        && n >= 1
-        && n <= accounts.len()
-    {
-        return Ok(n - 1);
-    }
-    let lower = q.to_lowercase();
-    if let Some(i) = accounts
-        .iter()
-        .position(|a| a.email.eq_ignore_ascii_case(q))
-    {
-        return Ok(i);
-    }
-    if let Some(i) = accounts
-        .iter()
-        .position(|a| a.label.eq_ignore_ascii_case(q))
-    {
-        return Ok(i);
-    }
-    if let Some(i) = accounts.iter().position(|a| {
-        a.email
-            .split('@')
-            .next()
-            .unwrap_or("")
-            .eq_ignore_ascii_case(q)
-    }) {
-        return Ok(i);
-    }
-    let matches: Vec<usize> = accounts
-        .iter()
-        .enumerate()
-        .filter(|(_, a)| {
-            a.email.to_lowercase().starts_with(&lower) || a.label.to_lowercase().starts_with(&lower)
-        })
-        .map(|(i, _)| i)
-        .collect();
+fn unique_match(accounts: &[SavedAccount], matches: Vec<usize>, query: &str) -> Result<usize> {
     match matches.as_slice() {
-        [] => bail!("no account matches '{q}'. Run `ag list` to see saved accounts."),
+        [] => bail!("no account matches '{query}'. Run `ag list` to see saved accounts."),
         [i] => Ok(*i),
         many => {
             let names: Vec<String> = many
@@ -299,8 +264,61 @@ pub fn resolve_index(accounts: &[SavedAccount], query: &str) -> Result<usize> {
                     format!("{} ({})", a.display_label(), a.email)
                 })
                 .collect();
-            bail!("'{q}' is ambiguous: {}", names.join(", "))
+            bail!("'{query}' is ambiguous: {}", names.join(", "))
         }
+    }
+}
+
+pub fn resolve_index(accounts: &[SavedAccount], query: &str) -> Result<usize> {
+    let q = query.trim();
+    if q.is_empty() {
+        bail!("no account specified");
+    }
+    // Numbers are indexes only. Never fall through to e-mail/label matching
+    // for an out-of-range number, or `ag 7` can silently switch to `7seven@…`.
+    if q.chars().all(|c| c.is_ascii_digit()) {
+        let n = q.parse::<usize>().map_err(|_| {
+            anyhow::anyhow!("no account {q}; valid numbers are 1..={}", accounts.len())
+        })?;
+        if n == 0 || n > accounts.len() {
+            bail!("no account {n}; valid numbers are 1..={}", accounts.len());
+        }
+        return Ok(n - 1);
+    }
+    let matching = |predicate: &dyn Fn(&SavedAccount) -> bool| -> Vec<usize> {
+        accounts
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| predicate(a))
+            .map(|(i, _)| i)
+            .collect()
+    };
+
+    let matches = matching(&|a| a.email.eq_ignore_ascii_case(q));
+    if !matches.is_empty() {
+        return unique_match(accounts, matches, q);
+    }
+    let matches = matching(&|a| a.label.eq_ignore_ascii_case(q));
+    if !matches.is_empty() {
+        return unique_match(accounts, matches, q);
+    }
+    let matches = matching(&|a| {
+        a.email
+            .split('@')
+            .next()
+            .unwrap_or("")
+            .eq_ignore_ascii_case(q)
+    });
+    if !matches.is_empty() {
+        return unique_match(accounts, matches, q);
+    }
+    let lower = q.to_lowercase();
+    let matches = matching(&|a| {
+        a.email.to_lowercase().starts_with(&lower) || a.label.to_lowercase().starts_with(&lower)
+    });
+    match matches.as_slice() {
+        [] => bail!("no account matches '{q}'. Run `ag list` to see saved accounts."),
+        _ => unique_match(accounts, matches, q),
     }
 }
 
@@ -884,7 +902,86 @@ mod tests {
     }
 
     #[test]
+    fn numbers_are_indexes_even_when_out_of_range() {
+        let accounts = accounts();
+        let error = resolve_index(&accounts, "7").unwrap_err().to_string();
+        assert!(error.contains("no account 7"), "{error}");
+
+        let numeric = vec![account("7seven@example.com", "seven", 0)];
+        let error = resolve_index(&numeric, "7").unwrap_err().to_string();
+        assert!(error.contains("no account 7"), "{error}");
+    }
+
+    #[test]
+    fn rejects_duplicate_labels_and_local_parts() {
+        let duplicate_labels = vec![
+            account("sam@home.example", "sam", 0),
+            account("sam@work.example", "sam", 1),
+        ];
+        let error = resolve_index(&duplicate_labels, "sam")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("ambiguous"), "{error}");
+
+        let duplicate_local_parts = vec![
+            account("alice@home.example", "home", 0),
+            account("alice@work.example", "work", 1),
+        ];
+        let error = resolve_index(&duplicate_local_parts, "alice")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("ambiguous"), "{error}");
+    }
+
+    #[test]
     fn suggests_clean_labels() {
         assert_eq!(suggest_label("jane.doe+ag@example.com"), "jane-doe-ag");
+    }
+
+    #[test]
+    fn upsert_preserves_identity_fields_and_adds_in_order() {
+        let mut vault = Vault::default();
+        let mut first = account("alice@home.example", "home", 0);
+        first.added_at = "2025-01-01T00:00:00Z".into();
+        first.last_used_at = Some("2025-02-01T00:00:00Z".into());
+        assert!(vault.upsert(first));
+
+        let mut update = account("alice@home.example", "", 99);
+        update.credential = json!({"token": {"access_token": "new"}});
+        assert!(!vault.upsert(update));
+        assert_eq!(vault.accounts[0].display_label(), "home");
+        assert_eq!(vault.accounts[0].added_at, "2025-01-01T00:00:00Z");
+        assert_eq!(
+            vault.accounts[0].last_used_at.as_deref(),
+            Some("2025-02-01T00:00:00Z")
+        );
+        assert_eq!(vault.accounts[0].credential["token"]["access_token"], "new");
+
+        assert!(vault.upsert(account("bob@work.example", "work", 0)));
+        assert_eq!(vault.accounts[1].order, 1);
+    }
+
+    #[test]
+    fn credential_identity_must_match_when_known() {
+        let mut cred = Credential::from_value(json!({"token": {}})).unwrap();
+        assert!(cred.belongs_to("alice@home.example"));
+
+        cred.set_email("alice@home.example");
+        assert!(cred.belongs_to("ALICE@home.example"));
+        assert!(!cred.belongs_to("bob@work.example"));
+    }
+
+    #[test]
+    fn rejects_malformed_credentials() {
+        let bad = SavedAccount {
+            email: "bad@work.example".into(),
+            name: None,
+            label: "bad".into(),
+            credential: json!({}),
+            added_at: String::new(),
+            last_used_at: None,
+            order: 0,
+        };
+        assert!(bad.credential().is_err());
     }
 }
