@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.2.2 - 2026-12-14
+
+### Changed
+
+- Release binaries are about half the size: 5.9 MiB instead of 11.9 MiB.
+  This comes from size-optimized code generation, abort-on-panic, dropping
+  unused HTTP/2 and charset support from the HTTP client, and using rustls's
+  smaller `ring` crypto backend instead of `aws-lc-rs`.
+- TLS 1.2/1.3, the system trust store, and proxy support are retained. The
+  `ring` backend does not provide post-quantum key exchange.
+
 ## 1.2.1 - 2026-12-14
 
 ### Fixed

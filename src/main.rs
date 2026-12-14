@@ -193,6 +193,10 @@ fn main() {
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
+    // `reqwest` is built with `rustls-no-provider`; install the smaller ring
+    // backend before any HTTP client is created.
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let cli = Cli::parse();
     let color =
         !cli.no_color && io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
