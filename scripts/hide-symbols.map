@@ -1,0 +1,6 @@
+/* The release executable exports no symbols of its own. Keeping the dynamic
+   symbol table minimal matters on the old-glibc build image, whose default
+   linker otherwise exports every global Rust symbol. */
+{
+  local: *;
+};

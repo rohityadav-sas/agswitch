@@ -89,10 +89,16 @@ jobs:
 
       - name: Build
         uses: houseabsolute/actions-rust-cross@v1
+        env:
+          # The cross image's default GNU ld exports every global symbol in
+          # the PIE, adding ~1.6 MiB of dynamic symbol data. Hide internal
+          # symbols so the release stays around 6 MiB.
+          RUSTFLAGS: -C link-arg=-Wl,--version-script=scripts/hide-symbols.map
         with:
           command: build
           target: x86_64-unknown-linux-gnu
           args: --locked --release
+          cross-version: 0.2.5
           # Use cross's older-glibc image so the release runs on distributions
           # older than the current ubuntu-latest runner.
           force-use-cross: true
@@ -104,6 +110,17 @@ jobs:
           mkdir -p dist
           cp target/x86_64-unknown-linux-gnu/release/ag dist/ag-linux-x86_64
           ./dist/ag-linux-x86_64 --version
+          size=$(stat -c %s dist/ag-linux-x86_64)
+          exported=$(nm -D --defined-only dist/ag-linux-x86_64 | wc -l | tr -d ' ')
+          printf 'size=%s bytes, exported symbols=%s\n' "$size" "$exported"
+          if [ "$size" -gt 7000000 ]; then
+            printf '::error::release binary is unexpectedly large (%s bytes)\n' "$size"
+            exit 1
+          fi
+          if [ "$exported" -gt 100 ]; then
+            printf '::error::release binary exports %s internal symbols\n' "$exported"
+            exit 1
+          fi
 
       - uses: actions/upload-artifact@v4
         with:
