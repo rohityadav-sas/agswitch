@@ -1,0 +1,1528 @@
+use anyhow::{Context, Result, bail};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use crate::auth::{self, RefreshOutcome};
+use crate::cdp;
+use crate::history;
+use crate::model::{
+    AccountView, Config, Credential, ModelInfo, QuotaData, SavedAccount, State, TierData, Vault,
+    ls_email, ls_name, ls_tier_name, resolve_index, suggest_label,
+};
+use crate::quota::{ApiClient, LsClient, QuotaError};
+use crate::store;
+use crate::util::{self, DaemonInfo};
+
+pub struct AppContext {
+    pub config: Config,
+    pub vault: Vault,
+    pub state: State,
+    pub active: Option<Credential>,
+    pub active_email: Option<String>,
+    pub daemon: Option<DaemonInfo>,
+}
+
+#[derive(Debug)]
+pub struct RefreshOutput {
+    pub views: Vec<AccountView>,
+    pub vault: Vault,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SwitchOutcome {
+    pub email: String,
+    pub label: String,
+    pub restarted: bool,
+    pub hot_swap: bool,
+    pub ui_reloaded: bool,
+    pub app_was_running: bool,
+    pub already_active: bool,
+    pub duration_ms: u128,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReloadMode {
+    Window,
+    LanguageServer,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReloadOutcome {
+    pub mode: ReloadMode,
+    pub email: Option<String>,
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DoctorLevel {
+    Good,
+    Warn,
+    Bad,
+    Info,
+}
+
+#[derive(Debug, Clone)]
+pub struct DoctorLine {
+    pub level: DoctorLevel,
+    pub title: String,
+    pub detail: String,
+}
+
+impl DoctorLine {
+    pub fn new(level: DoctorLevel, title: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            level,
+            title: title.into(),
+            detail: detail.into(),
+        }
+    }
+}
+
+pub fn load_context() -> Result<AppContext> {
+    util::ensure_layout()?;
+    let config = store::load_config()?;
+    let mut vault = store::read_vault()?;
+    let mut state = store::load_state()?;
+    let active = store::read_active_credential()?;
+    let daemon = util::current_daemon();
+    let mut active_email = active.as_ref().and_then(|c| c.email());
+    let mut ls_status: Option<Value> = None;
+
+    if active.is_some()
+        && let Some(d) = &daemon
+        && let Ok(client) = LsClient::new(d)
+        && let Ok(status) = client.get_user_status()
+    {
+        if let Some(email) = ls_email(&status) {
+            active_email = Some(email);
+        }
+        ls_status = Some(status);
+    }
+    if active.is_some() && active_email.is_none() {
+        active_email = state.last_active.clone();
+    }
+
+    if let (Some(cred), Some(email)) = (&active, &active_email) {
+        let ls_name = ls_status.as_ref().and_then(ls_name);
+        let existing = vault.find_email(email);
+        let vault_expiry = existing
+            .and_then(|a| a.credential().ok())
+            .and_then(|c| c.expires_at());
+        let keyring_is_newer = match vault_expiry {
+            Some(vault_exp) => cred.expires_at().map(|k| k > vault_exp).unwrap_or(false),
+            None => true,
+        };
+        let needs = match existing {
+            None => true,
+            Some(a) => {
+                (keyring_is_newer && a.credential != cred.value)
+                    || (a.name.is_none() && ls_name.is_some())
+            }
+        };
+        if needs {
+            let mut account = SavedAccount {
+                email: email.clone(),
+                name: ls_name,
+                label: existing
+                    .map(|a| a.label.clone())
+                    .filter(|l| !l.trim().is_empty())
+                    .unwrap_or_else(|| suggest_label(email)),
+                credential: cred.value.clone(),
+                added_at: util::now_rfc3339(),
+                last_used_at: None,
+                order: existing.map(|a| a.order).unwrap_or(i64::MAX),
+            };
+            if let Some(a) = existing {
+                account.added_at = a.added_at.clone();
+                account.last_used_at = a.last_used_at.clone();
+                account.order = a.order;
+            }
+            vault.upsert(account);
+            store::write_vault(&vault)?;
+        }
+    }
+
+    if let Some(email) = &active_email {
+        state.last_active = Some(email.clone());
+    }
+
+    Ok(AppContext {
+        config,
+        vault,
+        state,
+        active,
+        active_email,
+        daemon,
+    })
+}
+
+pub fn cached_views(ctx: &AppContext) -> Vec<AccountView> {
+    views_from(
+        &ctx.vault,
+        &ctx.state,
+        ctx.active_email.as_deref(),
+        ctx.active.as_ref(),
+    )
+}
+
+fn views_from(
+    vault: &Vault,
+    state: &State,
+    active_email: Option<&str>,
+    active: Option<&Credential>,
+) -> Vec<AccountView> {
+    let mut out = Vec::new();
+    for account in &vault.accounts {
+        let cache = state.get_cache(&account.email);
+        let is_active = active_email
+            .map(|e| e.eq_ignore_ascii_case(&account.email))
+            .unwrap_or(false);
+        let active_cred = if is_active { active } else { None };
+        let token_expires_at = account
+            .credential()
+            .ok()
+            .and_then(|c| c.expires_at())
+            .map(|d| d.timestamp())
+            .or_else(|| {
+                active_cred
+                    .and_then(|c| c.expires_at())
+                    .map(|d| d.timestamp())
+            })
+            .or_else(|| cache.and_then(|c| c.token_expires_at));
+        let refresh_token_present = account
+            .credential()
+            .ok()
+            .and_then(|c| c.refresh_token().map(str::to_string))
+            .is_some();
+        out.push(AccountView {
+            email: account.email.clone(),
+            label: account.display_label(),
+            name: account
+                .name
+                .clone()
+                .or_else(|| cache.and_then(|c| c.user_name.clone())),
+            active: is_active,
+            saved: true,
+            tier: cache.and_then(|c| c.tier.clone()),
+            quota: cache.and_then(|c| c.quota.clone()),
+            models: cache.and_then(|c| c.models.clone()),
+            credits: cache.and_then(|c| c.credits.clone()),
+            fetched_at: cache.and_then(|c| c.fetched_at),
+            error: cache.and_then(|c| c.last_error.clone()),
+            reauth_required: cache.map(|c| c.reauth_required).unwrap_or(false),
+            token_expires_at,
+            refresh_token_present,
+            plan_name: cache.and_then(|c| c.plan_name.clone()),
+        });
+    }
+    out
+}
+
+struct Job {
+    index: usize,
+    email: String,
+    credential: Credential,
+    cached_tier: Option<TierData>,
+    tier_fetched_at: Option<i64>,
+}
+
+struct AccountFetch {
+    credential: Credential,
+    name: Option<String>,
+    tier: Option<TierData>,
+    tier_fetched_at: Option<i64>,
+    quota: Option<QuotaData>,
+    models: Option<Vec<ModelInfo>>,
+    credits: Option<crate::model::Credits>,
+    plan_name: Option<String>,
+    error: Option<String>,
+    reauth: bool,
+    token_expires_at: Option<i64>,
+    fetched_at: Option<i64>,
+}
+
+fn refresh_one(job: Job, config: &Config, api: &ApiClient, include_models: bool) -> AccountFetch {
+    let mut cred = job.credential;
+    let mut error = None;
+    let mut reauth = false;
+    let mut name = None;
+    let now = util::now_ts();
+
+    match auth::ensure_fresh(&mut cred, config) {
+        RefreshOutcome::StillValid => {}
+        RefreshOutcome::Refreshed(t) => {
+            if let Some(idt) = t.id_token.as_deref()
+                && let Some(claims) = crate::model::decode_jwt_payload(idt)
+            {
+                name = claims
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+            }
+        }
+        RefreshOutcome::ReauthRequired(msg) => {
+            reauth = true;
+            error = Some(format!("sign-in required: {msg}"));
+        }
+        RefreshOutcome::Error(msg) => {
+            error = Some(msg);
+        }
+    }
+    let mut token_expires_at = cred.expires_at().map(|d| d.timestamp());
+
+    let mut tier = job.cached_tier.clone();
+    let mut tier_fetched_at = job.tier_fetched_at;
+    let needs_tier = tier.is_none() || tier_fetched_at.map(|ts| now - ts > 600).unwrap_or(true);
+    if needs_tier && !reauth {
+        match api.load_code_assist(&cred) {
+            Ok(v) => {
+                let t = TierData::from_load_code_assist(&v);
+                if !t.name.is_empty() {
+                    tier = Some(t);
+                    tier_fetched_at = Some(now);
+                }
+            }
+            Err(e) => {
+                if error.is_none() {
+                    error = Some(format!("could not read plan: {e}"));
+                }
+            }
+        }
+    }
+
+    let project = tier.as_ref().and_then(|t| t.project.clone());
+    let mut quota = None;
+    let mut models = None;
+    if !reauth {
+        match api.quota(&cred, project.as_deref()) {
+            Ok(q) => quota = Some(q),
+            Err(QuotaError::Unauthorized) => {
+                if let Some(rt) = cred.refresh_token().map(str::to_string) {
+                    match auth::refresh_token(config, &rt) {
+                        RefreshOutcome::Refreshed(t) => {
+                            cred.set_tokens(
+                                &t.access_token,
+                                t.expires_in,
+                                t.refresh_token.as_deref(),
+                                t.id_token.as_deref(),
+                            );
+                            token_expires_at = cred.expires_at().map(|d| d.timestamp());
+                            if let Some(idt) = t.id_token.as_deref()
+                                && let Some(claims) = crate::model::decode_jwt_payload(idt)
+                            {
+                                name = claims
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string);
+                            }
+                            match api.quota(&cred, project.as_deref()) {
+                                Ok(q) => quota = Some(q),
+                                Err(e) => error = Some(e.to_string()),
+                            }
+                        }
+                        RefreshOutcome::ReauthRequired(msg) => {
+                            reauth = true;
+                            error = Some(format!("sign-in required: {msg}"));
+                        }
+                        RefreshOutcome::Error(msg) => error = Some(msg),
+                        RefreshOutcome::StillValid => {}
+                    }
+                } else {
+                    reauth = true;
+                    error = Some("access token expired and no refresh token is saved".into());
+                }
+            }
+            Err(e) => error = Some(e.to_string()),
+        }
+    }
+
+    if include_models && quota.is_some() && !reauth {
+        match api.models(&cred, project.as_deref()) {
+            Ok(m) => models = Some(m),
+            Err(e) => {
+                if error.is_none() {
+                    error = Some(format!("could not list models: {e}"));
+                }
+            }
+        }
+    }
+
+    let has_quota = quota.is_some();
+    AccountFetch {
+        credential: cred,
+        name,
+        tier,
+        tier_fetched_at,
+        quota,
+        models,
+        credits: None,
+        plan_name: None,
+        error,
+        reauth,
+        token_expires_at,
+        fetched_at: if has_quota { Some(now) } else { None },
+    }
+}
+
+pub fn refresh_views(ctx: &AppContext, force: bool, include_models: bool) -> Result<RefreshOutput> {
+    let _lock = util::lock_exclusive()?;
+    let mut vault = store::read_vault()?;
+    let mut state = store::load_state()?;
+    let active = store::read_active_credential()?;
+    let active_email = active
+        .as_ref()
+        .and_then(|c| c.email())
+        .or_else(|| ctx.active_email.clone());
+    let config = ctx.config.clone();
+    let now = util::now_ts();
+    let ttl = config.cache_ttl().as_secs() as i64;
+
+    let jobs: Vec<Job> = vault
+        .accounts
+        .iter()
+        .enumerate()
+        .filter_map(|(index, account)| {
+            let cache = state.get_cache(&account.email);
+            let stale = force
+                || cache
+                    .and_then(|c| c.fetched_at)
+                    .map(|ts| now - ts >= ttl)
+                    .unwrap_or(true);
+            if !stale {
+                return None;
+            }
+            let credential = account.credential().ok()?;
+            Some(Job {
+                index,
+                email: account.email.clone(),
+                credential,
+                cached_tier: cache.and_then(|c| c.tier.clone()),
+                tier_fetched_at: cache.and_then(|c| c.tier_fetched_at),
+            })
+        })
+        .collect();
+
+    let api = ApiClient::new(&config)?;
+    let results: Vec<(usize, AccountFetch)> = if jobs.is_empty() {
+        Vec::new()
+    } else {
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for job in jobs {
+                let cfg = config.clone();
+                let api = api.clone();
+                let index = job.index;
+                handles.push(scope.spawn(move || {
+                    let email = job.email.clone();
+                    (index, email, refresh_one(job, &cfg, &api, include_models))
+                }));
+            }
+            handles
+                .into_iter()
+                .filter_map(|h| h.join().ok())
+                .map(|(index, _email, fetch)| (index, fetch))
+                .collect()
+        })
+    };
+
+    for (index, fetch) in results {
+        if index >= vault.accounts.len() {
+            continue;
+        }
+        let email = vault.accounts[index].email.clone();
+        if let Some(name) = fetch.name {
+            vault.accounts[index].name = Some(name);
+        }
+        vault.accounts[index].set_credential(&fetch.credential);
+        {
+            let cache = state.cache_for(&email);
+            if let Some(q) = fetch.quota {
+                history::record_quota(&email, &q, "api")?;
+                cache.quota = Some(q);
+                cache.fetched_at = fetch.fetched_at;
+            }
+            if fetch.tier.is_some() {
+                cache.tier = fetch.tier;
+                cache.tier_fetched_at = fetch.tier_fetched_at;
+            }
+            if fetch.models.is_some() {
+                cache.models = fetch.models;
+            }
+            if fetch.credits.is_some() {
+                cache.credits = fetch.credits;
+            }
+            if fetch.plan_name.is_some() {
+                cache.plan_name = fetch.plan_name;
+            }
+            cache.token_expires_at = fetch.token_expires_at;
+            cache.reauth_required = fetch.reauth;
+            cache.last_error = fetch.error;
+        }
+    }
+
+    if let (Some(d), Some(active_email)) = (&ctx.daemon, &active_email)
+        && let Ok(ls) = LsClient::new(d)
+    {
+        if let Ok(status) = ls.get_user_status() {
+            let cache = state.cache_for(active_email);
+            if let Some(name) = ls_name(&status) {
+                cache.user_name = Some(name.clone());
+                if let Some(account) = vault.find_email_mut(active_email) {
+                    account.name = Some(name);
+                }
+            }
+            if let Some(tier_name) = ls_tier_name(&status) {
+                cache.plan_name = Some(tier_name.clone());
+                let id = status
+                    .pointer("/userStatus/userTier/id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_string();
+                let project = cache.tier.as_ref().and_then(|t| t.project.clone());
+                let upgrade = cache.tier.as_ref().and_then(|t| t.upgrade_url.clone());
+                cache.tier = Some(TierData {
+                    id,
+                    name: tier_name,
+                    description: None,
+                    project,
+                    paid: true,
+                    upgrade_url: upgrade,
+                });
+            }
+            cache.credits = crate::model::credits_from_ls(&status);
+            cache.reauth_required = false;
+            if let Some(exp) = active.as_ref().and_then(|c| c.expires_at()) {
+                cache.token_expires_at = Some(exp.timestamp());
+            }
+        }
+        let quota_is_stale = force
+            || state
+                .get_cache(active_email)
+                .and_then(|c| c.fetched_at)
+                .map(|ts| now - ts >= ttl)
+                .unwrap_or(true);
+        if quota_is_stale && let Ok(q) = ls.quota() {
+            history::record_quota(active_email, &q, "ls")?;
+            let cache = state.cache_for(active_email);
+            cache.quota = Some(q);
+            cache.fetched_at = Some(util::now_ts());
+            cache.last_error = None;
+            cache.reauth_required = false;
+        }
+    }
+
+    store::write_vault(&vault)?;
+    store::save_state(&state)?;
+    let views = views_from(&vault, &state, active_email.as_deref(), active.as_ref());
+    Ok(RefreshOutput { views, vault })
+}
+
+pub fn list_views(force: bool, include_models: bool) -> Result<RefreshOutput> {
+    let ctx = load_context()?;
+    refresh_views(&ctx, force, include_models)
+}
+
+pub fn adopt_active(config: &Config, label: Option<&str>) -> Result<SavedAccount> {
+    let ctx = load_context()?;
+    let _ = config;
+    let cred = ctx
+        .active
+        .clone()
+        .context("no active Antigravity credential was found")?;
+    let email = ctx
+        .active_email
+        .clone()
+        .or_else(|| cred.email())
+        .context("could not determine the active account's email")?;
+    let name = ctx
+        .daemon
+        .as_ref()
+        .and_then(|d| LsClient::new(d).ok())
+        .and_then(|c| c.get_user_status().ok())
+        .and_then(|v| ls_name(&v));
+    let mut vault = ctx.vault.clone();
+    let existing = vault.find_email(&email);
+    let account = SavedAccount {
+        email: email.clone(),
+        name: name.or_else(|| existing.and_then(|a| a.name.clone())),
+        label: label
+            .map(str::to_string)
+            .filter(|l| !l.trim().is_empty())
+            .or_else(|| existing.map(|a| a.label.clone()))
+            .unwrap_or_else(|| suggest_label(&email)),
+        credential: cred.value.clone(),
+        added_at: existing
+            .map(|a| a.added_at.clone())
+            .unwrap_or_else(util::now_rfc3339),
+        last_used_at: existing.and_then(|a| a.last_used_at.clone()),
+        order: existing.map(|a| a.order).unwrap_or(i64::MAX),
+    };
+    vault.upsert(account.clone());
+    store::write_vault(&vault)?;
+    Ok(vault.find_email(&email).cloned().unwrap_or(account))
+}
+
+pub fn switch_to(
+    query: &str,
+    config: &Config,
+    force: bool,
+    force_restart: bool,
+    progress: &dyn Fn(&str),
+) -> Result<SwitchOutcome> {
+    let started = Instant::now();
+    let timing = std::env::var_os("AGSWITCH_TIMING").is_some();
+    let stamp = |label: &str| {
+        if timing {
+            eprintln!("[timing {:>6.2}s] {label}", started.elapsed().as_secs_f64());
+        }
+    };
+    util::ensure_layout()?;
+    let _lock = util::lock_exclusive()?;
+    let mut vault = store::read_vault()?;
+    let mut state = store::load_state()?;
+    let active = store::read_active_credential()?;
+    let daemon = util::current_daemon();
+    let app_pid = util::find_app_pid();
+    stamp("loaded state");
+
+    let idx = resolve_index(&vault.accounts, query)?;
+    let target_email = vault.accounts[idx].email.clone();
+    let target_label = vault.accounts[idx].display_label();
+    let active_email = active.as_ref().and_then(|c| c.email());
+    let already_active = active_email
+        .as_ref()
+        .map(|e| e.eq_ignore_ascii_case(&target_email))
+        .unwrap_or(false);
+
+    if already_active && !force {
+        return Ok(SwitchOutcome {
+            email: target_email,
+            label: target_label,
+            restarted: false,
+            hot_swap: false,
+            ui_reloaded: false,
+            app_was_running: app_pid.is_some(),
+            already_active: true,
+            duration_ms: started.elapsed().as_millis(),
+        });
+    }
+
+    progress(&format!("Preparing {}...", target_label));
+    let mut target = vault.accounts[idx].credential()?;
+    match auth::ensure_fresh(&mut target, config) {
+        RefreshOutcome::StillValid | RefreshOutcome::Refreshed(_) => {}
+        RefreshOutcome::ReauthRequired(msg) => {
+            bail!(
+                "{} needs to sign in again ({msg}). Run `ag login` to refresh it.",
+                target_email
+            )
+        }
+        RefreshOutcome::Error(msg) => {
+            bail!("could not refresh {target_email}: {msg}");
+        }
+    }
+    vault.accounts[idx].set_credential(&target);
+    stamp("target credential ready");
+
+    if let (Some(active_cred), Some(email)) = (&active, &active_email)
+        && let Some(account) = vault.find_email_mut(email)
+    {
+        let keyring_expiry = active_cred.expires_at();
+        let vault_expiry = account.credential().ok().and_then(|c| c.expires_at());
+        let keyring_is_newer = match vault_expiry {
+            Some(vault_exp) => keyring_expiry.map(|k| k > vault_exp).unwrap_or(false),
+            None => true,
+        };
+        if keyring_is_newer {
+            account.credential = active_cred.value.clone();
+        }
+    }
+
+    if let Some(active_cred) = &active {
+        let email = active_email
+            .clone()
+            .or_else(|| active_cred.email())
+            .unwrap_or_else(|| "active".into());
+        history::record_event(Some(&email), "snapshot", None)?;
+    }
+    store::write_vault(&vault)?;
+    stamp("vault saved");
+
+    if app_pid.is_none() {
+        maybe_mark_onboarding(config, &target_email);
+        store::write_active_credential(&target)?;
+        finish_switch(&mut vault, &mut state, &target_email, started, false, false)?;
+        return Ok(SwitchOutcome {
+            email: target_email,
+            label: target_label,
+            restarted: false,
+            hot_swap: false,
+            ui_reloaded: false,
+            app_was_running: false,
+            already_active: false,
+            duration_ms: started.elapsed().as_millis(),
+        });
+    }
+
+    if config.fast_switch
+        && !force_restart
+        && let Some(d) = &daemon
+    {
+        progress(&format!("Switching to {}...", target_label));
+        match fast_swap(d, active.as_ref(), &target, &target_email) {
+            Ok(()) => {
+                stamp("hot swap verified");
+                maybe_mark_onboarding(config, &target_email);
+                finish_switch(&mut vault, &mut state, &target_email, started, false, true)?;
+                let ui_reloaded = if config.ui_reload {
+                    match cdp::app_port() {
+                        Some(port) => {
+                            progress("Refreshing the Antigravity window...");
+                            match cdp::reload_renderer(port) {
+                                Ok(()) => {
+                                    stamp("window reload requested");
+                                    true
+                                }
+                                Err(e) => {
+                                    stamp(&format!("window reload failed ({e:#})"));
+                                    false
+                                }
+                            }
+                        }
+                        None => false,
+                    }
+                } else {
+                    false
+                };
+                stamp("finished");
+                return Ok(SwitchOutcome {
+                    email: target_email,
+                    label: target_label,
+                    restarted: false,
+                    hot_swap: true,
+                    ui_reloaded,
+                    app_was_running: true,
+                    already_active: false,
+                    duration_ms: started.elapsed().as_millis(),
+                });
+            }
+            Err(e) => {
+                stamp(&format!(
+                    "hot swap failed ({e:#}); falling back to a restart"
+                ));
+                progress("The in-place switch did not take; restarting the language server...");
+            }
+        }
+    }
+
+    maybe_mark_onboarding(config, &target_email);
+    let restart_log = store::load_restarts();
+    let recent = store::recent_kills(&restart_log);
+    let old_ls = daemon.as_ref().map(|d| d.pid).or_else(util::find_ls_pid);
+
+    let new_daemon: DaemonInfo = if recent.len() >= 2 || old_ls.is_none() {
+        progress("Restarting Antigravity...");
+        let d = full_restart(&target, app_pid.unwrap_or(0), progress)?;
+        let _ = store::save_restarts(&store::RestartLog::default());
+        d
+    } else {
+        let Some(old_pid) = old_ls else {
+            unreachable!("the full-restart branch handles a missing language server")
+        };
+        progress("Restarting Antigravity's language server...");
+        util::send_signal(old_pid, util::SIGTERM);
+        let exited = util::wait_pid_gone(old_pid, Duration::from_secs(6));
+        stamp(if exited {
+            "language server exited"
+        } else {
+            "language server did not exit"
+        });
+        if !exited {
+            util::send_signal(old_pid, util::SIGKILL);
+            let _ = util::wait_pid_gone(old_pid, Duration::from_secs(2));
+        }
+        progress("Applying the account...");
+        store::write_active_credential(&target)?;
+        stamp("active credential written");
+        let mut log = store::load_restarts();
+        log.kills.push(util::now_ts());
+        log.kills.retain(|ts| *ts >= util::now_ts() - 120);
+        let _ = store::save_restarts(&log);
+        progress("Waiting for Antigravity to come back...");
+        match util::wait_for_new_daemon(old_pid, Duration::from_secs(10)) {
+            Ok(d) => {
+                stamp("new language server is up");
+                d
+            }
+            Err(_) => {
+                progress("The language server did not return; restarting Antigravity...");
+                full_restart(&target, app_pid.unwrap_or(0), progress)?
+            }
+        }
+    };
+
+    progress("Verifying the active account...");
+    if let Err(e) = verify_active(&new_daemon, &target_email) {
+        let _ = restore_previous(active.as_ref(), app_pid.is_some());
+        return Err(
+            e.context("the switch could not be verified; the previous account was restored")
+        );
+    }
+    stamp("account verified");
+
+    finish_switch(&mut vault, &mut state, &target_email, started, true, true)?;
+    stamp("finished");
+    Ok(SwitchOutcome {
+        email: target_email,
+        label: target_label,
+        restarted: true,
+        hot_swap: false,
+        ui_reloaded: true,
+        app_was_running: true,
+        already_active: false,
+        duration_ms: started.elapsed().as_millis(),
+    })
+}
+
+/// Refresh Antigravity's window without changing the active account.
+///
+/// When the app exposes a DevTools port this reloads just the renderer. Without
+/// one, it restarts the language server so the app reloads its windows itself.
+pub fn reload_ui(config: &Config, progress: &dyn Fn(&str)) -> Result<ReloadOutcome> {
+    if util::find_app_pid().is_none() {
+        bail!("Antigravity is not running; there is no window to reload");
+    }
+
+    let active = store::read_active_credential()?;
+    let active_email = active.as_ref().and_then(|c| c.email());
+    let label = active_email.as_ref().and_then(|email| {
+        store::read_vault()
+            .ok()
+            .and_then(|vault| vault.find_email(email).map(|a| a.display_label()))
+    });
+    if config.skip_onboarding
+        && let Some(email) = &active_email
+    {
+        let _ = crate::onboarding::mark_accepted(email);
+    }
+
+    if let Some(port) = cdp::app_port() {
+        progress("Refreshing the Antigravity window...");
+        match cdp::reload_renderer(port) {
+            Ok(()) => {
+                return Ok(ReloadOutcome {
+                    mode: ReloadMode::Window,
+                    email: active_email,
+                    label,
+                });
+            }
+            Err(e) => {
+                progress(&format!(
+                    "The DevTools reload failed ({e:#}); restarting the language server..."
+                ));
+            }
+        }
+    } else {
+        progress("No DevTools port; restarting Antigravity's language server...");
+    }
+
+    let email = active_email.context("no active account; run `ag <account>` first")?;
+    let outcome = switch_to(&email, config, true, true, progress)?;
+    Ok(ReloadOutcome {
+        mode: ReloadMode::LanguageServer,
+        email: Some(outcome.email),
+        label: Some(outcome.label),
+    })
+}
+
+/// Switch the account inside the running language server: sign the current
+/// session out, write the target credential to the keyring, then nudge the
+/// server to load it. The UI observes the auth change and refreshes in place.
+/// On failure the previous credential is restored and the caller falls back to
+/// restarting the language server.
+fn fast_swap(
+    daemon: &DaemonInfo,
+    previous: Option<&Credential>,
+    target: &Credential,
+    expected_email: &str,
+) -> Result<()> {
+    let timing = std::env::var_os("AGSWITCH_TIMING").is_some();
+    let started = Instant::now();
+    let stamp = |label: String| {
+        if timing {
+            eprintln!("[fast {:>5.2}s] {label}", started.elapsed().as_secs_f64());
+        }
+    };
+    let control = LsClient::with_timeout(daemon, Duration::from_secs(3))?;
+    control
+        .get_user_status()
+        .context("the language server is not responding")?;
+    stamp("language server reachable".into());
+    control
+        .auth_logout()
+        .context("the language server refused to sign out the current account")?;
+    stamp("signed out the old session".into());
+
+    if let Err(e) = store::write_active_credential(target) {
+        rollback_keyring(previous, &control);
+        return Err(e).context("writing the new account to the keyring");
+    }
+    stamp("wrote the new credential".into());
+
+    // The LS re-authenticates with Google after the swap. That bootstrap often
+    // takes 2-4 seconds, so do not fall back to the much slower LS restart
+    // while it is still working.
+    let verify_client = LsClient::with_timeout(daemon, Duration::from_secs(2))?;
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut last = String::new();
+    let mut attempt = 0;
+    while Instant::now() < deadline {
+        let has = control.has_auth_token().unwrap_or(false);
+        stamp(format!("attempt {attempt}: has token={has}"));
+        match verify_client.get_user_status() {
+            Ok(status) => {
+                if let Some(email) = ls_email(&status) {
+                    stamp(format!("attempt {attempt}: status email={email}"));
+                    if email.eq_ignore_ascii_case(expected_email) {
+                        return Ok(());
+                    }
+                    last = email;
+                }
+            }
+            Err(e) => {
+                stamp(format!("attempt {attempt}: status error={e}"));
+                last = e.to_string();
+            }
+        }
+        attempt += 1;
+        std::thread::sleep(Duration::from_millis(80));
+    }
+
+    rollback_keyring(previous, &control);
+    bail!(
+        "Antigravity kept reporting '{}' instead of '{}'",
+        if last.is_empty() { "no account" } else { &last },
+        expected_email
+    )
+}
+
+fn rollback_keyring(previous: Option<&Credential>, ls: &LsClient) {
+    match previous {
+        Some(cred) => {
+            let _ = store::write_active_credential(cred);
+        }
+        None => {
+            let _ = store::delete_active_credential();
+        }
+    }
+    let _ = ls.has_auth_token();
+}
+
+fn maybe_mark_onboarding(config: &Config, email: &str) {
+    if config.skip_onboarding {
+        let _ = crate::onboarding::mark_accepted(email);
+    }
+}
+
+fn finish_switch(
+    vault: &mut Vault,
+    state: &mut State,
+    email: &str,
+    _started: Instant,
+    _restarted: bool,
+    _app_was_running: bool,
+) -> Result<()> {
+    if let Some(account) = vault.find_email_mut(email) {
+        account.last_used_at = Some(util::now_rfc3339());
+    }
+    state.last_active = Some(email.to_string());
+    state.last_switch_ts = Some(util::now_ts());
+    store::write_vault(vault)?;
+    store::save_state(state)?;
+    history::record_event(Some(email), "switch", None)?;
+    Ok(())
+}
+
+fn full_restart(
+    target: &Credential,
+    old_app_pid: u32,
+    progress: &dyn Fn(&str),
+) -> Result<DaemonInfo> {
+    let app_args = util::find_app_args();
+    let old_ls_pid = util::current_daemon()
+        .map(|d| d.pid)
+        .or_else(util::find_ls_pid);
+    if old_app_pid > 0 || util::find_app_pid().is_some() {
+        progress("Closing Antigravity...");
+        if !util::terminate_app(Duration::from_secs(8)) {
+            bail!("could not close Antigravity; close it manually and try again");
+        }
+    }
+    if let Some(pid) = old_ls_pid
+        && util::pid_alive(pid)
+    {
+        util::send_signal(pid, util::SIGTERM);
+        if !util::wait_pid_gone(pid, Duration::from_secs(4)) {
+            util::send_signal(pid, util::SIGKILL);
+            let _ = util::wait_pid_gone(pid, Duration::from_secs(2));
+        }
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    store::write_active_credential(target)?;
+    progress("Launching Antigravity...");
+    let mut excluded = vec![old_app_pid];
+    if let Some(pid) = old_ls_pid {
+        excluded.push(pid);
+    }
+    util::launch_app_with_args(&app_args)?;
+    util::wait_for_new_daemon_excluding(&excluded, Duration::from_secs(25))
+}
+
+fn verify_active(daemon: &DaemonInfo, expected_email: &str) -> Result<()> {
+    let timing = std::env::var_os("AGSWITCH_TIMING").is_some();
+    let started = Instant::now();
+    let client = LsClient::with_timeout(daemon, Duration::from_secs(2))?;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut last = String::new();
+    let mut attempt = 0;
+    while Instant::now() < deadline {
+        let result = client.get_user_status();
+        if timing {
+            let detail = match &result {
+                Ok(status) => ls_email(status).unwrap_or_else(|| "no email".into()),
+                Err(e) => format!("error: {e}"),
+            };
+            eprintln!(
+                "[verify {:>5.2}s] attempt {attempt}: {detail}",
+                started.elapsed().as_secs_f64()
+            );
+        }
+        match result {
+            Ok(status) => {
+                if let Some(email) = ls_email(&status) {
+                    if email.eq_ignore_ascii_case(expected_email) {
+                        return Ok(());
+                    }
+                    last = email;
+                } else if let Some(name) = ls_name(&status) {
+                    last = name;
+                }
+            }
+            Err(e) => last = e.to_string(),
+        }
+        attempt += 1;
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    if client.has_auth_token().unwrap_or(false) && last.is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "Antigravity reports '{}' instead of '{}'",
+        if last.is_empty() { "no account" } else { &last },
+        expected_email
+    )
+}
+
+fn restore_previous(previous: Option<&Credential>, app_was_running: bool) -> Result<()> {
+    let daemon = util::current_daemon();
+    if app_was_running {
+        if let Some(d) = &daemon {
+            util::send_signal(d.pid, util::SIGTERM);
+            let _ = util::wait_pid_gone(d.pid, Duration::from_secs(6));
+        }
+        match previous {
+            Some(cred) => store::write_active_credential(cred)?,
+            None => store::delete_active_credential()?,
+        }
+        if let Some(d) = &daemon {
+            let _ = util::wait_for_new_daemon(d.pid, Duration::from_secs(10));
+        }
+    } else {
+        match previous {
+            Some(cred) => store::write_active_credential(cred)?,
+            None => store::delete_active_credential()?,
+        }
+    }
+    Ok(())
+}
+
+pub fn remove_account(query: &str) -> Result<SavedAccount> {
+    let _lock = util::lock_exclusive()?;
+    let mut vault = store::read_vault()?;
+    let active_email = store::read_active_credential()?.and_then(|c| c.email());
+    let idx = resolve_index(&vault.accounts, query)?;
+    let target_email = vault.accounts[idx].email.clone();
+    if active_email
+        .as_ref()
+        .map(|e| e.eq_ignore_ascii_case(&target_email))
+        .unwrap_or(false)
+    {
+        bail!(
+            "{target_email} is the active account. Switch to another account first, or run `ag logout` to sign out."
+        );
+    }
+    let removed = vault.remove(query)?;
+    store::write_vault(&vault)?;
+    history::record_event(Some(&removed.email), "remove", None)?;
+    Ok(removed)
+}
+
+pub fn rename_account(query: &str, label: &str) -> Result<SavedAccount> {
+    if label.trim().is_empty() {
+        bail!("the new name cannot be empty");
+    }
+    let _lock = util::lock_exclusive()?;
+    let mut vault = store::read_vault()?;
+    let idx = resolve_index(&vault.accounts, query)?;
+    vault.accounts[idx].label = label.trim().to_string();
+    let out = vault.accounts[idx].clone();
+    store::write_vault(&vault)?;
+    history::record_event(Some(&out.email), "rename", Some(label))?;
+    Ok(out)
+}
+
+pub fn logout() -> Result<Option<String>> {
+    let _lock = util::lock_exclusive()?;
+    let mut state = store::load_state()?;
+    let active = store::read_active_credential()?;
+    let email = active.as_ref().and_then(|c| c.email());
+    let daemon = util::current_daemon();
+    let app_running = util::find_app_pid().is_some();
+    if app_running {
+        if let Some(d) = &daemon {
+            util::send_signal(d.pid, util::SIGTERM);
+            let _ = util::wait_pid_gone(d.pid, Duration::from_secs(6));
+        }
+        store::delete_active_credential()?;
+        if let Some(d) = &daemon {
+            let _ = util::wait_for_new_daemon(d.pid, Duration::from_secs(10));
+        }
+    } else {
+        store::delete_active_credential()?;
+    }
+    state.last_active = None;
+    store::save_state(&state)?;
+    history::record_event(email.as_deref(), "logout", None)?;
+    Ok(email)
+}
+
+pub fn doctor(config: &Config) -> Vec<DoctorLine> {
+    let mut lines = Vec::new();
+    lines.push(DoctorLine::new(
+        DoctorLevel::Info,
+        "ag",
+        format!("version {}", env!("CARGO_PKG_VERSION")),
+    ));
+    lines.push(DoctorLine::new(
+        DoctorLevel::Info,
+        "Antigravity version",
+        util::app_version(),
+    ));
+
+    match keyring::Entry::new(store::ACTIVE_SERVICE, store::ACTIVE_USER) {
+        Ok(_) => lines.push(DoctorLine::new(
+            DoctorLevel::Good,
+            "Secret Service",
+            "keyring is reachable",
+        )),
+        Err(e) => lines.push(DoctorLine::new(
+            DoctorLevel::Bad,
+            "Secret Service",
+            format!("keyring is not available: {e}"),
+        )),
+    }
+
+    match store::read_active_credential() {
+        Ok(Some(cred)) => {
+            let email = cred.email().unwrap_or_else(|| "(unknown)".into());
+            let refresh = cred.refresh_token().map(|_| "present").unwrap_or("missing");
+            let expiry = cred
+                .expires_at()
+                .map(util::local_time)
+                .unwrap_or_else(|| "unknown".into());
+            lines.push(DoctorLine::new(
+                DoctorLevel::Good,
+                "Active credential",
+                format!("{email} | refresh token {refresh} | access token expires {expiry}"),
+            ));
+            if let Some(writer) = cred.writer_id() {
+                lines.push(DoctorLine::new(
+                    DoctorLevel::Info,
+                    "Writer ID",
+                    format!("{}...", &writer[..writer.len().min(12)]),
+                ));
+            }
+        }
+        Ok(None) => lines.push(DoctorLine::new(
+            DoctorLevel::Warn,
+            "Active credential",
+            "signed out (no gemini/antigravity keyring item)",
+        )),
+        Err(e) => lines.push(DoctorLine::new(
+            DoctorLevel::Bad,
+            "Active credential",
+            e.to_string(),
+        )),
+    }
+
+    match store::read_vault() {
+        Ok(vault) => {
+            lines.push(DoctorLine::new(
+                DoctorLevel::Good,
+                "Saved accounts",
+                format!("{} in the agswitch vault", vault.accounts.len()),
+            ));
+            for account in &vault.accounts {
+                if let Ok(cred) = account.credential() {
+                    if cred.refresh_token().is_none() {
+                        lines.push(DoctorLine::new(
+                            DoctorLevel::Warn,
+                            format!("Vault: {}", account.display_label()),
+                            "no refresh token; re-add this account",
+                        ));
+                    }
+                } else {
+                    lines.push(DoctorLine::new(
+                        DoctorLevel::Bad,
+                        format!("Vault: {}", account.display_label()),
+                        "credential JSON is invalid",
+                    ));
+                }
+            }
+        }
+        Err(e) => lines.push(DoctorLine::new(
+            DoctorLevel::Bad,
+            "Saved accounts",
+            e.to_string(),
+        )),
+    }
+
+    if let Some(pid) = util::find_app_pid() {
+        lines.push(DoctorLine::new(
+            DoctorLevel::Good,
+            "Antigravity app",
+            format!("running (pid {pid})"),
+        ));
+    } else {
+        lines.push(DoctorLine::new(
+            DoctorLevel::Warn,
+            "Antigravity app",
+            "not running; switches will only update the keyring",
+        ));
+    }
+
+    if let Some(d) = util::current_daemon() {
+        match LsClient::new(&d) {
+            Ok(ls) => {
+                let status = ls.get_user_status();
+                let detail = match &status {
+                    Ok(v) => format!(
+                        "port {} | {} | {}",
+                        d.http_port,
+                        d.ls_version,
+                        ls_email(v).unwrap_or_else(|| "signed out".into())
+                    ),
+                    Err(e) => format!("port {} | {e}", d.http_port),
+                };
+                let level = if status.is_ok() {
+                    DoctorLevel::Good
+                } else {
+                    DoctorLevel::Warn
+                };
+                lines.push(DoctorLine::new(level, "Language server", detail));
+            }
+            Err(e) => lines.push(DoctorLine::new(
+                DoctorLevel::Warn,
+                "Language server",
+                e.to_string(),
+            )),
+        }
+    } else {
+        lines.push(DoctorLine::new(
+            DoctorLevel::Warn,
+            "Language server",
+            "no live daemon file in ~/.gemini/antigravity/daemon",
+        ));
+    }
+
+    if util::find_app_pid().is_some() {
+        match cdp::app_port() {
+            Some(port) => lines.push(DoctorLine::new(
+                DoctorLevel::Good,
+                "Window refresh",
+                format!("DevTools port {port} | fast switches can refresh the window label"),
+            )),
+            None => lines.push(DoctorLine::new(
+                DoctorLevel::Info,
+                "Window refresh",
+                "no DevTools port | run `ag reload` to refresh the label",
+            )),
+        }
+    }
+
+    let agy = util::home_dir().join(".gemini/bin/agy");
+    if agy.exists() {
+        let status = std::process::Command::new(&agy)
+            .args(["login", "--status"])
+            .output();
+        match status {
+            Ok(o) if o.status.success() => lines.push(DoctorLine::new(
+                DoctorLevel::Good,
+                "agy CLI",
+                "agy login --status: signed in",
+            )),
+            Ok(_) => lines.push(DoctorLine::new(
+                DoctorLevel::Warn,
+                "agy CLI",
+                "agy login --status: signed out",
+            )),
+            Err(e) => lines.push(DoctorLine::new(DoctorLevel::Warn, "agy CLI", e.to_string())),
+        }
+    } else {
+        lines.push(DoctorLine::new(
+            DoctorLevel::Info,
+            "agy CLI",
+            "not installed; native OAuth add still works",
+        ));
+    }
+
+    let api = ApiClient::new(config);
+    match api {
+        Ok(api) => {
+            lines.push(DoctorLine::new(
+                DoctorLevel::Info,
+                "Quota User-Agent",
+                api.user_agent("consumer"),
+            ));
+            if let Ok(Some(mut cred)) = store::read_active_credential() {
+                match auth::ensure_fresh(&mut cred, config) {
+                    RefreshOutcome::StillValid | RefreshOutcome::Refreshed(_) => {
+                        match api.load_code_assist(&cred) {
+                            Ok(v) => {
+                                let tier = TierData::from_load_code_assist(&v);
+                                lines.push(DoctorLine::new(
+                                    DoctorLevel::Good,
+                                    "Code Assist",
+                                    format!(
+                                        "{} | project {}",
+                                        tier.name,
+                                        tier.project
+                                            .as_deref()
+                                            .unwrap_or(crate::quota::DEFAULT_PROJECT)
+                                    ),
+                                ));
+                            }
+                            Err(e) => lines.push(DoctorLine::new(
+                                DoctorLevel::Warn,
+                                "Code Assist",
+                                e.to_string(),
+                            )),
+                        }
+                        match api.quota(&cred, None) {
+                            Ok(q) => lines.push(DoctorLine::new(
+                                DoctorLevel::Good,
+                                "Quota API",
+                                format!(
+                                    "{} buckets across {} groups",
+                                    q.groups.iter().map(|g| g.buckets.len()).sum::<usize>(),
+                                    q.groups.len()
+                                ),
+                            )),
+                            Err(e) => lines.push(DoctorLine::new(
+                                DoctorLevel::Warn,
+                                "Quota API",
+                                e.to_string(),
+                            )),
+                        }
+                    }
+                    RefreshOutcome::ReauthRequired(msg) => {
+                        lines.push(DoctorLine::new(DoctorLevel::Bad, "Token refresh", msg))
+                    }
+                    RefreshOutcome::Error(msg) => {
+                        lines.push(DoctorLine::new(DoctorLevel::Warn, "Token refresh", msg))
+                    }
+                }
+            }
+        }
+        Err(e) => lines.push(DoctorLine::new(
+            DoctorLevel::Bad,
+            "Quota client",
+            e.to_string(),
+        )),
+    }
+
+    let bin = "/opt/antigravity-app/resources/bin/language_server";
+    let client_ids = grep_binary(bin, "[0-9]+-[a-z0-9]+\\.apps\\.googleusercontent\\.com");
+    let secrets = grep_binary(bin, "GOCSPX-[A-Za-z0-9_-]+");
+    let id = config.oauth_client_id();
+    let secret = config.oauth_client_secret();
+    if client_ids.is_empty() && secrets.is_empty() {
+        lines.push(DoctorLine::new(
+            DoctorLevel::Warn,
+            "OAuth client",
+            "could not inspect the language server binary",
+        ));
+    } else {
+        let id_ok = client_ids.iter().any(|v| v.contains(&id));
+        let secret_ok = secrets.iter().any(|v| v.contains(&secret));
+        lines.push(DoctorLine::new(
+            if id_ok && secret_ok {
+                DoctorLevel::Good
+            } else {
+                DoctorLevel::Warn
+            },
+            "OAuth client",
+            format!(
+                "configured client id {} | secret {} (found {} ids, {} secrets)",
+                if id_ok { "matches" } else { "not found" },
+                if secret_ok { "matches" } else { "not found" },
+                client_ids.len(),
+                secrets.len()
+            ),
+        ));
+    }
+
+    lines.push(DoctorLine::new(
+        DoctorLevel::Info,
+        "Config",
+        util::config_path().display().to_string(),
+    ));
+    lines.push(DoctorLine::new(
+        DoctorLevel::Info,
+        "State",
+        util::state_path().display().to_string(),
+    ));
+    lines.push(DoctorLine::new(
+        DoctorLevel::Info,
+        "History",
+        format!(
+            "{} ({})",
+            util::history_path().display(),
+            history::open()
+                .ok()
+                .and_then(|c| {
+                    c.query_row("SELECT COUNT(*) FROM snapshots", [], |r| r.get::<_, i64>(0))
+                        .ok()
+                })
+                .map(|n| format!("{n} samples"))
+                .unwrap_or_else(|| "empty".into())
+        ),
+    ));
+    lines
+}
+
+fn grep_binary(path: &str, pattern: &str) -> Vec<String> {
+    let Ok(out) = std::process::Command::new("grep")
+        .args(["-aoE", pattern, path])
+        .output()
+    else {
+        return Vec::new();
+    };
+    let mut v: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+pub fn watch(config: &Config, interval: Duration, once: bool) -> Result<()> {
+    if once {
+        let out = list_views(true, false)?;
+        for view in &out.views {
+            println!("{}", crate::render::compact_view(view));
+        }
+        return Ok(());
+    }
+    println!(
+        "Watching Antigravity quota every {}... (Ctrl+C to stop)",
+        humantime::format_duration(interval)
+    );
+    let mut previous: HashMap<(String, String), f64> = HashMap::new();
+    let mut previous_reauth: HashMap<String, bool> = HashMap::new();
+    loop {
+        let ctx = load_context()?;
+        let out = refresh_views(&ctx, true, false)?;
+        let mut current = HashMap::new();
+        let mut current_reauth = HashMap::new();
+        for view in &out.views {
+            let mut parts = Vec::new();
+            if let Some(q) = &view.quota {
+                for g in &q.groups {
+                    for b in &g.buckets {
+                        let key = (view.email.clone(), b.id.clone());
+                        current.insert(key.clone(), b.remaining);
+                        if let Some(prev) = previous.get(&key) {
+                            if *prev > config.low_quota_threshold
+                                && b.remaining <= config.low_quota_threshold
+                            {
+                                notify(
+                                    config,
+                                    &format!("{} is low", view.display_label()),
+                                    &format!(
+                                        "{}: {}% remaining{}",
+                                        b.name,
+                                        util::pct(b.remaining),
+                                        b.reset_time
+                                            .as_deref()
+                                            .and_then(util::reset_parts)
+                                            .map(|(rel, _)| format!(" | resets {rel}"))
+                                            .unwrap_or_default()
+                                    ),
+                                );
+                            }
+                            if b.remaining > *prev + 0.15 {
+                                notify(
+                                    config,
+                                    &format!("{} quota reset", view.display_label()),
+                                    &format!("{}: back to {}%", b.name, util::pct(b.remaining)),
+                                );
+                            }
+                        }
+                        if let Some((rel, _)) = b.reset_time.as_deref().and_then(util::reset_parts)
+                        {
+                            parts.push(format!("{} {}% ({rel})", b.name, util::pct(b.remaining)));
+                        } else {
+                            parts.push(format!("{} {}%", b.name, util::pct(b.remaining)));
+                        }
+                    }
+                }
+            }
+            current_reauth.insert(view.email.clone(), view.reauth_required);
+            if view.reauth_required && !previous_reauth.get(&view.email).copied().unwrap_or(false) {
+                notify(
+                    config,
+                    &format!("{} needs attention", view.display_label()),
+                    "Sign in again with `ag login`.",
+                );
+            }
+            let stamp = chrono::Local::now().format("%H:%M");
+            println!(
+                "[{stamp}] {}{} | {}",
+                view.display_label(),
+                if view.active { " (active)" } else { "" },
+                if parts.is_empty() {
+                    view.error.clone().unwrap_or_else(|| "no quota data".into())
+                } else {
+                    parts.join(" | ")
+                }
+            );
+        }
+        previous = current;
+        previous_reauth = current_reauth;
+        std::thread::sleep(interval);
+    }
+}
+
+fn notify(config: &Config, title: &str, body: &str) {
+    if !config.notify {
+        return;
+    }
+    let _ = std::process::Command::new("notify-send")
+        .args(["-a", "ag", "-u", "normal", title, body])
+        .status();
+}

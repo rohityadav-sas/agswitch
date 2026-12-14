@@ -1,0 +1,6 @@
+/target
+/dist
+*.db
+*.log
+*.zip
+.DS_Store

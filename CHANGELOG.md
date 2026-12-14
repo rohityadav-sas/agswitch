@@ -1,0 +1,36 @@
+# Changelog
+
+## 1.0.0 - 2026-12-14
+
+First public release.
+
+### Added
+
+- Dense usage table with provider columns, headroom bars, five-hour tails, reset
+  timers, active marker, and best-headroom star.
+- Detailed cards with plan, weekly/5h bars, exact reset times, credits, token
+  expiry, and cache age.
+- `ag -w` live table that refreshes in place every 60 seconds and shows a
+  countdown.
+- `ag add`, `ag login <account>`, `ag rm <account>`, and `ag help`.
+- `ag table`, `ag card [account]`, `ag --cards`, `ag --compact`, and bare
+  `ag --json`.
+- Linux install script and experimental Windows x64 installer.
+- GitHub Actions CI and tagged release builds for Linux x86_64, Linux aarch64,
+  and Windows x64.
+
+### Changed
+
+- The primary command is now `ag`. `agswitch` remains available as an alias.
+- Account selection accepts numbers, e-mail, names, and unique prefixes.
+- Fast-swap verification waits 6 seconds with a 2-second RPC timeout, avoiding
+  unnecessary language-server restarts.
+- The table is cache-first; `ag list` refreshes and `ag -w` keeps it live.
+
+### Fixed
+
+- Switches no longer fall back to a 9-12 second language-server restart when the
+  language server is still completing Google re-authentication. Normal hot swaps
+  finish in roughly 3-4 seconds, dominated by that Google round trip.
+- ANSI-aware width calculation keeps colored columns aligned.
+- `NO_COLOR`, `--no-color`, and piped output suppress styling consistently.

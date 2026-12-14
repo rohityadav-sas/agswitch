@@ -1,0 +1,119 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    name: Linux ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - x86_64-unknown-linux-gnu
+          - aarch64-unknown-linux-gnu
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        uses: houseabsolute/actions-rust-cross@v1
+        with:
+          command: build
+          target: ${{ matrix.target }}
+          args: --locked --release
+
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/ag" dist/ag
+          tar -czf "dist/ag-v${VERSION}-${{ matrix.target }}.tar.gz" -C dist ag
+          rm dist/ag
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ag-${{ matrix.target }}
+          path: dist/*
+
+  windows:
+    name: Windows x64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --locked --release
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $version = "$env:GITHUB_REF_NAME".TrimStart('v')
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          Compress-Archive -Path target/release/ag.exe `
+            -DestinationPath "dist/ag-v$version-x86_64-pc-windows-msvc.zip" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ag-windows-x64
+          path: dist/*
+
+  publish:
+    name: Publish release
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum ag-* > checksums.txt
+          cat checksums.txt
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          body: |
+            `ag` is a fast account switcher and live usage dashboard for the
+            Google Antigravity desktop app.
+
+            ### Install
+
+            **Linux**
+            ```sh
+            curl -fsSL https://raw.githubusercontent.com/rohityadav-sas/agswitch/main/install.sh | sh
+            ```
+
+            **Windows (x64, experimental)**
+            ```powershell
+            irm https://raw.githubusercontent.com/rohityadav-sas/agswitch/main/install.ps1 | iex
+            ```
+
+            ### Highlights
+
+            - Dense usage table with weekly and five-hour headroom per provider
+            - Detailed cards with plan, credits, token expiry, and reset times
+            - `ag -w` live view with a next-refresh countdown
+            - Hot account switching without restarting Antigravity
+            - `ag add`, `ag login`, `ag rm`, `ag status`, and JSON output
+
+            Linux is the fully tested platform. Windows support is experimental
+            in 1.0.0 and uses the native Antigravity install location.

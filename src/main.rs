@@ -1,0 +1,963 @@
+mod accounts;
+mod auth;
+mod cdp;
+mod history;
+mod model;
+mod onboarding;
+mod quota;
+mod render;
+mod store;
+mod util;
+
+use anyhow::{Context, Result, bail};
+use chrono::TimeZone;
+use clap::{Parser, Subcommand};
+use serde_json::{Value, json};
+use std::io::{self, IsTerminal, Write};
+use std::time::{Duration, Instant};
+
+use accounts::DoctorLevel;
+use model::AccountView;
+use util::Styled;
+
+#[derive(Parser)]
+#[command(
+    name = "ag",
+    bin_name = "ag",
+    version,
+    about = "Account switcher and usage dashboard for Antigravity",
+    long_about = None,
+    subcommand_precedence_over_arg = true,
+    override_usage = "ag [OPTIONS] [ACCOUNT]\n       ag <COMMAND>",
+    after_help = "Examples:\n  ag              usage table\n  ag 1            switch to account 1\n  ag alice        switch by email prefix\n  ag add          add a Google account\n  ag login 4      refresh an expired session\n  ag rm 2         remove a saved account\n  ag -w           live table, refresh every 60s"
+)]
+struct Cli {
+    /// Account to switch to: number, saved name, email, or unique prefix
+    #[arg(value_name = "ACCOUNT")]
+    account: Option<String>,
+
+    #[command(subcommand)]
+    command: Option<Command>,
+
+    /// Watch quotas and redraw the table every minute
+    #[arg(short = 'w', long = "watch", global = true)]
+    watch: bool,
+
+    /// Show detailed cards instead of the table
+    #[arg(long = "cards", global = true)]
+    cards: bool,
+
+    /// Use compact rows
+    #[arg(long, global = true)]
+    compact: bool,
+
+    /// JSON output
+    #[arg(long, global = true)]
+    json: bool,
+
+    /// Disable colors
+    #[arg(long = "no-color", global = true)]
+    no_color: bool,
+
+    /// Switch even if already active
+    #[arg(long, global = true)]
+    force: bool,
+
+    /// Restart the language server instead of hot-swapping
+    #[arg(long, global = true)]
+    restart: bool,
+
+    /// Do not reload Antigravity's window
+    #[arg(long = "no-ui-reload", global = true)]
+    no_ui_reload: bool,
+
+    /// Mark onboarding terms as seen
+    #[arg(long = "skip-onboarding", global = true)]
+    skip_onboarding: bool,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Show the usage table
+    #[command(alias = "ls")]
+    List {
+        /// Ignore the cache and refresh every account
+        #[arg(long)]
+        refresh: bool,
+        /// Fetch per-model quota as well
+        #[arg(long)]
+        models: bool,
+    },
+    /// Show the usage table from the cache
+    Table,
+    /// Show detailed account card(s)
+    Card {
+        /// Account number, name, email, or prefix
+        #[arg(value_name = "ACCOUNT")]
+        account: Option<String>,
+    },
+    /// Active account and app
+    Status,
+    /// Refresh Antigravity's window
+    Reload,
+    /// Quota only (one or all accounts)
+    Usage {
+        #[arg(value_name = "ACCOUNT")]
+        account: Option<String>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        models: bool,
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// Add a Google account
+    Add {
+        #[arg(long)]
+        label: Option<String>,
+        #[arg(long)]
+        email: Option<String>,
+        /// Use the official agy CLI instead of native OAuth
+        #[arg(long = "via-cli")]
+        via_cli: bool,
+        /// Switch to the account after adding it
+        #[arg(long = "use")]
+        use_account: bool,
+    },
+    /// Sign in again to refresh a saved account
+    Login {
+        #[arg(value_name = "ACCOUNT")]
+        account: String,
+        /// Use the official agy CLI instead of native OAuth
+        #[arg(long = "via-cli")]
+        via_cli: bool,
+    },
+    /// Save the current account
+    Adopt {
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// Remove a saved account
+    #[command(name = "rm", alias = "remove")]
+    Remove {
+        account: String,
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+    /// Rename a saved account
+    Rename { account: String, label: String },
+    #[command(hide = true)]
+    Switch { account: String },
+    /// Poll quotas, record history, and notify
+    #[command(name = "monitor", alias = "watch")]
+    Watch {
+        /// Poll interval (for example 30s or 5m); defaults to the config value
+        #[arg(long)]
+        interval: Option<String>,
+        #[arg(long)]
+        once: bool,
+    },
+    /// Quota history
+    Log {
+        #[arg(long)]
+        account: Option<String>,
+        #[arg(long, default_value = "7d")]
+        since: String,
+        #[arg(long, default_value_t = 40)]
+        limit: usize,
+    },
+    /// Diagnose setup
+    Doctor,
+    /// Sign out active slot
+    Logout {
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+}
+
+fn main() {
+    let cli = Cli::parse();
+    let color =
+        !cli.no_color && io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+    util::set_color_enabled(color);
+    let json = cli.json;
+    if let Err(e) = run(cli) {
+        if json {
+            println!("{}", json!({"error": format!("{e:#}")}));
+        } else {
+            eprintln!("{} {e:#}", "error:".red().bold());
+        }
+        std::process::exit(1);
+    }
+}
+
+fn run(mut cli: Cli) -> Result<()> {
+    if let Some(command) = cli.command.take() {
+        return run_command(command, &cli);
+    }
+    if cli.watch {
+        if cli.account.is_some() {
+            bail!("`-w` watches quotas; it cannot be combined with a switch");
+        }
+        if cli.json {
+            bail!("`-w` needs a terminal; omit --json");
+        }
+        return cmd_watch_dashboard(Duration::from_secs(60), &cli);
+    }
+    if let Some(account) = cli.account.clone() {
+        return cmd_switch(&account, &cli);
+    }
+    if cli.json {
+        return cmd_json_overview();
+    }
+    if cli.cards {
+        return cmd_cards(None, cli.compact);
+    }
+    if cli.restart || cli.no_ui_reload || cli.skip_onboarding {
+        bail!(
+            "`--restart`, `--no-ui-reload`, and `--skip-onboarding` modify a switch; \
+             run `ag <account>`, or use `ag reload` to refresh the current window"
+        );
+    }
+    cmd_overview(cli.compact)
+}
+
+fn cmd_overview(compact: bool) -> Result<()> {
+    let ctx = accounts::load_context()?;
+    let views = accounts::cached_views(&ctx);
+    let daemon = util::current_daemon();
+    render::print_dashboard(
+        &views,
+        util::find_app_pid().is_some(),
+        daemon.as_ref().map(|d| d.ls_version.as_str()),
+        daemon.as_ref().map(|d| d.http_port),
+        None,
+        compact,
+    );
+    Ok(())
+}
+
+fn cmd_json_overview() -> Result<()> {
+    let ctx = accounts::load_context()?;
+    let views = accounts::cached_views(&ctx);
+    print_json(&accounts_json(
+        &views,
+        util::find_app_pid().is_some(),
+        util::app_version(),
+    ))?;
+    Ok(())
+}
+
+fn cmd_cards(account: Option<&str>, compact: bool) -> Result<()> {
+    let ctx = accounts::load_context()?;
+    let views = accounts::cached_views(&ctx);
+    if let Some(query) = account {
+        let index = model::resolve_index(&ctx.vault.accounts, query)?;
+        let view = views
+            .get(index)
+            .context("account disappeared from the list")?;
+        render::print_card(view, index + 1);
+    } else {
+        render::print_cards(&views, compact);
+    }
+    Ok(())
+}
+
+fn run_command(command: Command, cli: &Cli) -> Result<()> {
+    match command {
+        Command::List { refresh, models } => cmd_list(refresh, models, cli),
+        Command::Table => {
+            if cli.json {
+                cmd_json_overview()
+            } else if cli.cards {
+                cmd_cards(None, cli.compact)
+            } else {
+                cmd_overview(cli.compact)
+            }
+        }
+        Command::Card { account } => cmd_cards(account.as_deref(), cli.compact),
+        Command::Status => cmd_status(cli),
+        Command::Reload => cmd_reload(cli),
+        Command::Usage {
+            account,
+            all,
+            models,
+            refresh,
+        } => cmd_usage(account.as_deref(), all, models, refresh, cli),
+        Command::Add {
+            label,
+            email,
+            via_cli,
+            use_account,
+        } => cmd_add(
+            label.as_deref(),
+            email.as_deref(),
+            via_cli,
+            use_account,
+            cli,
+        ),
+        Command::Login { account, via_cli } => cmd_login(&account, via_cli, cli),
+        Command::Adopt { label } => cmd_adopt(label.as_deref(), cli),
+        Command::Remove { account, yes } => cmd_remove(&account, yes, cli),
+        Command::Rename { account, label } => cmd_rename(&account, &label, cli),
+        Command::Switch { account } => cmd_switch(&account, cli),
+        Command::Watch { interval, once } => cmd_watch(interval.as_deref(), once),
+        Command::Log {
+            account,
+            since,
+            limit,
+        } => cmd_log(account.as_deref(), &since, limit, cli),
+        Command::Doctor => cmd_doctor(cli),
+        Command::Logout { yes } => cmd_logout(yes, cli),
+    }
+}
+
+fn cmd_list(refresh: bool, include_models: bool, cli: &Cli) -> Result<()> {
+    progress_line("Refreshing quotas...", cli.json);
+    let out = accounts::list_views(refresh, include_models)?;
+    clear_progress(cli.json);
+    if cli.json {
+        print_json(&accounts_json(
+            &out.views,
+            util::find_app_pid().is_some(),
+            util::app_version(),
+        ))?;
+    } else if cli.cards {
+        render::print_cards(&out.views, cli.compact);
+    } else {
+        let daemon = util::current_daemon();
+        render::print_dashboard(
+            &out.views,
+            util::find_app_pid().is_some(),
+            daemon.as_ref().map(|d| d.ls_version.as_str()),
+            daemon.as_ref().map(|d| d.http_port),
+            None,
+            cli.compact,
+        );
+    }
+    Ok(())
+}
+
+fn cmd_status(cli: &Cli) -> Result<()> {
+    let ctx = accounts::load_context()?;
+    let out = accounts::refresh_views(&ctx, false, false)?;
+    let active = out.views.iter().find(|v| v.active);
+    if cli.json {
+        let value = json!({
+            "active": active.map(view_json),
+            "accounts": out.views.iter().map(view_json).collect::<Vec<_>>(),
+            "app_running": util::find_app_pid().is_some(),
+            "language_server": util::current_daemon().map(|d| json!({
+                "pid": d.pid,
+                "http_port": d.http_port,
+                "version": d.ls_version,
+            })),
+        });
+        print_json(&value)?;
+    } else {
+        let daemon = util::current_daemon();
+        render::print_status(
+            active,
+            util::find_app_pid().is_some(),
+            daemon.as_ref().map(|d| d.ls_version.as_str()),
+            daemon.as_ref().map(|d| d.http_port),
+            ctx.active_email.as_deref(),
+        );
+    }
+    Ok(())
+}
+
+fn cmd_usage(
+    account: Option<&str>,
+    all: bool,
+    include_models: bool,
+    _refresh: bool,
+    cli: &Cli,
+) -> Result<()> {
+    progress_line("Refreshing quotas...", cli.json);
+    let out = accounts::list_views(true, include_models)?;
+    clear_progress(cli.json);
+    let mut views: Vec<&AccountView> = if all {
+        out.views.iter().collect()
+    } else if let Some(query) = account {
+        let idx = model::resolve_index(&out.vault.accounts, query)?;
+        let email = &out.vault.accounts[idx].email;
+        vec![
+            out.views
+                .iter()
+                .find(|v| v.email.eq_ignore_ascii_case(email))
+                .context("account disappeared from the list")?,
+        ]
+    } else {
+        out.views.iter().filter(|v| v.active).collect()
+    };
+    if views.is_empty() {
+        bail!("no active account; pass an account name or use --all");
+    }
+    views.sort_by_key(|a| std::cmp::Reverse(a.active));
+    if cli.json {
+        print_json(&json!({
+            "accounts": views.iter().map(|v| view_json(v)).collect::<Vec<_>>(),
+            "app_running": util::find_app_pid().is_some(),
+        }))?;
+        return Ok(());
+    }
+    render::print_usage(&views, include_models);
+    Ok(())
+}
+
+fn cmd_add(
+    label: Option<&str>,
+    email: Option<&str>,
+    via_cli: bool,
+    use_account: bool,
+    cli: &Cli,
+) -> Result<()> {
+    let ctx = accounts::load_context()?;
+    let mut config = ctx.config.clone();
+    if cli.no_ui_reload {
+        config.ui_reload = false;
+    }
+    if cli.skip_onboarding {
+        config.skip_onboarding = true;
+    }
+    let account = if via_cli {
+        auth::add_via_cli(&ctx.config, label, email)
+            .context("adding the account with the official CLI failed")?
+    } else {
+        auth::add_account(&ctx.config, label, email)
+            .with_context(|| "native OAuth add failed; retry with `ag add --via-cli` if needed")?
+    };
+    let mut vault = ctx.vault;
+    let was_new = vault.find_email(&account.email).is_none();
+    vault.upsert(account.clone());
+    store::write_vault(&vault)?;
+    if cli.json {
+        print_json(&json!({
+            "added": was_new,
+            "email": account.email,
+            "label": account.display_label(),
+            "name": account.name,
+        }))?;
+    } else {
+        println!(
+            "{} {} {}",
+            "[ok]".green().bold(),
+            if was_new { "Added" } else { "Updated" },
+            format!("{} ({})", account.display_label().bold(), account.email).dimmed()
+        );
+        println!(
+            "  {}",
+            format!("Switch with: ag {}", account.display_label()).dimmed()
+        );
+    }
+    if use_account {
+        let outcome = accounts::switch_to(
+            &account.email,
+            &config,
+            false,
+            false,
+            &progress_fn(cli.json),
+        )?;
+        clear_progress(cli.json);
+        if cli.json {
+            print_json(&outcome)?;
+        } else {
+            render::print_switch(&outcome);
+        }
+    }
+    Ok(())
+}
+
+fn cmd_login(account: &str, via_cli: bool, cli: &Cli) -> Result<()> {
+    let ctx = accounts::load_context()?;
+    let index = model::resolve_index(&ctx.vault.accounts, account)?;
+    let target = ctx.vault.accounts[index].clone();
+    let label = target.display_label();
+    let is_active = ctx
+        .active_email
+        .as_deref()
+        .map(|email| email.eq_ignore_ascii_case(&target.email))
+        .unwrap_or(false);
+
+    if !cli.json {
+        println!("Refreshing {} <{}>...", label.bold(), target.email.dimmed());
+    }
+    let fresh = if via_cli {
+        auth::add_via_cli(&ctx.config, Some(&label), Some(&target.email))
+            .context("refreshing the account with the official CLI failed")?
+    } else {
+        auth::add_account(&ctx.config, Some(&label), Some(&target.email))
+            .context("refreshing the account with native OAuth failed")?
+    };
+    if !fresh.email.eq_ignore_ascii_case(&target.email) {
+        bail!(
+            "signed in as {} instead of {}; the saved account was not changed",
+            fresh.email,
+            target.email
+        );
+    }
+
+    let mut vault = ctx.vault.clone();
+    if let Some(saved) = vault.find_email_mut(&target.email) {
+        saved.credential = fresh.credential.clone();
+        if fresh.name.is_some() {
+            saved.name = fresh.name.clone();
+        }
+    }
+    store::write_vault(&vault)?;
+
+    if is_active {
+        let config = store::load_config()?;
+        let progress = progress_fn(cli.json);
+        let outcome = accounts::switch_to(&target.email, &config, true, false, &progress)?;
+        clear_progress(cli.json);
+        if cli.json {
+            print_json(&outcome)?;
+        } else {
+            render::print_switch(&outcome);
+        }
+    } else if cli.json {
+        print_json(&json!({
+            "refreshed": true,
+            "email": target.email,
+            "label": label,
+        }))?;
+    } else {
+        println!(
+            "{} Refreshed {} <{}>",
+            "[ok]".green().bold(),
+            label.bold(),
+            target.email.dimmed()
+        );
+    }
+    Ok(())
+}
+
+fn cmd_adopt(label: Option<&str>, cli: &Cli) -> Result<()> {
+    let config = store::load_config()?;
+    let account = accounts::adopt_active(&config, label)?;
+    if cli.json {
+        print_json(&json!({
+            "email": account.email,
+            "label": account.display_label(),
+            "name": account.name,
+        }))?;
+    } else {
+        println!(
+            "{} Saved {} ({})",
+            "[ok]".green().bold(),
+            account.display_label().bold(),
+            account.email.dimmed()
+        );
+    }
+    Ok(())
+}
+
+fn cmd_remove(account: &str, yes: bool, cli: &Cli) -> Result<()> {
+    let config = store::load_config()?;
+    let _ = config;
+    let removed = accounts::remove_account(account)?;
+    if !yes && !cli.json {
+        // Removal is already done; in the future this can use the vault preview.
+    }
+    if cli.json {
+        print_json(&json!({
+            "removed": true,
+            "email": removed.email,
+            "label": removed.display_label(),
+        }))?;
+    } else {
+        println!(
+            "{} Removed {} ({})",
+            "[ok]".green().bold(),
+            removed.display_label().bold(),
+            removed.email.dimmed()
+        );
+    }
+    Ok(())
+}
+
+fn cmd_rename(account: &str, label: &str, cli: &Cli) -> Result<()> {
+    let renamed = accounts::rename_account(account, label)?;
+    if cli.json {
+        print_json(&json!({
+            "email": renamed.email,
+            "label": renamed.label,
+        }))?;
+    } else {
+        println!(
+            "{} Renamed {} to {}",
+            "[ok]".green().bold(),
+            renamed.email.dimmed(),
+            renamed.display_label().bold()
+        );
+    }
+    Ok(())
+}
+
+fn cmd_reload(cli: &Cli) -> Result<()> {
+    let mut config = store::load_config()?;
+    if cli.skip_onboarding {
+        config.skip_onboarding = true;
+    }
+    let progress = progress_fn(cli.json);
+    match accounts::reload_ui(&config, &progress) {
+        Ok(outcome) => {
+            clear_progress(cli.json);
+            if cli.json {
+                print_json(&json!({
+                    "reloaded": true,
+                    "mode": match outcome.mode {
+                        accounts::ReloadMode::Window => "window",
+                        accounts::ReloadMode::LanguageServer => "language_server",
+                    },
+                    "email": outcome.email,
+                    "label": outcome.label,
+                }))?;
+            } else {
+                render::print_reload(&outcome);
+            }
+            Ok(())
+        }
+        Err(e) => {
+            clear_progress(cli.json);
+            Err(e)
+        }
+    }
+}
+
+fn cmd_switch(account: &str, cli: &Cli) -> Result<()> {
+    let mut config = store::load_config()?;
+    if cli.no_ui_reload {
+        config.ui_reload = false;
+    }
+    if cli.skip_onboarding {
+        config.skip_onboarding = true;
+    }
+    let progress = progress_fn(cli.json);
+    match accounts::switch_to(account, &config, cli.force, cli.restart, &progress) {
+        Ok(outcome) => {
+            clear_progress(cli.json);
+            if cli.json {
+                print_json(&outcome)?;
+            } else {
+                render::print_switch(&outcome);
+            }
+            Ok(())
+        }
+        Err(e) => {
+            clear_progress(cli.json);
+            Err(e)
+        }
+    }
+}
+
+fn cmd_watch_dashboard(interval: Duration, cli: &Cli) -> Result<()> {
+    let interactive = io::stdout().is_terminal();
+    let ctx = accounts::load_context()?;
+    let mut views = accounts::cached_views(&ctx);
+    let mut error: Option<String>;
+
+    if !interactive {
+        println!();
+        println!(
+            "Watching quotas every {}... (Ctrl+C to stop)",
+            humantime::format_duration(interval)
+        );
+    }
+
+    loop {
+        if interactive {
+            let daemon = util::current_daemon();
+            print_watch_frame(
+                &views,
+                util::find_app_pid().is_some(),
+                daemon.as_ref().map(|d| d.ls_version.as_str()),
+                daemon.as_ref().map(|d| d.http_port),
+                Some("refreshing quotas..."),
+                cli.compact,
+            );
+        }
+
+        match accounts::list_views(true, false) {
+            Ok(out) => {
+                views = out.views;
+                error = None;
+            }
+            Err(e) => error = Some(format!("{e:#}")),
+        }
+
+        let next = Instant::now() + interval;
+        if interactive {
+            loop {
+                let remaining = next.saturating_duration_since(Instant::now());
+                let secs = remaining.as_secs() + if remaining.subsec_nanos() > 0 { 1 } else { 0 };
+                let daemon = util::current_daemon();
+                let mut footer = format!("next refresh in {secs}s · Ctrl+C to stop");
+                if let Some(error) = &error {
+                    footer.push_str(&format!(
+                        " · refresh failed: {}",
+                        util::truncate_display(error, 60)
+                    ));
+                }
+                print_watch_frame(
+                    &views,
+                    util::find_app_pid().is_some(),
+                    daemon.as_ref().map(|d| d.ls_version.as_str()),
+                    daemon.as_ref().map(|d| d.http_port),
+                    Some(&footer),
+                    cli.compact,
+                );
+                if remaining.is_zero() {
+                    break;
+                }
+                std::thread::sleep(remaining.min(Duration::from_secs(1)));
+            }
+        } else {
+            let daemon = util::current_daemon();
+            let mut footer = format!(
+                "next refresh in {} · Ctrl+C to stop",
+                humantime::format_duration(interval)
+            );
+            if let Some(error) = &error {
+                footer.push_str(&format!(
+                    " · refresh failed: {}",
+                    util::truncate_display(error, 60)
+                ));
+            }
+            render::print_dashboard(
+                &views,
+                util::find_app_pid().is_some(),
+                daemon.as_ref().map(|d| d.ls_version.as_str()),
+                daemon.as_ref().map(|d| d.http_port),
+                Some(&footer),
+                cli.compact,
+            );
+            std::thread::sleep(interval);
+        }
+    }
+}
+
+fn print_watch_frame(
+    views: &[AccountView],
+    app_running: bool,
+    daemon_version: Option<&str>,
+    daemon_port: Option<u16>,
+    footer: Option<&str>,
+    compact: bool,
+) {
+    print!("\x1b[H");
+    for line in render::dashboard_lines(
+        views,
+        app_running,
+        daemon_version,
+        daemon_port,
+        footer,
+        compact,
+    ) {
+        println!("{line}\x1b[K");
+    }
+    print!("\x1b[J");
+    let _ = io::stdout().flush();
+}
+
+fn cmd_watch(interval: Option<&str>, once: bool) -> Result<()> {
+    let config = store::load_config()?;
+    let duration = match interval {
+        Some(value) => util::parse_human_duration(value)?,
+        None => config.poll_interval(),
+    };
+    accounts::watch(&config, duration, once)
+}
+
+fn cmd_log(account: Option<&str>, since: &str, limit: usize, cli: &Cli) -> Result<()> {
+    let duration = util::parse_human_duration(since)?;
+    let since_ts = history::since_from_duration(duration);
+    let vault = store::read_vault()?;
+    let account_email = account.and_then(|q| {
+        model::resolve_index(&vault.accounts, q)
+            .ok()
+            .map(|i| vault.accounts[i].email.clone())
+    });
+    let filter = account_email.as_deref().or(account);
+    let rows = history::recent(filter, since_ts, limit)?;
+    let labels: std::collections::HashMap<String, String> = vault
+        .accounts
+        .iter()
+        .map(|a| (a.email.to_lowercase(), a.display_label()))
+        .collect();
+    if cli.json {
+        print_json(&json!({
+            "since": since_ts,
+            "rows": rows.iter().map(|r| json!({
+                "ts": r.ts,
+                "account": r.account,
+                "label": labels.get(&r.account.to_lowercase()).cloned().unwrap_or_else(|| r.account.clone()),
+                "group": r.group,
+                "bucket": r.bucket,
+                "remaining": r.remaining,
+                "reset_time": r.reset_time,
+            })).collect::<Vec<_>>()
+        }))?;
+        return Ok(());
+    }
+    if rows.is_empty() {
+        println!();
+        println!("  No history yet.");
+        println!(
+            "  Run {} or {} to start recording.",
+            "ag -w".bold(),
+            "ag list --refresh".bold()
+        );
+        println!();
+        return Ok(());
+    }
+    println!();
+    println!("  {}", "Quota history".bold());
+    println!("  {}", "----------------------------------------".dimmed());
+    for row in &rows {
+        let label = labels
+            .get(&row.account.to_lowercase())
+            .cloned()
+            .unwrap_or_else(|| row.account.clone());
+        let reset = row
+            .reset_time
+            .as_deref()
+            .and_then(util::reset_parts)
+            .map(|(rel, _)| format!("  resets {rel}"))
+            .unwrap_or_default();
+        println!(
+            "  {}  {}  {} | {}  {:>3}%{}",
+            util::local_short(
+                chrono::Utc
+                    .timestamp_opt(row.ts, 0)
+                    .single()
+                    .unwrap_or_else(chrono::Utc::now)
+            ),
+            util::pad_display(&label, 16),
+            util::pad_display(&render::group_short(&row.group), 8),
+            util::pad_display(&render::bucket_short(&row.bucket), 8),
+            util::pct(row.remaining),
+            reset.dimmed()
+        );
+    }
+    println!();
+    Ok(())
+}
+
+fn cmd_doctor(cli: &Cli) -> Result<()> {
+    let config = store::load_config()?;
+    let lines = accounts::doctor(&config);
+    if cli.json {
+        print_json(&json!({
+            "lines": lines.iter().map(|l| json!({
+                "level": match l.level {
+                    DoctorLevel::Good => "good",
+                    DoctorLevel::Warn => "warn",
+                    DoctorLevel::Bad => "bad",
+                    DoctorLevel::Info => "info",
+                },
+                "title": l.title,
+                "detail": l.detail,
+            })).collect::<Vec<_>>()
+        }))?;
+    } else {
+        render::print_doctor(&lines);
+    }
+    Ok(())
+}
+
+fn cmd_logout(yes: bool, cli: &Cli) -> Result<()> {
+    if !yes && !cli.json {
+        if !io::stdin().is_terminal() {
+            bail!("pass --yes to sign out in a non-interactive shell");
+        }
+        let answer =
+            util::select_with_prompt("Sign out of the active Antigravity account? [y/N]: ")?;
+        if !matches!(answer.as_str(), "y" | "Y" | "yes" | "YES") {
+            println!("Cancelled.");
+            return Ok(());
+        }
+    }
+    let email = accounts::logout()?;
+    if cli.json {
+        print_json(&json!({"logged_out": true, "email": email}))?;
+    } else {
+        println!(
+            "{} Signed out{}",
+            "[ok]".green().bold(),
+            email
+                .map(|e| format!(" of {e}"))
+                .unwrap_or_default()
+                .dimmed()
+        );
+    }
+    Ok(())
+}
+
+fn view_json(view: &AccountView) -> Value {
+    let (token_status, token_level) = view.token_status();
+    json!({
+        "email": view.email,
+        "label": view.label,
+        "name": view.name,
+        "active": view.active,
+        "saved": view.saved,
+        "tier": view.tier,
+        "quota": view.quota,
+        "models": view.models,
+        "credits": view.credits,
+        "fetched_at": view.fetched_at,
+        "fetched_at_iso": view.fetched_at.and_then(|ts| chrono::DateTime::from_timestamp(ts, 0)).map(|d| d.to_rfc3339()),
+        "updated": view.updated(),
+        "error": view.error,
+        "reauth_required": view.reauth_required,
+        "token_expires_at": view.token_expires_at,
+        "refresh_token_present": view.refresh_token_present,
+        "token_status": token_status,
+        "token_level": match token_level {
+            model::TokenLevel::Good => "good",
+            model::TokenLevel::Warn => "warn",
+            model::TokenLevel::Bad => "bad",
+        },
+    })
+}
+
+fn accounts_json(views: &[AccountView], app_running: bool, version: String) -> Value {
+    json!({
+        "accounts": views.iter().map(view_json).collect::<Vec<_>>(),
+        "app_running": app_running,
+        "antigravity_version": version,
+        "active": views.iter().find(|v| v.active).map(|v| v.email.clone()),
+    })
+}
+
+fn print_json(value: &impl serde::Serialize) -> Result<()> {
+    println!("{}", serde_json::to_string_pretty(value)?);
+    Ok(())
+}
+
+fn progress_fn(json: bool) -> impl Fn(&str) {
+    let enabled = !json && io::stdout().is_terminal();
+    move |msg: &str| {
+        if enabled {
+            print!("\r\x1b[K  {}", msg.dimmed());
+            let _ = io::stdout().flush();
+        }
+    }
+}
+
+fn progress_line(message: &str, json: bool) {
+    if !json && io::stdout().is_terminal() {
+        print!("\r\x1b[K  {}", message.dimmed());
+        let _ = io::stdout().flush();
+    }
+}
+
+fn clear_progress(json: bool) {
+    if !json && io::stdout().is_terminal() {
+        print!("\r\x1b[K");
+        let _ = io::stdout().flush();
+    }
+}
