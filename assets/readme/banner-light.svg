@@ -1,0 +1,93 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="320" viewBox="0 0 1200 320" fill="none" role="img" aria-label="ag — Antigravity account switcher and live quota dashboard">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1200" y2="320" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#F8FAFC"/>
+      <stop offset="0.55" stop-color="#EEF2FF"/>
+      <stop offset="1" stop-color="#ECFEFF"/>
+    </linearGradient>
+    <linearGradient id="border" x1="0" y1="0" x2="1200" y2="320" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#C7D2FE"/>
+      <stop offset="0.5" stop-color="#DDD6FE"/>
+      <stop offset="1" stop-color="#A5F3FC"/>
+    </linearGradient>
+    <linearGradient id="brand" x1="190" y1="106" x2="330" y2="190" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#4F46E5"/>
+      <stop offset="0.5" stop-color="#7C3AED"/>
+      <stop offset="1" stop-color="#0891B2"/>
+    </linearGradient>
+    <linearGradient id="logo" x1="72" y1="108" x2="168" y2="204" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#6366F1"/>
+      <stop offset="0.5" stop-color="#8B5CF6"/>
+      <stop offset="1" stop-color="#06B6D4"/>
+    </linearGradient>
+    <linearGradient id="avatar1" x1="788" y1="91" x2="824" y2="127" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#6366F1"/>
+      <stop offset="1" stop-color="#06B6D4"/>
+    </linearGradient>
+    <linearGradient id="avatar2" x1="788" y1="207" x2="824" y2="243" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#F59E0B"/>
+      <stop offset="1" stop-color="#F43F5E"/>
+    </linearGradient>
+    <radialGradient id="glow1" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(1040 40) rotate(135) scale(260 200)">
+      <stop stop-color="#818CF8" stop-opacity=".38"/>
+      <stop offset="1" stop-color="#818CF8" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow2" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(760 300) rotate(-35) scale(260 190)">
+      <stop stop-color="#22D3EE" stop-opacity=".28"/>
+      <stop offset="1" stop-color="#22D3EE" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow3" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(360 0) rotate(60) scale(240 170)">
+      <stop stop-color="#C084FC" stop-opacity=".22"/>
+      <stop offset="1" stop-color="#C084FC" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="dots" width="22" height="22" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1.4" fill="#94A3B8" fill-opacity=".4"/>
+    </pattern>
+    <clipPath id="clip">
+      <rect x="2" y="2" width="1196" height="316" rx="30"/>
+    </clipPath>
+    <filter id="shadow" x="-20%" y="-20%" width="140%" height="150%">
+      <feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#4F46E5" flood-opacity=".14"/>
+    </filter>
+  </defs>
+
+  <rect x="2" y="2" width="1196" height="316" rx="30" fill="url(#bg)" stroke="url(#border)" stroke-width="2"/>
+  <g clip-path="url(#clip)">
+    <rect x="2" y="2" width="1196" height="316" fill="url(#glow1)"/>
+    <rect x="2" y="2" width="1196" height="316" fill="url(#glow2)"/>
+    <rect x="2" y="2" width="1196" height="316" fill="url(#glow3)"/>
+    <rect x="620" y="2" width="578" height="316" fill="url(#dots)" opacity=".55"/>
+  </g>
+
+  <g>
+    <rect x="72" y="108" width="96" height="96" rx="26" fill="url(#logo)"/>
+    <rect x="72.75" y="108.75" width="94.5" height="94.5" rx="25.25" stroke="#FFFFFF" stroke-opacity=".28" stroke-width="1.5"/>
+    <path d="M98 140H142M134 128L146 140L134 152" stroke="#FFFFFF" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M142 164H98M106 152L94 164L106 176" stroke="#FFFFFF" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="196" y="184" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="88" font-weight="800" letter-spacing="-3" fill="url(#brand)">ag</text>
+    <text x="198" y="228" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="21" font-weight="500" fill="#475569">Antigravity account switcher &amp; live quota dashboard</text>
+  </g>
+
+  <g filter="url(#shadow)">
+    <rect x="770" y="70" width="370" height="78" rx="18" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.5"/>
+    <circle cx="806" cy="109" r="18" fill="url(#avatar1)"/>
+    <text x="806" y="115" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#FFFFFF">Y</text>
+    <text x="834" y="106" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="17" font-weight="700" fill="#0F172A">you@gmail.com</text>
+    <circle cx="838" cy="123" r="3" fill="#22C55E"/>
+    <text x="846" y="127" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#64748B">active account</text>
+    <text x="1116" y="108" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="20" font-weight="800" fill="#0F172A">83%</text>
+    <text x="1116" y="127" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="500" fill="#94A3B8">weekly quota</text>
+
+    <rect x="770" y="186" width="370" height="78" rx="18" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.5"/>
+    <circle cx="806" cy="225" r="18" fill="url(#avatar2)"/>
+    <text x="806" y="231" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#FFFFFF">W</text>
+    <text x="834" y="222" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="17" font-weight="700" fill="#0F172A">work@example.com</text>
+    <text x="834" y="243" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#64748B">saved account</text>
+    <text x="1116" y="224" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="20" font-weight="800" fill="#0F172A">6%</text>
+    <text x="1116" y="243" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="500" fill="#94A3B8">weekly quota</text>
+  </g>
+
+  <circle cx="955" cy="167" r="23" fill="url(#logo)" stroke="url(#bg)" stroke-width="5"/>
+  <path d="M946 162H964M958 156L964 162L958 168" stroke="#FFFFFF" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M964 173H946M952 167L946 173L952 179" stroke="#FFFFFF" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

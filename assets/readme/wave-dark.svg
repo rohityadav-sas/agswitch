@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="72" viewBox="0 0 1200 72" fill="none" role="presentation">
+  <defs>
+    <linearGradient id="wave" x1="0" y1="0" x2="1200" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#A5B4FC"/>
+      <stop offset="0.5" stop-color="#C4B5FD"/>
+      <stop offset="1" stop-color="#67E8F9"/>
+    </linearGradient>
+    <style>
+      @keyframes wave-a { from { transform: translateX(0); } to { transform: translateX(-600px); } }
+      @keyframes wave-b { from { transform: translateX(-600px); } to { transform: translateX(0); } }
+      .w1 { animation: wave-a 18s linear infinite; }
+      .w2 { animation: wave-b 13s linear infinite; }
+      .w3 { animation: wave-a 9s linear infinite; }
+      @media (prefers-reduced-motion: reduce) {
+        .w1, .w2, .w3 { animation: none; }
+      }
+    </style>
+  </defs>
+  <g class="w1" opacity=".5">
+    <path d="M0,26 C100,8 200,44 300,26 S500,8 600,26 S800,44 900,26 S1100,8 1200,26 S1400,44 1500,26 S1700,8 1800,26" stroke="url(#wave)" stroke-width="2.5" stroke-linecap="round"/>
+  </g>
+  <g class="w2" opacity=".38">
+    <path d="M0,40 C100,58 200,22 300,40 S500,58 600,40 S800,22 900,40 S1100,58 1200,40 S1400,22 1500,40 S1700,58 1800,40" stroke="url(#wave)" stroke-width="2" stroke-linecap="round"/>
+  </g>
+  <g class="w3" opacity=".28">
+    <path d="M0,54 C100,40 200,68 300,54 S500,40 600,54 S800,68 900,54 S1100,40 1200,54 S1400,68 1500,54 S1700,40 1800,54" stroke="url(#wave)" stroke-width="1.5" stroke-linecap="round"/>
+  </g>
+</svg>
