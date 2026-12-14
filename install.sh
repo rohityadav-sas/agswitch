@@ -1,14 +1,15 @@
 #!/bin/sh
-# Install the latest ag release on Linux.
+# Install the latest ag release on Linux x86_64.
 #
 #   curl -fsSL https://raw.githubusercontent.com/rohityadav-sas/agswitch/main/install.sh | sh
-#   curl -fsSL ... | sh -s -- v1.0.0
+#   curl -fsSL ... | sh -s -- v1.0.1
 #   AGSWITCH_INSTALL_DIR="$HOME/bin" ./install.sh
 set -eu
 
 REPO="rohityadav-sas/agswitch"
 BIN_DIR="${AGSWITCH_INSTALL_DIR:-${AG_INSTALL_DIR:-$HOME/.local/bin}}"
 VERSION="${1:-latest}"
+ASSET="ag-linux-x86_64"
 
 case "$(uname -s)" in
     Linux) ;;
@@ -19,8 +20,11 @@ case "$(uname -s)" in
 esac
 
 case "$(uname -m)" in
-    x86_64 | amd64) TARGET="x86_64-unknown-linux-gnu" ;;
-    aarch64 | arm64) TARGET="aarch64-unknown-linux-gnu" ;;
+    x86_64 | amd64) ;;
+    aarch64 | arm64)
+        echo "error: official releases are x86_64 only. Build from source for ARM64." >&2
+        exit 1
+        ;;
     *)
         echo "error: unsupported architecture: $(uname -m)" >&2
         exit 1
@@ -50,31 +54,28 @@ VERSION="${VERSION#v}"
     exit 1
 }
 
-ASSET="ag-v${VERSION}-${TARGET}.tar.gz"
 BASE="https://github.com/$REPO/releases/download/v${VERSION}"
 
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT INT TERM
 
-echo "Downloading ag v${VERSION} for ${TARGET}..."
+echo "Downloading ag v${VERSION} for Linux x86_64..."
 download "$BASE/$ASSET" "$TMP/$ASSET"
-if download "$BASE/checksums.txt" "$TMP/checksums.txt" 2>/dev/null; then
+if download "$BASE/SHA256SUMS" "$TMP/SHA256SUMS" 2>/dev/null; then
     if command -v sha256sum >/dev/null 2>&1; then
-        (cd "$TMP" && grep "  $ASSET\$" checksums.txt | sha256sum -c -) || {
+        (cd "$TMP" && grep "  $ASSET\$" SHA256SUMS | sha256sum -c -) || {
             echo "error: checksum verification failed" >&2
             exit 1
         }
+    else
+        echo "warning: sha256sum not found; skipping checksum verification" >&2
     fi
+else
+    echo "warning: SHA256SUMS not available; skipping checksum verification" >&2
 fi
 
-tar -xzf "$TMP/$ASSET" -C "$TMP"
-[ -f "$TMP/ag" ] || {
-    echo "error: release archive did not contain ag" >&2
-    exit 1
-}
-
 mkdir -p "$BIN_DIR"
-install -m 755 "$TMP/ag" "$BIN_DIR/ag"
+install -m 755 "$TMP/$ASSET" "$BIN_DIR/ag"
 ln -sf ag "$BIN_DIR/agswitch"
 
 echo "Installed ag to $BIN_DIR/ag"

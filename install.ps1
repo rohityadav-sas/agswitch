@@ -1,9 +1,9 @@
 # Install the latest ag release on Windows (x64).
 #
 #   irm https://raw.githubusercontent.com/rohityadav-sas/agswitch/main/install.ps1 | iex
-#   .\install.ps1 v1.0.0
+#   .\install.ps1 v1.0.1
 #
-# Windows support is experimental in 1.0.0. Linux is the fully tested platform.
+# Windows support is experimental in 1.0.x. Linux is the fully tested platform.
 $ErrorActionPreference = 'Stop'
 
 $Repo = 'rohityadav-sas/agswitch'
@@ -12,7 +12,7 @@ $Version = if ($args.Count -ge 1 -and $args[0]) {
 } else {
     (Invoke-RestMethod "https://api.github.com/repos/$Repo/releases/latest").tag_name.TrimStart('v')
 }
-$Asset = "ag-v$Version-x86_64-pc-windows-msvc.zip"
+$Asset = 'ag-windows-x86_64.exe'
 $Base = "https://github.com/$Repo/releases/download/v$Version"
 $InstallDir = if ($env:AGSWITCH_INSTALL_DIR) {
     $env:AGSWITCH_INSTALL_DIR
@@ -23,17 +23,17 @@ $InstallDir = if ($env:AGSWITCH_INSTALL_DIR) {
 $Tmp = Join-Path ([IO.Path]::GetTempPath()) ("ag-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $Tmp | Out-Null
 try {
-    $Zip = Join-Path $Tmp $Asset
+    $Download = Join-Path $Tmp $Asset
     Write-Host "Downloading ag v$Version..."
-    Invoke-WebRequest "$Base/$Asset" -OutFile $Zip
+    Invoke-WebRequest "$Base/$Asset" -OutFile $Download -UseBasicParsing
 
     try {
-        $Sums = (Invoke-WebRequest "$Base/checksums.txt" -UseBasicParsing).Content
+        $Sums = (Invoke-WebRequest "$Base/SHA256SUMS" -UseBasicParsing).Content
         $Expected = ($Sums -split "`n" |
             Where-Object { $_ -match "  $([regex]::Escape($Asset))\s*$" } |
             Select-Object -First 1) -replace '\s+.*$', ''
         if ($Expected) {
-            $Actual = (Get-FileHash $Zip -Algorithm SHA256).Hash
+            $Actual = (Get-FileHash $Download -Algorithm SHA256).Hash
             if ($Actual -ne $Expected.Trim().ToUpperInvariant()) {
                 throw "checksum verification failed"
             }
@@ -42,13 +42,9 @@ try {
         if ($_.Exception.Message -eq "checksum verification failed") { throw }
     }
 
-    Expand-Archive -Path $Zip -DestinationPath $Tmp -Force
-    $Exe = Join-Path $Tmp 'ag.exe'
-    if (-not (Test-Path $Exe)) { throw "release archive did not contain ag.exe" }
-
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
-    Copy-Item $Exe (Join-Path $InstallDir 'ag.exe') -Force
-    Copy-Item $Exe (Join-Path $InstallDir 'agswitch.exe') -Force
+    Copy-Item $Download (Join-Path $InstallDir 'ag.exe') -Force
+    Copy-Item $Download (Join-Path $InstallDir 'agswitch.exe') -Force
 
     $UserPath = [Environment]::GetEnvironmentVariable('Path', 'User')
     $Parts = @($UserPath -split ';' | Where-Object { $_ })

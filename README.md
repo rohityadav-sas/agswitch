@@ -24,7 +24,7 @@ A fast account switcher and usage dashboard for the **Antigravity desktop app**.
 
 ## Install
 
-**Linux (x86_64 / aarch64)**
+**Linux (x86_64)**
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/rohityadav-sas/agswitch/main/install.sh | sh
@@ -38,6 +38,10 @@ irm https://raw.githubusercontent.com/rohityadav-sas/agswitch/main/install.ps1 |
 
 The Linux installer puts `ag` in `~/.local/bin` and keeps `agswitch` as an alias.
 Set `AGSWITCH_INSTALL_DIR` to use a different directory.
+
+Release assets are single binaries: `ag-linux-x86_64`,
+`ag-windows-x86_64.exe`, and `SHA256SUMS`. Official Linux builds are x86_64
+only; build from source for ARM64.
 
 ### Build from source
 
@@ -54,11 +58,11 @@ name keeps working; `ag` is the short command used by the examples below.
 
 ## Requirements
 
-- Linux with a running Secret Service provider (GNOME Keyring), or Windows 10/11 x64
+- Linux x86_64 with a running Secret Service provider (GNOME Keyring), or Windows 10/11 x64
 - The Antigravity desktop app (the Hub app, not the IDE)
 - Rust 1.88+ to build (edition 2024)
 
-Linux is the fully tested platform for 1.0.0. Windows x64 builds and basic
+Linux x86_64 is the fully tested platform. Windows x64 builds and basic
 commands are tested in CI, but process discovery and switching are experimental.
 See [docs/USAGE.md](docs/USAGE.md) for details and troubleshooting.
 

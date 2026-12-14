@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.0.1 - 2026-12-14
+
+Packaging release that matches the sdm release layout.
+
+### Changed
+
+- Linux downloads are a single bare `ag-linux-x86_64` binary instead of
+  per-target tarballs.
+- Windows downloads are a bare `ag-windows-x86_64.exe` instead of a zip.
+- Checksums are published as `SHA256SUMS`.
+- Official Linux builds now target x86_64 only; the ARM64 build was removed.
+
+### Fixed
+
+- `install.sh` no longer prints a `curl: Failed writing body` warning while
+  resolving the latest release.
+
 ## 1.0.0 - 2026-12-14
 
 First public release.

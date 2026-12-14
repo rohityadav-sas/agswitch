@@ -1,12 +1,11 @@
 [package]
 name = "agswitch"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 rust-version = "1.88"
 description = "Fast account switcher and usage dashboard for the Antigravity desktop app"
 license = "MIT"
 repository = "https://github.com/rohityadav-sas/agswitch"
-homepage = "https://github.com/rohityadav-sas/agswitch"
 keywords = ["antigravity", "gemini", "cli", "quota", "account-switcher"]
 categories = ["command-line-utilities"]
 autobins = false

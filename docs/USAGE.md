@@ -137,7 +137,8 @@ but process discovery and the Antigravity install path are less battle-tested
 than on Linux. If `ag` cannot find the app, set `AGSWITCH_APP_BINARY` to the full
 path of `Antigravity.exe`.
 
-Linux is the fully tested platform for 1.0.0.
+Linux x86_64 is the fully tested platform. Official Linux releases do not
+include an ARM64 build; build from source if you need one.
 
 ## Files
 
