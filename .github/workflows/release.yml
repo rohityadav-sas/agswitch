@@ -22,14 +22,15 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - uses: Swatinem/rust-cache@v2
-
       - name: Build
         uses: houseabsolute/actions-rust-cross@v1
         with:
           command: build
           target: ${{ matrix.target }}
           args: --locked --release
+          # Use cross's older-glibc image for x86_64 too, so the release runs
+          # on distributions older than the current ubuntu-latest runner.
+          force-use-cross: true
 
       - name: Package
         shell: bash
