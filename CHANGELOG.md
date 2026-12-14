@@ -1,5 +1,32 @@
 # Changelog
 
+## 1.2.0 - 2026-12-14
+
+### Changed
+
+- Saved credentials now live in one keyring entry per account
+  (`service=agswitch, username=account:<email>`) instead of one vault blob.
+  Labels, ordering, and credential hashes live in
+  `~/.local/share/agswitch/accounts.json`.
+- Refreshes and switches rewrite only credentials that changed, and skip the
+  account-index file when nothing changed.
+- The 1.1.x single-vault keyring entry is migrated automatically on first run
+  and kept untouched as a recovery backup.
+
+### Fixed
+
+- Migration quarantines a credential whose embedded email does not match its
+  saved account instead of copying the wrong secret forward.
+- Duplicate account entries in the old vault are collapsed during migration.
+- Piping output into `head` or a pager no longer panics with a broken pipe.
+
+### Performance
+
+- Quota history stays in SQLite. On a 5,000-sample microbenchmark, inserts cost
+  about 30 us/row and indexed reads about 0.3 ms, versus 6 us/row appends and a
+  0.5 ms full scan for JSONL. At this volume the difference is negligible, and
+  SQLite preserves existing history and stores it more compactly.
+
 ## 1.1.2 - 2026-12-14
 
 ### Fixed

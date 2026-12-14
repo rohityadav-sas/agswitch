@@ -134,6 +134,10 @@ pub fn config_path() -> PathBuf {
     config_dir().join("config.json")
 }
 
+pub fn accounts_path() -> PathBuf {
+    data_dir().join("accounts.json")
+}
+
 pub fn history_path() -> PathBuf {
     data_dir().join("history.db")
 }

@@ -529,7 +529,7 @@ pub fn refresh_views(ctx: &AppContext, force: bool, include_models: bool) -> Res
     }
 
     let _lock = util::lock_exclusive()?;
-    let mut vault = store::read_vault()?;
+    let mut vault = store::read_vault_locked()?;
     let mut state = store::load_state()?;
     let active = store::read_active_credential()?;
     let active_email = active
@@ -742,7 +742,7 @@ pub fn switch_to(
     };
     util::ensure_layout()?;
     let _lock = util::lock_exclusive()?;
-    let mut vault = store::read_vault()?;
+    let mut vault = store::read_vault_locked()?;
     let mut state = store::load_state()?;
     let active = store::read_active_credential()?;
     let daemon = util::current_daemon();
@@ -1248,7 +1248,7 @@ pub fn find_account(query: &str) -> Result<SavedAccount> {
 
 pub fn remove_account(query: &str) -> Result<SavedAccount> {
     let _lock = util::lock_exclusive()?;
-    let mut vault = store::read_vault()?;
+    let mut vault = store::read_vault_locked()?;
     let active_email = store::read_active_credential()?.and_then(|c| c.email());
     let idx = resolve_index(&vault.accounts, query)?;
     let target_email = vault.accounts[idx].email.clone();
@@ -1273,7 +1273,7 @@ pub fn rename_account(query: &str, label: &str) -> Result<SavedAccount> {
         bail!("the new name cannot be empty");
     }
     let _lock = util::lock_exclusive()?;
-    let mut vault = store::read_vault()?;
+    let mut vault = store::read_vault_locked()?;
     let idx = resolve_index(&vault.accounts, query)?;
     if vault
         .accounts
@@ -1379,7 +1379,11 @@ pub fn doctor(config: &Config) -> Vec<DoctorLine> {
             lines.push(DoctorLine::new(
                 DoctorLevel::Good,
                 "Saved accounts",
-                format!("{} in the agswitch vault", vault.accounts.len()),
+                format!(
+                    "{} in the agswitch account store ({})",
+                    vault.accounts.len(),
+                    util::accounts_path().display()
+                ),
             ));
             for account in &vault.accounts {
                 if let Ok(cred) = account.credential() {

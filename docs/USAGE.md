@@ -107,13 +107,15 @@ not a terminal.
 ## Switching behavior
 
 The active Google credential lives in the keyring item
-`service=gemini, username=antigravity`. Saved accounts live in one encrypted
-vault under `service=agswitch, username=vault`.
+`service=gemini, username=antigravity`. Each saved account's credential lives
+in its own keyring entry (`service=agswitch, username=account:<email>`); labels
+and ordering live in `~/.local/share/agswitch/accounts.json`. The 1.1.x
+single-vault entry is migrated automatically and kept as a recovery backup.
 
 A switch performs:
 
 1. Refresh or verify the target access token.
-2. Snapshot the current credential into the vault.
+2. Snapshot the current credential into the account store.
 3. Ask the language server to sign out.
 4. Write the target credential to the active keyring slot.
 5. Poll `GetUserStatus` until Antigravity reports the target e-mail.
@@ -158,4 +160,5 @@ longer built, tested, or updated.
 | --- | --- |
 | `~/.config/agswitch/config.json` | Configuration |
 | `~/.cache/agswitch/state.json` | Quota/account metadata cache |
+| `~/.local/share/agswitch/accounts.json` | Saved account labels, order, and credential hashes |
 | `~/.local/share/agswitch/history.db` | Quota samples and switch events |

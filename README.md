@@ -158,8 +158,10 @@ leave Antigravity's window untouched afterwards), and `--skip-onboarding`
 ## How switching works
 
 Antigravity keeps the active Google credential in the keyring item
-`service=gemini, username=antigravity`. Saved accounts are stored as one JSON
-vault in `service=agswitch, username=vault`.
+`service=gemini, username=antigravity`. Each saved account's credential lives
+in its own keyring entry (`service=agswitch, username=account:<email>`); labels
+and ordering live in `~/.local/share/agswitch/accounts.json`. The 1.1.x
+single-vault entry is migrated automatically and kept as a recovery backup.
 
 For a fast switch, `ag` asks the running language server to sign out,
 writes the target credential to the active keyring slot, then nudges the server
@@ -192,7 +194,7 @@ settings.
 If a fast switch cannot be verified, `ag` falls back to a language-server
 restart (about 3–5 seconds), and then to a full app restart if the language
 server will not come back. Every switch saves the previous credential in the
-encrypted vault first; a failed verification restores it from there.
+account store first; a failed verification restores it from there.
 
 ## Releasing
 
@@ -218,6 +220,7 @@ taken from the changelog. Pushing a `v*` tag directly does the same.
 | --- | --- |
 | `~/.config/agswitch/config.json` | Configuration |
 | `~/.cache/agswitch/state.json` | Quota/account metadata cache |
+| `~/.local/share/agswitch/accounts.json` | Saved account labels, order, and credential hashes |
 | `~/.local/share/agswitch/history.db` | Quota samples and switch events |
 
 The config is created with defaults on first run:

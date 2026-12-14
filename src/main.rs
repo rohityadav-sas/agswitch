@@ -187,6 +187,12 @@ enum Command {
 }
 
 fn main() {
+    // Behave like a normal Unix filter when a pager or `head` closes the pipe
+    // instead of panicking from a failed println!.
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     let cli = Cli::parse();
     let color =
         !cli.no_color && io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
