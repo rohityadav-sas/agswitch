@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.3.0 - 2026-12-15
+
+### Added
+
+- `ag add --many` adds several accounts in one session. Press Enter to keep
+  going or `q` to finish.
+- `ag add` now uses the suggested account name without prompting. Pass
+  `--label` or run `ag rename <number> <name>` to change it.
+- Re-adding an existing account is reported as already saved instead of
+  "Updated", so it is clear when Google returned a previously saved account.
+- Status lines across the CLI now use the same `✓` / `!` / `✗` glyphs and dim
+  follow-up hints.
+
+### Changed
+
+- OAuth always shows Google's account chooser. The sign-in link is only printed
+  when the browser cannot open or has not returned within 10 seconds, and the
+  terminal shows a sign-in countdown while waiting.
+- The onboarding terms modal is now skipped automatically on switches and
+  reloads. The `--skip-onboarding` flag and the old config field were removed.
+
 ## 1.2.3 - 2026-12-15
 
 ### Added

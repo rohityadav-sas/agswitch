@@ -15,6 +15,7 @@ use url::Url;
 
 use crate::model::{Credential, SavedAccount, suggest_label};
 use crate::store;
+use crate::ui;
 use crate::util;
 
 const CLIENT_ID_SUFFIX: &str = ".apps.googleusercontent.com";
@@ -307,7 +308,7 @@ pub fn add_account(
     config: &crate::model::Config,
     label: Option<&str>,
     email_hint: Option<&str>,
-    interactive: bool,
+    show_ui: bool,
 ) -> Result<SavedAccount> {
     let client_id = config.oauth_client_id();
     let client_secret = config.oauth_client_secret();
@@ -334,7 +335,7 @@ pub fn add_account(
         q.append_pair("response_type", "code");
         q.append_pair("scope", &SCOPES.join(" "));
         q.append_pair("access_type", "offline");
-        q.append_pair("prompt", "consent");
+        q.append_pair("prompt", "select_account consent");
         q.append_pair("include_granted_scopes", "true");
         q.append_pair("code_challenge", &challenge);
         q.append_pair("code_challenge_method", "S256");
@@ -344,13 +345,23 @@ pub fn add_account(
         }
     }
 
-    eprintln!("Opening your browser to sign in to Google...");
-    eprintln!("If it does not open, visit:\n  {url}\n");
-    if let Err(e) = open::that(url.as_str()) {
-        eprintln!("Could not open the browser automatically: {e}");
+    let opened = open::that(url.as_str()).is_ok();
+    if !opened {
+        if show_ui {
+            ui::status(
+                ui::Level::Err,
+                "Couldn't open a browser. Sign in with this link:",
+            );
+            ui::hint(url.as_str());
+        } else {
+            eprintln!("Couldn't open a browser. Sign in with this link:\n{url}");
+        }
     }
-    let code = wait_for_callback(&listener, &state, Duration::from_secs(300))?;
-    eprintln!("Authorization received. Exchanging it for tokens...");
+    let code = wait_for_callback(&listener, &state, Duration::from_secs(300), show_ui, || {
+        if show_ui && opened {
+            ui::hint(format!("link not opening? {url}"));
+        }
+    })?;
     let token = exchange_code(config, &code, &verifier, &redirect_uri)?;
     let mut credential = Credential::from_value(json!({
         "token": {},
@@ -378,10 +389,6 @@ pub fn add_account(
     let suggested = suggest_label(&email);
     let label = match label {
         Some(l) if !l.trim().is_empty() => l.trim().to_string(),
-        _ if interactive && std::io::stdin().is_terminal() => {
-            let answer = util::select_with_prompt(&format!("Name this account [{suggested}]: "))?;
-            if answer.is_empty() { suggested } else { answer }
-        }
         _ => suggested,
     };
 
@@ -406,9 +413,44 @@ fn wait_for_callback(
     listener: &TcpListener,
     expected_state: &str,
     timeout: Duration,
+    show_ui: bool,
+    on_slow: impl FnOnce(),
 ) -> Result<String> {
     let start = Instant::now();
-    while start.elapsed() < timeout {
+    let mut on_slow = Some(on_slow);
+    let mut shown_remaining = None;
+    let mut line_visible = false;
+    loop {
+        let elapsed = start.elapsed();
+        if elapsed >= timeout {
+            if line_visible {
+                ui::clear_progress(false);
+            }
+            bail!("sign-in timed out after {} minutes", timeout.as_secs() / 60);
+        }
+        if on_slow.is_some() && elapsed > Duration::from_secs(10) {
+            if line_visible {
+                ui::clear_progress(false);
+                line_visible = false;
+            }
+            if let Some(callback) = on_slow.take() {
+                callback();
+            }
+            shown_remaining = None;
+        }
+        let remaining = timeout.saturating_sub(elapsed).as_secs();
+        if show_ui && shown_remaining != Some(remaining) {
+            ui::progress_line(
+                &format!(
+                    "⏳ Waiting for Google sign-in… {}:{:02}",
+                    remaining / 60,
+                    remaining % 60
+                ),
+                false,
+            );
+            shown_remaining = Some(remaining);
+            line_visible = true;
+        }
         match listener.accept() {
             Ok((stream, _)) => {
                 // accept(2) usually returns a blocking socket on Linux, but be
@@ -416,16 +458,23 @@ fn wait_for_callback(
                 // drop the callback.
                 let _ = stream.set_nonblocking(false);
                 if let Some(result) = handle_callback_connection(stream, expected_state) {
+                    if line_visible {
+                        ui::clear_progress(false);
+                    }
                     return result;
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(60));
             }
-            Err(e) => return Err(e).context("accepting OAuth callback"),
+            Err(e) => {
+                if line_visible {
+                    ui::clear_progress(false);
+                }
+                return Err(e).context("accepting OAuth callback");
+            }
         }
     }
-    bail!("sign-in timed out after {} minutes", timeout.as_secs() / 60)
 }
 
 fn handle_callback_connection(
@@ -636,10 +685,6 @@ pub fn add_via_cli(
     let suggested = suggest_label(&email);
     let label = match label {
         Some(l) if !l.trim().is_empty() => l.trim().to_string(),
-        _ if interactive && std::io::stdin().is_terminal() => {
-            let answer = util::select_with_prompt(&format!("Name this account [{suggested}]: "))?;
-            if answer.is_empty() { suggested } else { answer }
-        }
         _ => suggested,
     };
     Ok(SavedAccount {
@@ -662,4 +707,34 @@ fn find_agy() -> Result<String> {
         return Ok("agy".into());
     }
     bail!("the `agy` CLI was not found (looked in ~/.gemini/bin/agy and PATH)")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waits_for_matching_oauth_callback() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = std::thread::spawn(move || {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            stream
+                .write_all(
+                    b"GET /auth/callback?code=test-code&state=test-state HTTP/1.1\r\n\
+                      Host: 127.0.0.1\r\n\r\n",
+                )
+                .unwrap();
+        });
+        let code = wait_for_callback(
+            &listener,
+            "test-state",
+            Duration::from_secs(2),
+            false,
+            || panic!("slow callback should not run"),
+        )
+        .unwrap();
+        assert_eq!(code, "test-code");
+        client.join().unwrap();
+    }
 }

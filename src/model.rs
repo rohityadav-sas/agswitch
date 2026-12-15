@@ -339,11 +339,6 @@ pub struct Config {
     /// port is available, so the account label updates immediately.
     #[serde(default = "default_true")]
     pub ui_reload: bool,
-    /// Mark each target account as having seen Antigravity's post-onboarding
-    /// terms modal before reloading the window. This is equivalent to clicking
-    /// Continue with both optional boxes unchecked.
-    #[serde(default)]
-    pub skip_onboarding: bool,
     #[serde(default)]
     pub app_binary: Option<String>,
     #[serde(default)]
@@ -376,7 +371,6 @@ impl Default for Config {
             notify: true,
             fast_switch: true,
             ui_reload: true,
-            skip_onboarding: false,
             app_binary: None,
             ua_version_override: None,
             client_id: None,
@@ -861,6 +855,16 @@ pub fn models_from_api(value: &Value) -> Vec<ModelInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_ignores_removed_skip_onboarding_field() {
+        let cfg: Config = serde_json::from_value(json!({
+            "skip_onboarding": false,
+            "ui_reload": true
+        }))
+        .unwrap();
+        assert!(cfg.ui_reload);
+    }
 
     fn account(email: &str, label: &str, order: i64) -> SavedAccount {
         SavedAccount {

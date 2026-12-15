@@ -2,6 +2,7 @@ use chrono::TimeZone;
 
 use crate::accounts::{DoctorLevel, DoctorLine, ReloadMode, ReloadOutcome, SwitchOutcome};
 use crate::model::{AccountView, QuotaBucket, QuotaGroup, TokenLevel};
+use crate::ui;
 use crate::util::{self, Styled};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1007,34 +1008,35 @@ pub fn print_usage(views: &[&AccountView], include_models: bool) {
 
 pub fn print_switch(outcome: &SwitchOutcome) {
     if outcome.already_active {
-        println!(
-            "{} {} already active",
-            "[ok]".green().bold(),
-            outcome.label.bold()
+        ui::status(
+            ui::Level::Ok,
+            format!("{} already active", outcome.label.bold()),
         );
         return;
     }
-    let notes: Vec<&str> = if !outcome.app_was_running {
-        vec!["applies on next launch"]
+    let note = if !outcome.app_was_running {
+        "applies on next launch"
     } else if outcome.hot_swap {
         if outcome.ui_reloaded {
-            vec!["window refreshed"]
+            "window refreshed"
         } else {
-            vec!["window stale: ag reload"]
+            "window stale: ag reload"
         }
     } else if outcome.restarted {
-        vec!["LS restarted"]
+        "LS restarted"
     } else {
-        vec!["keyring slot already in use"]
+        "keyring slot already in use"
     };
-    println!(
-        "{} {} <{}> {:.1}s | {}",
-        "[ok]".green().bold(),
-        outcome.label.bold(),
-        outcome.email.dimmed(),
-        outcome.duration_ms as f64 / 1000.0,
-        notes.join(" | ").dimmed()
+    ui::status(
+        ui::Level::Ok,
+        format!(
+            "{} <{}> {:.1}s",
+            outcome.label.bold(),
+            outcome.email.dimmed(),
+            outcome.duration_ms as f64 / 1000.0
+        ),
     );
+    ui::hint(note);
 }
 
 pub fn print_reload(outcome: &ReloadOutcome) {
@@ -1043,15 +1045,14 @@ pub fn print_reload(outcome: &ReloadOutcome) {
         ReloadMode::LanguageServer => "LS restarted",
     };
     let who = match (&outcome.label, &outcome.email) {
-        (Some(label), Some(email)) => format!("{} <{}>", label.bold(), email.dimmed()),
-        (Some(label), None) => label.bold().to_string(),
-        (None, Some(email)) => email.dimmed().to_string(),
+        (Some(label), Some(email)) => format!("{label} <{email}>"),
+        (Some(label), None) => label.clone(),
+        (None, Some(email)) => email.clone(),
         (None, None) => String::new(),
     };
-    if who.is_empty() {
-        println!("{} {}", "[ok]".green().bold(), action);
-    } else {
-        println!("{} {} | {}", "[ok]".green().bold(), action, who);
+    ui::status(ui::Level::Ok, action);
+    if !who.is_empty() {
+        ui::hint(who);
     }
 }
 

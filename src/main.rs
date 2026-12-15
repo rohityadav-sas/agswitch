@@ -7,6 +7,7 @@ mod onboarding;
 mod quota;
 mod render;
 mod store;
+mod ui;
 mod uninstall;
 mod update;
 mod util;
@@ -31,7 +32,7 @@ use util::Styled;
     long_about = None,
     subcommand_precedence_over_arg = true,
     override_usage = "ag [OPTIONS] [ACCOUNT]\n       ag <COMMAND>",
-    after_help = "Examples:\n  ag              usage table\n  ag 1            switch to account 1\n  ag alice        switch by email prefix\n  ag add          add a Google account\n  ag login 4      refresh an expired session\n  ag rm 2         remove a saved account\n  ag -w           live table, refresh every 60s\n  ag update       update ag in place\n  ag uninstall    remove ag and its saved data"
+    after_help = "Examples:\n  ag              usage table\n  ag 1            switch to account 1\n  ag alice        switch by email prefix\n  ag add          add a Google account\n  ag add --many   add several accounts, q to finish\n  ag login 4      refresh an expired session\n  ag rm 2         remove a saved account\n  ag -w           live table, refresh every 60s\n  ag update       update ag in place\n  ag uninstall    remove ag and its saved data"
 )]
 struct Cli {
     /// Account to switch to: number, saved name, email, or unique prefix
@@ -72,10 +73,6 @@ struct Cli {
     /// Do not reload Antigravity's window
     #[arg(long = "no-ui-reload", global = true)]
     no_ui_reload: bool,
-
-    /// Mark onboarding terms as seen
-    #[arg(long = "skip-onboarding", global = true)]
-    skip_onboarding: bool,
 }
 
 #[derive(Subcommand)]
@@ -125,6 +122,9 @@ enum Command {
         /// Switch to the account after adding it
         #[arg(long = "use")]
         use_account: bool,
+        /// Add several accounts in a row (press q to finish)
+        #[arg(long)]
+        many: bool,
     },
     /// Sign in again to refresh a saved account
     Login {
@@ -244,9 +244,9 @@ fn run(mut cli: Cli) -> Result<()> {
     if cli.cards {
         return cmd_cards(None, cli.compact);
     }
-    if cli.restart || cli.no_ui_reload || cli.skip_onboarding {
+    if cli.restart || cli.no_ui_reload {
         bail!(
-            "`--restart`, `--no-ui-reload`, and `--skip-onboarding` modify a switch; \
+            "`--restart` and `--no-ui-reload` modify a switch; \
              run `ag <account>`, or use `ag reload` to refresh the current window"
         );
     }
@@ -320,11 +320,13 @@ fn run_command(command: Command, cli: &Cli) -> Result<()> {
             email,
             via_cli,
             use_account,
+            many,
         } => cmd_add(
             label.as_deref(),
             email.as_deref(),
             via_cli,
             use_account,
+            many,
             cli,
         ),
         Command::Login { account, via_cli } => cmd_login(&account, via_cli, cli),
@@ -346,9 +348,9 @@ fn run_command(command: Command, cli: &Cli) -> Result<()> {
 }
 
 fn cmd_list(refresh: bool, include_models: bool, cli: &Cli) -> Result<()> {
-    progress_line("Refreshing quotas...", cli.json);
+    ui::progress_line("Refreshing quotas...", cli.json);
     let out = accounts::list_views(refresh, include_models)?;
-    clear_progress(cli.json);
+    ui::clear_progress(cli.json);
     if cli.json {
         print_json(&accounts_json(
             &out.views,
@@ -407,9 +409,9 @@ fn cmd_usage(
     _refresh: bool,
     cli: &Cli,
 ) -> Result<()> {
-    progress_line("Refreshing quotas...", cli.json);
+    ui::progress_line("Refreshing quotas...", cli.json);
     let out = accounts::list_views(true, include_models)?;
-    clear_progress(cli.json);
+    ui::clear_progress(cli.json);
     let mut views: Vec<&AccountView> = if all {
         out.views.iter().collect()
     } else if let Some(query) = account {
@@ -444,6 +446,7 @@ fn cmd_add(
     email: Option<&str>,
     via_cli: bool,
     use_account: bool,
+    many: bool,
     cli: &Cli,
 ) -> Result<()> {
     let ctx = accounts::load_context()?;
@@ -451,85 +454,110 @@ fn cmd_add(
     if cli.no_ui_reload {
         config.ui_reload = false;
     }
-    if cli.skip_onboarding {
-        config.skip_onboarding = true;
-    }
-    let interactive = !cli.json;
-    let account = if via_cli {
-        auth::add_via_cli(&ctx.config, label, email, interactive)
-            .context("adding the account with the official CLI failed")?
-    } else {
-        auth::add_account(&ctx.config, label, email, interactive)
-            .with_context(|| "native OAuth add failed; retry with `ag add --via-cli` if needed")?
-    };
-    let account_email = account.email.clone();
-    let ((was_new, saved), _) = store::update_vault(|vault| {
-        let existing = vault.find_email(&account_email).cloned();
-        let was_new = existing.is_none();
-        let mut next = account.clone();
-        if let Some(previous) = &existing {
-            // Keep the saved name when adding an existing account with the
-            // default label, but honor a name the user typed at the prompt.
-            if label.is_none() && next.label == model::suggest_label(&account_email) {
-                next.label = previous.label.clone();
+    let show_ui = !cli.json;
+    loop {
+        let account = if via_cli {
+            auth::add_via_cli(&ctx.config, label, email, show_ui)
+                .context("adding the account with the official CLI failed")?
+        } else {
+            auth::add_account(&ctx.config, label, email, show_ui).with_context(
+                || "native OAuth add failed; retry with `ag add --via-cli` if needed",
+            )?
+        };
+        let account_email = account.email.clone();
+        let ((was_new, saved, number), _) = store::update_vault(|vault| {
+            let existing = vault.find_email(&account_email).cloned();
+            let was_new = existing.is_none();
+            let mut next = account.clone();
+            if let Some(previous) = &existing {
+                // Keep the saved name when re-adding without --label; an
+                // explicit --label still updates it.
+                if label.is_none() && next.label == model::suggest_label(&account_email) {
+                    next.label = previous.label.clone();
+                }
+                if next.name.is_none() {
+                    next.name = previous.name.clone();
+                }
             }
-            if next.name.is_none() {
-                next.name = previous.name.clone();
+            if let Some(label) = label.map(str::trim).filter(|label| !label.is_empty())
+                && vault.accounts.iter().any(|saved| {
+                    !saved.email.eq_ignore_ascii_case(&account_email)
+                        && saved.display_label().eq_ignore_ascii_case(label)
+                })
+            {
+                bail!("another account already uses the name '{label}'");
+            }
+            vault.upsert(next);
+            let saved = vault
+                .find_email(&account_email)
+                .cloned()
+                .context("the added account disappeared from the vault")?;
+            let number = vault
+                .accounts
+                .iter()
+                .position(|account| account.email.eq_ignore_ascii_case(&account_email))
+                .map_or(0, |index| index + 1);
+            Ok((was_new, saved, number))
+        })?;
+
+        let switched = if use_account {
+            Some(accounts::switch_to(
+                &saved.email,
+                &config,
+                false,
+                false,
+                &progress_fn(cli.json),
+            )?)
+        } else {
+            None
+        };
+        ui::clear_progress(cli.json);
+
+        if cli.json {
+            let mut value = json!({
+                "added": was_new,
+                "email": saved.email,
+                "label": saved.display_label(),
+                "name": saved.name,
+            });
+            if let Some(outcome) = &switched {
+                value["switch"] = serde_json::to_value(outcome)?;
+            }
+            print_json(&value)?;
+        } else {
+            if was_new {
+                ui::status(
+                    ui::Level::Ok,
+                    format!(
+                        "Added {} {}  {}",
+                        format!("#{number}").dimmed(),
+                        saved.display_label().bold(),
+                        saved.email.dimmed()
+                    ),
+                );
+                ui::hint(format!("ag {number} to switch · ag rename {number} <name>"));
+            } else {
+                ui::status(
+                    ui::Level::Warn,
+                    format!(
+                        "Already saved as {} {} — credentials refreshed",
+                        format!("#{number}").dimmed(),
+                        saved.display_label().bold()
+                    ),
+                );
+                ui::hint("wanted a new account? pick a different one in the browser");
+            }
+            if let Some(outcome) = &switched {
+                render::print_switch(outcome);
             }
         }
-        if let Some(label) = label.map(str::trim).filter(|label| !label.is_empty())
-            && vault.accounts.iter().any(|saved| {
-                !saved.email.eq_ignore_ascii_case(&account_email)
-                    && saved.display_label().eq_ignore_ascii_case(label)
-            })
-        {
-            bail!("another account already uses the name '{label}'");
-        }
-        vault.upsert(next);
-        let saved = vault
-            .find_email(&account_email)
-            .cloned()
-            .context("the added account disappeared from the vault")?;
-        Ok((was_new, saved))
-    })?;
 
-    let switched = if use_account {
-        Some(accounts::switch_to(
-            &saved.email,
-            &config,
-            false,
-            false,
-            &progress_fn(cli.json),
-        )?)
-    } else {
-        None
-    };
-    clear_progress(cli.json);
-
-    if cli.json {
-        let mut value = json!({
-            "added": was_new,
-            "email": saved.email,
-            "label": saved.display_label(),
-            "name": saved.name,
-        });
-        if let Some(outcome) = &switched {
-            value["switch"] = serde_json::to_value(outcome)?;
+        if !many || cli.json || !io::stdin().is_terminal() {
+            break;
         }
-        print_json(&value)?;
-    } else {
-        println!(
-            "{} {} {}",
-            "[ok]".green().bold(),
-            if was_new { "Added" } else { "Updated" },
-            format!("{} ({})", saved.display_label().bold(), saved.email).dimmed()
-        );
-        println!(
-            "  {}",
-            format!("Switch with: ag {}", saved.display_label()).dimmed()
-        );
-        if let Some(outcome) = &switched {
-            render::print_switch(outcome);
+        let answer = util::select_with_prompt("↵ add another · q to finish ")?;
+        if answer.eq_ignore_ascii_case("q") {
+            break;
         }
     }
     Ok(())
@@ -544,14 +572,8 @@ fn cmd_login(account: &str, via_cli: bool, cli: &Cli) -> Result<()> {
     if cli.no_ui_reload {
         config.ui_reload = false;
     }
-    if cli.skip_onboarding {
-        config.skip_onboarding = true;
-    }
     let interactive = !cli.json;
 
-    if !cli.json {
-        println!("Refreshing {} <{}>...", label.bold(), target.email.dimmed());
-    }
     let fresh = if via_cli {
         auth::add_via_cli(&ctx.config, Some(&label), Some(&target.email), interactive)
             .context("refreshing the account with the official CLI failed")?
@@ -597,7 +619,7 @@ fn cmd_login(account: &str, via_cli: bool, cli: &Cli) -> Result<()> {
     } else {
         None
     };
-    clear_progress(cli.json);
+    ui::clear_progress(cli.json);
 
     if cli.json {
         let mut value = json!({
@@ -613,11 +635,9 @@ fn cmd_login(account: &str, via_cli: bool, cli: &Cli) -> Result<()> {
     } else if let Some(outcome) = &switched {
         render::print_switch(outcome);
     } else {
-        println!(
-            "{} Refreshed {} <{}>",
-            "[ok]".green().bold(),
-            label.bold(),
-            target.email.dimmed()
+        ui::status(
+            ui::Level::Ok,
+            format!("Refreshed {} <{}>", label.bold(), target.email.dimmed()),
         );
     }
     Ok(())
@@ -632,11 +652,13 @@ fn cmd_adopt(label: Option<&str>, cli: &Cli) -> Result<()> {
             "name": account.name,
         }))?;
     } else {
-        println!(
-            "{} Saved {} ({})",
-            "[ok]".green().bold(),
-            account.display_label().bold(),
-            account.email.dimmed()
+        ui::status(
+            ui::Level::Ok,
+            format!(
+                "Saved {} ({})",
+                account.display_label().bold(),
+                account.email.dimmed()
+            ),
         );
     }
     Ok(())
@@ -666,11 +688,13 @@ fn cmd_remove(account: &str, yes: bool, cli: &Cli) -> Result<()> {
             "label": removed.display_label(),
         }))?;
     } else {
-        println!(
-            "{} Removed {} ({})",
-            "[ok]".green().bold(),
-            removed.display_label().bold(),
-            removed.email.dimmed()
+        ui::status(
+            ui::Level::Ok,
+            format!(
+                "Removed {} ({})",
+                removed.display_label().bold(),
+                removed.email.dimmed()
+            ),
         );
     }
     Ok(())
@@ -684,25 +708,24 @@ fn cmd_rename(account: &str, label: &str, cli: &Cli) -> Result<()> {
             "label": renamed.label,
         }))?;
     } else {
-        println!(
-            "{} Renamed {} to {}",
-            "[ok]".green().bold(),
-            renamed.email.dimmed(),
-            renamed.display_label().bold()
+        ui::status(
+            ui::Level::Ok,
+            format!(
+                "Renamed {} to {}",
+                renamed.email.dimmed(),
+                renamed.display_label().bold()
+            ),
         );
     }
     Ok(())
 }
 
 fn cmd_reload(cli: &Cli) -> Result<()> {
-    let mut config = store::load_config()?;
-    if cli.skip_onboarding {
-        config.skip_onboarding = true;
-    }
+    let config = store::load_config()?;
     let progress = progress_fn(cli.json);
     match accounts::reload_ui(&config, &progress) {
         Ok(outcome) => {
-            clear_progress(cli.json);
+            ui::clear_progress(cli.json);
             if cli.json {
                 print_json(&json!({
                     "reloaded": true,
@@ -719,7 +742,7 @@ fn cmd_reload(cli: &Cli) -> Result<()> {
             Ok(())
         }
         Err(e) => {
-            clear_progress(cli.json);
+            ui::clear_progress(cli.json);
             Err(e)
         }
     }
@@ -730,13 +753,10 @@ fn cmd_switch(account: &str, cli: &Cli) -> Result<()> {
     if cli.no_ui_reload {
         config.ui_reload = false;
     }
-    if cli.skip_onboarding {
-        config.skip_onboarding = true;
-    }
     let progress = progress_fn(cli.json);
     match accounts::switch_to(account, &config, cli.force, cli.restart, &progress) {
         Ok(outcome) => {
-            clear_progress(cli.json);
+            ui::clear_progress(cli.json);
             if cli.json {
                 print_json(&outcome)?;
             } else {
@@ -745,7 +765,7 @@ fn cmd_switch(account: &str, cli: &Cli) -> Result<()> {
             Ok(())
         }
         Err(e) => {
-            clear_progress(cli.json);
+            ui::clear_progress(cli.json);
             Err(e)
         }
     }
@@ -974,17 +994,18 @@ fn cmd_update(check: bool, force: bool, cli: &Cli) -> Result<()> {
     if cli.json {
         print_json(&outcome)?;
     } else if outcome.updated && outcome.current == outcome.latest {
-        println!(
-            "{} Reinstalled ag {}",
-            "[ok]".green().bold(),
-            outcome.latest.bold()
+        ui::status(
+            ui::Level::Ok,
+            format!("Reinstalled ag {}", outcome.latest.bold()),
         );
     } else if outcome.updated {
-        println!(
-            "{} Updated ag {} -> {}",
-            "[ok]".green().bold(),
-            outcome.current.dimmed(),
-            outcome.latest.bold()
+        ui::status(
+            ui::Level::Ok,
+            format!(
+                "Updated ag {} -> {}",
+                outcome.current.dimmed(),
+                outcome.latest.bold()
+            ),
         );
     } else if outcome.update_available {
         println!(
@@ -1027,7 +1048,7 @@ fn cmd_uninstall(yes: bool, keep_data: bool, cli: &Cli) -> Result<()> {
         return Ok(());
     }
 
-    println!("{} Uninstalled ag", "[ok]".green().bold());
+    ui::status(ui::Level::Ok, "Uninstalled ag");
     for path in &outcome.removed_paths {
         println!("  {} {}", "removed".dimmed(), path.display());
     }
@@ -1066,13 +1087,15 @@ fn cmd_logout(yes: bool, cli: &Cli) -> Result<()> {
     if cli.json {
         print_json(&json!({"logged_out": true, "email": email}))?;
     } else {
-        println!(
-            "{} Signed out{}",
-            "[ok]".green().bold(),
-            email
-                .map(|e| format!(" of {e}"))
-                .unwrap_or_default()
-                .dimmed()
+        ui::status(
+            ui::Level::Ok,
+            format!(
+                "Signed out{}",
+                email
+                    .map(|e| format!(" of {e}"))
+                    .unwrap_or_default()
+                    .dimmed()
+            ),
         );
     }
     Ok(())
@@ -1127,19 +1150,5 @@ fn progress_fn(json: bool) -> impl Fn(&str) {
             print!("\r\x1b[K  {}", msg.dimmed());
             let _ = io::stdout().flush();
         }
-    }
-}
-
-fn progress_line(message: &str, json: bool) {
-    if !json && io::stdout().is_terminal() {
-        print!("\r\x1b[K  {}", message.dimmed());
-        let _ = io::stdout().flush();
-    }
-}
-
-fn clear_progress(json: bool) {
-    if !json && io::stdout().is_terminal() {
-        print!("\r\x1b[K");
-        let _ = io::stdout().flush();
     }
 }

@@ -22,6 +22,7 @@ exactly one account. Ambiguous prefixes list the candidates instead of guessing.
 
 ```bash
 ag add                        # browser OAuth, then save the new account
+ag add --many                 # add several accounts in a row (q to finish)
 ag add --label work --use     # add and switch immediately
 ag add --via-cli              # capture the official agy CLI login
 ag login 2                    # sign in again for an expired account
@@ -31,6 +32,11 @@ ag rename 2 work              # set a friendly name
 ag rm 2                       # remove a saved account (not the active one)
 ag rm 2 --yes                 # skip the confirmation (scripts)
 ```
+
+New accounts use a suggested name; pass `--label` or run `ag rename <n> <name>`
+to change it. The browser always shows the account chooser, and the sign-in
+link is only printed if the browser cannot open it or is slow to return.
+`ag add` clearly distinguishes a new account from one that was already saved.
 
 `ag login` keeps the existing name and position. If the account is active, the
 fresh credential is applied to the running app and the window is refreshed.
@@ -113,7 +119,6 @@ untouched, so the desktop app stays signed in. Stop any running `ag monitor` or
 | `--force` | Switch even if the account is already active |
 | `--restart` | Restart the language server instead of hot-swapping |
 | `--no-ui-reload` | Do not reload Antigravity's window after a switch |
-| `--skip-onboarding` | Pre-mark the target account as having seen the terms modal |
 
 `NO_COLOR` is honored, and colors are suppressed automatically when stdout is
 not a terminal.
@@ -139,6 +144,11 @@ The Google re-authentication usually takes 2-4 seconds. `ag` waits up to 6
 seconds before falling back to a language-server restart, which adds several
 seconds. A normal hot swap should finish in roughly 3-4 seconds.
 
+Before reloading the window, `ag` marks the target account as having seen
+Antigravity's post-onboarding terms modal, so it does not appear on every
+switch. This is equivalent to clicking Continue with both optional boxes
+unchecked.
+
 ## Troubleshooting
 
 ```bash
@@ -152,7 +162,6 @@ ag logout --yes    # sign out without the interactive confirmation
   `~/.config/antigravity-app-flags.conf`, or run `ag reload`.
 - **Switches always restart:** check `fast_switch` in the config and run
   `ag doctor`.
-- **Terms modal appears after switching:** pass `--skip-onboarding`.
 - **Token expired:** run `ag login <account>`. Auto-refresh only works while the
   saved refresh token is valid.
 - **OAuth client not detected:** `ag` reads the consumer OAuth client from the
