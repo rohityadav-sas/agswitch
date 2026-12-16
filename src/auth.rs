@@ -16,7 +16,7 @@ use url::Url;
 use crate::model::{Credential, SavedAccount, suggest_label};
 use crate::store;
 use crate::ui;
-use crate::util;
+use crate::util::{self, Styled};
 
 const CLIENT_ID_SUFFIX: &str = ".apps.googleusercontent.com";
 const CLIENT_SECRET_PREFIX: &str = "GOCSPX-";
@@ -352,14 +352,14 @@ pub fn add_account(
                 ui::Level::Err,
                 "Couldn't open a browser. Sign in with this link:",
             );
-            ui::hint(url.as_str());
+            eprintln!("  {url}");
         } else {
             eprintln!("Couldn't open a browser. Sign in with this link:\n{url}");
         }
     }
     let code = wait_for_callback(&listener, &state, Duration::from_secs(300), show_ui, || {
         if show_ui && opened {
-            ui::hint(format!("link not opening? {url}"));
+            println!("  {} {url}", "link not opening?".dimmed());
         }
     })?;
     let token = exchange_code(config, &code, &verifier, &redirect_uri)?;
@@ -428,7 +428,10 @@ fn wait_for_callback(
             }
             bail!("sign-in timed out after {} minutes", timeout.as_secs() / 60);
         }
-        if on_slow.is_some() && elapsed > Duration::from_secs(10) {
+        // Password + 2FA can take well over ten seconds; wait 45 before
+        // falling back to dumping the URL, so a normal sign-in is not
+        // interrupted by a wall of text.
+        if on_slow.is_some() && elapsed > Duration::from_secs(45) {
             if line_visible {
                 ui::clear_progress(false);
                 line_visible = false;
@@ -442,7 +445,7 @@ fn wait_for_callback(
         if show_ui && shown_remaining != Some(remaining) {
             ui::progress_line(
                 &format!(
-                    "⏳ Waiting for Google sign-in… {}:{:02}",
+                    "◐ Waiting for Google sign-in… {}:{:02}",
                     remaining / 60,
                     remaining % 60
                 ),

@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::model::{Config, Credential, State, Vault, suggest_label};
+use crate::model::{CONFIG_VERSION, Config, Credential, State, Vault, suggest_label};
 use crate::util;
 
 pub const ACTIVE_SERVICE: &str = "gemini";
@@ -435,6 +435,21 @@ pub fn purge_saved_credentials() -> PurgeOutcome {
     PurgeOutcome { removed, warnings }
 }
 
+/// Bring an older config up to the current schema.
+///
+/// Before 1.3.1 `skip_onboarding` was an opt-in field that defaulted to
+/// false, so existing files store `false` even though the user never chose it.
+/// The new default is on; treat files without a schema version as legacy and
+/// preserve explicit opt-outs only once they carry `config_version`.
+fn migrate_config(cfg: &mut Config) -> bool {
+    if cfg.config_version >= CONFIG_VERSION {
+        return false;
+    }
+    cfg.skip_onboarding = true;
+    cfg.config_version = CONFIG_VERSION;
+    true
+}
+
 pub fn load_config() -> Result<Config> {
     let path = util::config_path();
     let mut cfg = util::read_json::<Config>(&path)?.unwrap_or_default();
@@ -444,7 +459,8 @@ pub fn load_config() -> Result<Config> {
     if cfg.poll_interval_secs < 10 {
         cfg.poll_interval_secs = 10;
     }
-    if !path.exists() {
+    let migrated = migrate_config(&mut cfg);
+    if !path.exists() || migrated {
         save_config(&cfg)?;
     }
     Ok(cfg)
@@ -499,6 +515,22 @@ mod tests {
             last_used_at: None,
             order: 0,
         }
+    }
+
+    #[test]
+    fn legacy_config_migrates_to_onboarding_by_default() {
+        let mut cfg: Config = serde_json::from_value(json!({
+            "skip_onboarding": false
+        }))
+        .unwrap();
+        assert_eq!(cfg.config_version, 0);
+        assert!(migrate_config(&mut cfg));
+        assert!(cfg.skip_onboarding);
+        assert_eq!(cfg.config_version, CONFIG_VERSION);
+
+        cfg.skip_onboarding = false;
+        assert!(!migrate_config(&mut cfg));
+        assert!(!cfg.skip_onboarding);
     }
 
     #[test]

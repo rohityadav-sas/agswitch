@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.3.1 - 2026-12-16
+
+### Fixed
+
+- `ag add --many` now exits on Ctrl-D instead of starting another browser
+  sign-in. `--many` also rejects `--label`, `--email`, and `--use`, which
+  cannot be applied sensibly to every account in one session.
+- Error status lines now go to stderr, and the browser-failure sign-in URL is
+  printed plainly instead of dimmed. `ag doctor` uses the shared status glyphs.
+- The sign-in URL fallback now waits 45 seconds instead of 10, so password and
+  2FA flows are not interrupted.
+
+### Changed
+
+- Onboarding marking is configurable again. `skip_onboarding` defaults to
+  `true`; set it to `false` to stop accepting Antigravity's terms modal on the
+  user's behalf. Existing configs are migrated to the new default, switches
+  show a one-line notice the first time an account is marked, and `ag reload`
+  no longer writes the marker.
+- The sign-in countdown uses the plain `◐` glyph, and the `--many` prompt is
+  styled like the rest of the CLI.
+
 ## 1.3.0 - 2026-12-15
 
 ### Added

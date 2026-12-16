@@ -1037,6 +1037,9 @@ pub fn print_switch(outcome: &SwitchOutcome) {
         ),
     );
     ui::hint(note);
+    if outcome.onboarding_marked {
+        ui::hint("onboarding marked as seen · set skip_onboarding: false to opt out");
+    }
 }
 
 pub fn print_reload(outcome: &ReloadOutcome) {
@@ -1061,15 +1064,15 @@ pub fn print_doctor(lines: &[DoctorLine]) {
     println!("{}", "ag doctor".bold());
     println!();
     for line in lines {
-        let style = match line.level {
-            DoctorLevel::Good => "ok".green().bold(),
-            DoctorLevel::Warn => "warn".yellow().bold(),
-            DoctorLevel::Bad => "fail".red().bold(),
-            DoctorLevel::Info => "info".dimmed(),
+        let level = match line.level {
+            DoctorLevel::Good => ui::Level::Ok,
+            DoctorLevel::Warn => ui::Level::Warn,
+            DoctorLevel::Bad => ui::Level::Err,
+            DoctorLevel::Info => ui::Level::Info,
         };
         println!(
-            "  {:<4}  {:<20}  {}",
-            style,
+            "  {}  {}  {}",
+            ui::glyph(level),
             pad(&line.title, 20).bold(),
             line.detail.dimmed()
         );

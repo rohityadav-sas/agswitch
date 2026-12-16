@@ -8,16 +8,27 @@ pub enum Level {
     Ok,
     Warn,
     Err,
+    Info,
+}
+
+/// Leading glyph shared by status lines and `ag doctor`.
+pub fn glyph(level: Level) -> String {
+    match level {
+        Level::Ok => "✓".green().bold(),
+        Level::Warn => "!".yellow().bold(),
+        Level::Err => "✗".red().bold(),
+        Level::Info => "·".dimmed(),
+    }
 }
 
 /// One-line command result with a consistent leading glyph.
 pub fn status(level: Level, msg: impl Display) {
-    let glyph = match level {
-        Level::Ok => "✓".green().bold(),
-        Level::Warn => "!".yellow().bold(),
-        Level::Err => "✗".red().bold(),
-    };
-    println!("{glyph} {msg}");
+    let line = format!("{} {msg}", glyph(level));
+    if level == Level::Err {
+        eprintln!("{line}");
+    } else {
+        println!("{line}");
+    }
 }
 
 /// Dim follow-up line shown under a status.

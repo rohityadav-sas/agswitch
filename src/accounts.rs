@@ -38,6 +38,8 @@ pub struct SwitchOutcome {
     pub ui_reloaded: bool,
     pub app_was_running: bool,
     pub already_active: bool,
+    /// Whether this switch wrote Antigravity's onboarding-accepted marker.
+    pub onboarding_marked: bool,
     pub duration_ms: u128,
 }
 
@@ -731,6 +733,10 @@ pub fn adopt_active(label: Option<&str>) -> Result<SavedAccount> {
         .context("adopted account disappeared from the vault")
 }
 
+fn mark_onboarding(config: &Config, email: &str) -> bool {
+    config.skip_onboarding && crate::onboarding::mark_accepted(email).unwrap_or(false)
+}
+
 pub fn switch_to(
     query: &str,
     config: &Config,
@@ -772,6 +778,7 @@ pub fn switch_to(
             ui_reloaded: false,
             app_was_running: app_pid.is_some(),
             already_active: true,
+            onboarding_marked: false,
             duration_ms: started.elapsed().as_millis(),
         });
     }
@@ -844,7 +851,7 @@ pub fn switch_to(
     stamp("vault saved");
 
     if app_pid.is_none() {
-        let _ = crate::onboarding::mark_accepted(&target_email);
+        let onboarding_marked = mark_onboarding(config, &target_email);
         store::write_active_credential(&target)?;
         finish_switch(&mut vault, &mut state, &target_email, started, false, false)?;
         return Ok(SwitchOutcome {
@@ -855,6 +862,7 @@ pub fn switch_to(
             ui_reloaded: false,
             app_was_running: false,
             already_active: false,
+            onboarding_marked,
             duration_ms: started.elapsed().as_millis(),
         });
     }
@@ -867,7 +875,7 @@ pub fn switch_to(
         match fast_swap(d, active.as_ref(), &target, &target_email) {
             Ok(()) => {
                 stamp("hot swap verified");
-                let _ = crate::onboarding::mark_accepted(&target_email);
+                let onboarding_marked = mark_onboarding(config, &target_email);
                 finish_switch(&mut vault, &mut state, &target_email, started, false, true)?;
                 let ui_reloaded = if config.ui_reload {
                     match cdp::app_port() {
@@ -898,6 +906,7 @@ pub fn switch_to(
                     ui_reloaded,
                     app_was_running: true,
                     already_active: false,
+                    onboarding_marked,
                     duration_ms: started.elapsed().as_millis(),
                 });
             }
@@ -910,7 +919,7 @@ pub fn switch_to(
         }
     }
 
-    let _ = crate::onboarding::mark_accepted(&target_email);
+    let onboarding_marked = mark_onboarding(config, &target_email);
     let restart_log = store::load_restarts();
     let recent = store::recent_kills(&restart_log);
     let old_ls = daemon.as_ref().map(|d| d.pid).or_else(util::find_ls_pid);
@@ -979,6 +988,7 @@ pub fn switch_to(
         ui_reloaded: true,
         app_was_running: true,
         already_active: false,
+        onboarding_marked,
         duration_ms: started.elapsed().as_millis(),
     })
 }
@@ -999,10 +1009,6 @@ pub fn reload_ui(config: &Config, progress: &dyn Fn(&str)) -> Result<ReloadOutco
             .ok()
             .and_then(|vault| vault.find_email(email).map(|a| a.display_label()))
     });
-    if let Some(email) = &active_email {
-        let _ = crate::onboarding::mark_accepted(email);
-    }
-
     if let Some(port) = cdp::app_port() {
         progress("Refreshing the Antigravity window...");
         match cdp::reload_renderer(port) {
@@ -1024,7 +1030,10 @@ pub fn reload_ui(config: &Config, progress: &dyn Fn(&str)) -> Result<ReloadOutco
     }
 
     let email = active_email.context("no active account; run `ag <account>` first")?;
-    let outcome = switch_to(&email, config, true, true, progress)?;
+    // `ag reload` must not accept terms on the user's behalf.
+    let mut reload_config = config.clone();
+    reload_config.skip_onboarding = false;
+    let outcome = switch_to(&email, &reload_config, true, true, progress)?;
     Ok(ReloadOutcome {
         mode: ReloadMode::LanguageServer,
         email: Some(outcome.email),

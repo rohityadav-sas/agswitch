@@ -35,8 +35,13 @@ ag rm 2 --yes                 # skip the confirmation (scripts)
 
 New accounts use a suggested name; pass `--label` or run `ag rename <n> <name>`
 to change it. The browser always shows the account chooser, and the sign-in
-link is only printed if the browser cannot open it or is slow to return.
-`ag add` clearly distinguishes a new account from one that was already saved.
+link is only printed if the browser cannot open it or has not returned after
+45 seconds. `ag add` clearly distinguishes a new account from one that was
+already saved.
+
+`ag add --many` cannot be combined with `--label`, `--email`, or `--use`,
+because those options would apply to every account in the session. Press Enter
+after each account to add another, or `q` (or Ctrl-D) to finish.
 
 `ag login` keeps the existing name and position. If the account is active, the
 fresh credential is applied to the running app and the window is refreshed.
@@ -147,7 +152,13 @@ seconds. A normal hot swap should finish in roughly 3-4 seconds.
 Before reloading the window, `ag` marks the target account as having seen
 Antigravity's post-onboarding terms modal, so it does not appear on every
 switch. This is equivalent to clicking Continue with both optional boxes
-unchecked.
+unchecked. The first time an account is marked, the switch output includes a
+one-line notice. `ag reload` never changes this state.
+
+To opt out, set `"skip_onboarding": false` in
+`~/.config/agswitch/config.json`. The setting defaults to `true`; this
+behaviour is unrelated to the telemetry and newsletter checkboxes, which are
+left unchecked.
 
 ## Troubleshooting
 
@@ -162,6 +173,8 @@ ag logout --yes    # sign out without the interactive confirmation
   `~/.config/antigravity-app-flags.conf`, or run `ag reload`.
 - **Switches always restart:** check `fast_switch` in the config and run
   `ag doctor`.
+- **Terms modal appears after switching:** set `"skip_onboarding": false` in
+  the config to stop `ag` from marking it as accepted.
 - **Token expired:** run `ag login <account>`. Auto-refresh only works while the
   saved refresh token is valid.
 - **OAuth client not detected:** `ag` reads the consumer OAuth client from the

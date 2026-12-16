@@ -339,6 +339,14 @@ pub struct Config {
     /// port is available, so the account label updates immediately.
     #[serde(default = "default_true")]
     pub ui_reload: bool,
+    /// Mark the target account as having seen Antigravity's post-onboarding
+    /// terms modal. This is equivalent to clicking Continue with both
+    /// optional boxes unchecked. Defaults on; set to false to opt out.
+    #[serde(default = "default_true")]
+    pub skip_onboarding: bool,
+    /// Config schema version, used to migrate the old opt-in field.
+    #[serde(default)]
+    pub config_version: u32,
     #[serde(default)]
     pub app_binary: Option<String>,
     #[serde(default)]
@@ -362,6 +370,9 @@ fn default_true() -> bool {
     true
 }
 
+/// Version of the config schema written by this release.
+pub const CONFIG_VERSION: u32 = 1;
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -371,6 +382,8 @@ impl Default for Config {
             notify: true,
             fast_switch: true,
             ui_reload: true,
+            skip_onboarding: true,
+            config_version: CONFIG_VERSION,
             app_binary: None,
             ua_version_override: None,
             client_id: None,
@@ -857,13 +870,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn config_ignores_removed_skip_onboarding_field() {
-        let cfg: Config = serde_json::from_value(json!({
-            "skip_onboarding": false,
-            "ui_reload": true
+    fn config_skips_onboarding_by_default_but_can_opt_out() {
+        let default: Config = serde_json::from_value(json!({})).unwrap();
+        assert!(default.skip_onboarding);
+        assert_eq!(default.config_version, 0);
+
+        let opted_out: Config = serde_json::from_value(json!({
+            "config_version": CONFIG_VERSION,
+            "skip_onboarding": false
         }))
         .unwrap();
-        assert!(cfg.ui_reload);
+        assert!(!opted_out.skip_onboarding);
     }
 
     fn account(email: &str, label: &str, order: i64) -> SavedAccount {

@@ -123,7 +123,7 @@ enum Command {
         #[arg(long = "use")]
         use_account: bool,
         /// Add several accounts in a row (press q to finish)
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["label", "email", "use_account"])]
         many: bool,
     },
     /// Sign in again to refresh a saved account
@@ -555,12 +555,25 @@ fn cmd_add(
         if !many || cli.json || !io::stdin().is_terminal() {
             break;
         }
-        let answer = util::select_with_prompt("↵ add another · q to finish ")?;
-        if answer.eq_ignore_ascii_case("q") {
+        let prompt = format!(
+            "{} {}",
+            "↵".blue().bold(),
+            "add another · q to finish ".dimmed()
+        );
+        let answer = util::prompt_line(&prompt)?;
+        if answer.is_none() {
+            println!();
+        }
+        if !many_continue(answer.as_deref()) {
             break;
         }
     }
     Ok(())
+}
+
+/// Whether `ag add --many` should add another account. EOF and `q` stop.
+fn many_continue(answer: Option<&str>) -> bool {
+    answer.is_some_and(|answer| !answer.eq_ignore_ascii_case("q"))
 }
 
 fn cmd_login(account: &str, via_cli: bool, cli: &Cli) -> Result<()> {
@@ -1150,5 +1163,19 @@ fn progress_fn(json: bool) -> impl Fn(&str) {
             print!("\r\x1b[K  {}", msg.dimmed());
             let _ = io::stdout().flush();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn many_prompt_stops_on_eof_and_q() {
+        assert!(!many_continue(None));
+        assert!(!many_continue(Some("q")));
+        assert!(!many_continue(Some("Q")));
+        assert!(many_continue(Some("")));
+        assert!(many_continue(Some("y")));
     }
 }

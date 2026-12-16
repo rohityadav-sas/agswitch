@@ -976,13 +976,21 @@ pub fn launch_app_with_args(extra_args: &[String]) -> Result<u32> {
     Ok(child.id())
 }
 
-pub fn select_with_prompt(prompt: &str) -> Result<String> {
+/// Read one trimmed line from stdin. Returns `None` on EOF so interactive
+/// loops can stop instead of treating EOF as an empty answer.
+pub fn prompt_line(prompt: &str) -> Result<Option<String>> {
     use std::io::{self, BufRead, Write};
     print!("{prompt}");
-    std::io::stdout().flush()?;
+    io::stdout().flush()?;
     let mut line = String::new();
-    io::stdin().lock().read_line(&mut line)?;
-    Ok(line.trim().to_string())
+    if io::stdin().lock().read_line(&mut line)? == 0 {
+        return Ok(None);
+    }
+    Ok(Some(line.trim().to_string()))
+}
+
+pub fn select_with_prompt(prompt: &str) -> Result<String> {
+    Ok(prompt_line(prompt)?.unwrap_or_default())
 }
 
 pub fn lock_exclusive() -> Result<File> {

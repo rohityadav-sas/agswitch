@@ -12,12 +12,23 @@ use std::path::{Path, PathBuf};
 /// modal again. Writing the target email here is equivalent to clicking
 /// Continue with both optional boxes left unchecked; it does not change the
 /// telemetry or newsletter settings.
-pub fn mark_accepted(email: &str) -> Result<()> {
+///
+/// Returns whether the marker actually changed, so callers can show a one-time
+/// notice instead of repeating it on every switch.
+pub fn mark_accepted(email: &str) -> Result<bool> {
     let path = storage_path()?;
     let mut root = read_storage(&path)?;
     let object = root
         .as_object_mut()
         .context("Antigravity's app_storage.json is not a JSON object")?;
+    let email_matches = object
+        .get("agy.onboarding.lastLoginUsername")
+        .and_then(Value::as_str)
+        .is_some_and(|saved| saved.eq_ignore_ascii_case(email));
+    let tos_present = object.contains_key("agy.onboarding.lastLoginIsGcpTos");
+    if email_matches && tos_present {
+        return Ok(false);
+    }
     object.insert(
         "agy.onboarding.lastLoginUsername".into(),
         Value::String(email.to_string()),
@@ -27,7 +38,8 @@ pub fn mark_accepted(email: &str) -> Result<()> {
     object
         .entry("agy.onboarding.lastLoginIsGcpTos".to_string())
         .or_insert_with(|| Value::String("false".into()));
-    write_storage(&path, &root)
+    write_storage(&path, &root)?;
+    Ok(true)
 }
 
 fn storage_path() -> Result<PathBuf> {
