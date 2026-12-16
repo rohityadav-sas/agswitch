@@ -1037,8 +1037,8 @@ pub fn print_switch(outcome: &SwitchOutcome) {
         ),
     );
     ui::hint(note);
-    if outcome.onboarding_marked {
-        ui::hint("onboarding marked as seen · set skip_onboarding: false to opt out");
+    if outcome.onboarding_notice {
+        ui::hint("onboarding marked as seen · ag onboarding off to stop");
     }
 }
 

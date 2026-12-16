@@ -152,13 +152,21 @@ seconds. A normal hot swap should finish in roughly 3-4 seconds.
 Before reloading the window, `ag` marks the target account as having seen
 Antigravity's post-onboarding terms modal, so it does not appear on every
 switch. This is equivalent to clicking Continue with both optional boxes
-unchecked. The first time an account is marked, the switch output includes a
-one-line notice. `ag reload` never changes this state.
+unchecked. The first time a marker is written, the switch output includes a
+one-line notice; it is not repeated. `ag reload` never changes this state.
 
-To opt out, set `"skip_onboarding": false` in
-`~/.config/agswitch/config.json`. The setting defaults to `true`; this
-behaviour is unrelated to the telemetry and newsletter checkboxes, which are
-left unchecked.
+The setting defaults to on. To change it:
+
+```bash
+ag onboarding off   # leave the terms modal alone
+ag onboarding on    # mark it as seen on switches (default)
+```
+
+These commands update `skip_onboarding` and the config schema version in
+`~/.config/agswitch/config.json`. Prefer them over editing the file by hand:
+a config without a schema version is treated as legacy and migrated to the new
+default. This behaviour is unrelated to the telemetry and newsletter
+checkboxes, which are left unchecked.
 
 ## Troubleshooting
 
@@ -173,8 +181,8 @@ ag logout --yes    # sign out without the interactive confirmation
   `~/.config/antigravity-app-flags.conf`, or run `ag reload`.
 - **Switches always restart:** check `fast_switch` in the config and run
   `ag doctor`.
-- **Terms modal appears after switching:** set `"skip_onboarding": false` in
-  the config to stop `ag` from marking it as accepted.
+- **Want the terms modal left alone:** run `ag onboarding off`; `ag onboarding
+  on` restores the default.
 - **Token expired:** run `ag login <account>`. Auto-refresh only works while the
   saved refresh token is valid.
 - **OAuth client not detected:** `ag` reads the consumer OAuth client from the

@@ -432,6 +432,9 @@ pub struct State {
     pub last_active: Option<String>,
     #[serde(default)]
     pub last_switch_ts: Option<i64>,
+    /// Whether the one-time onboarding-acceptance notice has been shown.
+    #[serde(default)]
+    pub onboarding_notice_shown: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

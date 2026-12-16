@@ -460,8 +460,12 @@ pub fn load_config() -> Result<Config> {
         cfg.poll_interval_secs = 10;
     }
     let migrated = migrate_config(&mut cfg);
-    if !path.exists() || migrated {
+    if !path.exists() {
         save_config(&cfg)?;
+    } else if migrated {
+        // A read-only config directory must not break every command. The
+        // in-memory config is still migrated; only persistence is optional.
+        let _ = save_config(&cfg);
     }
     Ok(cfg)
 }

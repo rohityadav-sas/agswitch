@@ -38,8 +38,8 @@ pub struct SwitchOutcome {
     pub ui_reloaded: bool,
     pub app_was_running: bool,
     pub already_active: bool,
-    /// Whether this switch wrote Antigravity's onboarding-accepted marker.
-    pub onboarding_marked: bool,
+    /// Whether this switch should show the one-time onboarding notice.
+    pub onboarding_notice: bool,
     pub duration_ms: u128,
 }
 
@@ -733,8 +733,30 @@ pub fn adopt_active(label: Option<&str>) -> Result<SavedAccount> {
         .context("adopted account disappeared from the vault")
 }
 
-fn mark_onboarding(config: &Config, email: &str) -> bool {
-    config.skip_onboarding && crate::onboarding::mark_accepted(email).unwrap_or(false)
+/// Persist whether the one-time notice should be shown. The caller stores
+/// `state` through `finish_switch`.
+fn take_onboarding_notice(marked: bool, state: &mut State) -> bool {
+    if marked && !state.onboarding_notice_shown {
+        state.onboarding_notice_shown = true;
+        true
+    } else {
+        false
+    }
+}
+
+/// Write the onboarding marker and return whether to show the one-time notice.
+fn mark_onboarding(config: &Config, state: &mut State, email: &str) -> bool {
+    if !config.skip_onboarding {
+        return false;
+    }
+    let marked = match crate::onboarding::mark_accepted(email) {
+        Ok(marked) => marked,
+        Err(e) => {
+            eprintln!("warning: could not mark Antigravity onboarding as seen for {email}: {e:#}");
+            false
+        }
+    };
+    take_onboarding_notice(marked, state)
 }
 
 pub fn switch_to(
@@ -778,7 +800,7 @@ pub fn switch_to(
             ui_reloaded: false,
             app_was_running: app_pid.is_some(),
             already_active: true,
-            onboarding_marked: false,
+            onboarding_notice: false,
             duration_ms: started.elapsed().as_millis(),
         });
     }
@@ -851,7 +873,7 @@ pub fn switch_to(
     stamp("vault saved");
 
     if app_pid.is_none() {
-        let onboarding_marked = mark_onboarding(config, &target_email);
+        let onboarding_notice = mark_onboarding(config, &mut state, &target_email);
         store::write_active_credential(&target)?;
         finish_switch(&mut vault, &mut state, &target_email, started, false, false)?;
         return Ok(SwitchOutcome {
@@ -862,7 +884,7 @@ pub fn switch_to(
             ui_reloaded: false,
             app_was_running: false,
             already_active: false,
-            onboarding_marked,
+            onboarding_notice,
             duration_ms: started.elapsed().as_millis(),
         });
     }
@@ -875,7 +897,7 @@ pub fn switch_to(
         match fast_swap(d, active.as_ref(), &target, &target_email) {
             Ok(()) => {
                 stamp("hot swap verified");
-                let onboarding_marked = mark_onboarding(config, &target_email);
+                let onboarding_notice = mark_onboarding(config, &mut state, &target_email);
                 finish_switch(&mut vault, &mut state, &target_email, started, false, true)?;
                 let ui_reloaded = if config.ui_reload {
                     match cdp::app_port() {
@@ -906,7 +928,7 @@ pub fn switch_to(
                     ui_reloaded,
                     app_was_running: true,
                     already_active: false,
-                    onboarding_marked,
+                    onboarding_notice,
                     duration_ms: started.elapsed().as_millis(),
                 });
             }
@@ -919,7 +941,7 @@ pub fn switch_to(
         }
     }
 
-    let onboarding_marked = mark_onboarding(config, &target_email);
+    let onboarding_notice = mark_onboarding(config, &mut state, &target_email);
     let restart_log = store::load_restarts();
     let recent = store::recent_kills(&restart_log);
     let old_ls = daemon.as_ref().map(|d| d.pid).or_else(util::find_ls_pid);
@@ -988,7 +1010,7 @@ pub fn switch_to(
         ui_reloaded: true,
         app_was_running: true,
         already_active: false,
-        onboarding_marked,
+        onboarding_notice,
         duration_ms: started.elapsed().as_millis(),
     })
 }
@@ -1777,6 +1799,15 @@ fn notify(config: &Config, title: &str, body: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn onboarding_notice_is_shown_only_once() {
+        let mut state = State::default();
+        assert!(take_onboarding_notice(true, &mut state));
+        assert!(state.onboarding_notice_shown);
+        assert!(!take_onboarding_notice(true, &mut state));
+        assert!(!take_onboarding_notice(false, &mut State::default()));
+    }
 
     #[test]
     fn active_identity_prefers_the_credential() {

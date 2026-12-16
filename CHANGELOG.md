@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.3.2 - 2026-12-16
+
+### Added
+
+- `ag onboarding on|off` turns automatic acceptance of Antigravity's terms
+  modal on or off, and writes the config schema fields in one step.
+
+### Fixed
+
+- The onboarding notice is now shown once, tracked in local state, instead of
+  on every switch between different accounts.
+- `ag onboarding off` writes the config schema version along with
+  `"skip_onboarding": false`, so an opt-out is not mistaken for a legacy config
+  and migrated back to on.
+- Config migration is best-effort when an existing config cannot be rewritten,
+  so a read-only config directory does not break every command.
+- A failed write to Antigravity's `app_storage.json` now prints a warning to
+  stderr instead of being silently ignored.
+
 ## 1.3.1 - 2026-12-16
 
 ### Fixed

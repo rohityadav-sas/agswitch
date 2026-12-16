@@ -14,7 +14,7 @@ mod util;
 
 use anyhow::{Context, Result, bail};
 use chrono::TimeZone;
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::{Value, json};
 use std::io::{self, IsTerminal, Write};
 use std::time::{Duration, Instant};
@@ -32,7 +32,7 @@ use util::Styled;
     long_about = None,
     subcommand_precedence_over_arg = true,
     override_usage = "ag [OPTIONS] [ACCOUNT]\n       ag <COMMAND>",
-    after_help = "Examples:\n  ag              usage table\n  ag 1            switch to account 1\n  ag alice        switch by email prefix\n  ag add          add a Google account\n  ag add --many   add several accounts, q to finish\n  ag login 4      refresh an expired session\n  ag rm 2         remove a saved account\n  ag -w           live table, refresh every 60s\n  ag update       update ag in place\n  ag uninstall    remove ag and its saved data"
+    after_help = "Examples:\n  ag              usage table\n  ag 1            switch to account 1\n  ag alice        switch by email prefix\n  ag add          add a Google account\n  ag add --many   add several accounts, q to finish\n  ag login 4      refresh an expired session\n  ag rm 2         remove a saved account\n  ag onboarding off  stop marking the terms modal\n  ag -w           live table, refresh every 60s\n  ag update       update ag in place\n  ag uninstall    remove ag and its saved data"
 )]
 struct Cli {
     /// Account to switch to: number, saved name, email, or unique prefix
@@ -73,6 +73,12 @@ struct Cli {
     /// Do not reload Antigravity's window
     #[arg(long = "no-ui-reload", global = true)]
     no_ui_reload: bool,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum OnboardingAction {
+    On,
+    Off,
 }
 
 #[derive(Subcommand)]
@@ -170,6 +176,12 @@ enum Command {
     },
     /// Diagnose setup
     Doctor,
+    /// Control automatic acceptance of Antigravity's terms modal
+    Onboarding {
+        /// Turn automatic acceptance on or off
+        #[arg(value_enum)]
+        action: OnboardingAction,
+    },
     /// Update ag to the latest release
     #[command(alias = "upgrade")]
     Update {
@@ -341,6 +353,7 @@ fn run_command(command: Command, cli: &Cli) -> Result<()> {
             limit,
         } => cmd_log(account.as_deref(), &since, limit, cli),
         Command::Doctor => cmd_doctor(cli),
+        Command::Onboarding { action } => cmd_onboarding(action, cli),
         Command::Update { check, force } => cmd_update(check, force, cli),
         Command::Logout { yes } => cmd_logout(yes, cli),
         Command::Uninstall { yes, keep_data } => cmd_uninstall(yes, keep_data, cli),
@@ -977,6 +990,25 @@ fn cmd_log(account: Option<&str>, since: &str, limit: usize, cli: &Cli) -> Resul
         );
     }
     println!();
+    Ok(())
+}
+
+fn cmd_onboarding(action: OnboardingAction, cli: &Cli) -> Result<()> {
+    let mut config = store::load_config()?;
+    let enabled = matches!(action, OnboardingAction::On);
+    config.skip_onboarding = enabled;
+    config.config_version = model::CONFIG_VERSION;
+    store::save_config(&config)?;
+    if cli.json {
+        print_json(&json!({"skip_onboarding": enabled}))?;
+    } else if enabled {
+        ui::status(
+            ui::Level::Ok,
+            "Onboarding modal will be marked as seen on switches",
+        );
+    } else {
+        ui::status(ui::Level::Ok, "Onboarding modal will be left unchanged");
+    }
     Ok(())
 }
 
