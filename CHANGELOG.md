@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.3.3 - 2026-12-16
+
+### Added
+
+- `ag onboarding` without an argument shows the current setting. `ag doctor`
+  now includes the onboarding setting too.
+
+### Changed
+
+- A failed write to Antigravity's onboarding storage is reported once until a
+  later write succeeds, instead of on every switch.
+- `ag onboarding off` now says that `ag` will no longer mark the terms modal as
+  seen, instead of saying the modal will be "left unchanged".
+
 ## 1.3.2 - 2026-12-16
 
 ### Added

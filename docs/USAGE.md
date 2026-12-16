@@ -158,6 +158,7 @@ one-line notice; it is not repeated. `ag reload` never changes this state.
 The setting defaults to on. To change it:
 
 ```bash
+ag onboarding       # show the current setting
 ag onboarding off   # leave the terms modal alone
 ag onboarding on    # mark it as seen on switches (default)
 ```

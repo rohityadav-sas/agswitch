@@ -178,9 +178,9 @@ enum Command {
     Doctor,
     /// Control automatic acceptance of Antigravity's terms modal
     Onboarding {
-        /// Turn automatic acceptance on or off
+        /// Turn automatic acceptance on or off; omit to show the current setting
         #[arg(value_enum)]
-        action: OnboardingAction,
+        action: Option<OnboardingAction>,
     },
     /// Update ag to the latest release
     #[command(alias = "upgrade")]
@@ -993,21 +993,37 @@ fn cmd_log(account: Option<&str>, since: &str, limit: usize, cli: &Cli) -> Resul
     Ok(())
 }
 
-fn cmd_onboarding(action: OnboardingAction, cli: &Cli) -> Result<()> {
+fn cmd_onboarding(action: Option<OnboardingAction>, cli: &Cli) -> Result<()> {
     let mut config = store::load_config()?;
-    let enabled = matches!(action, OnboardingAction::On);
-    config.skip_onboarding = enabled;
-    config.config_version = model::CONFIG_VERSION;
-    store::save_config(&config)?;
+    if let Some(action) = action {
+        let enabled = matches!(action, OnboardingAction::On);
+        config.skip_onboarding = enabled;
+        config.config_version = model::CONFIG_VERSION;
+        store::save_config(&config)?;
+        if cli.json {
+            print_json(&json!({"skip_onboarding": enabled}))?;
+        } else if enabled {
+            ui::status(
+                ui::Level::Ok,
+                "ag will mark the terms modal as seen on switches",
+            );
+        } else {
+            ui::status(
+                ui::Level::Ok,
+                "ag will no longer mark the terms modal as seen",
+            );
+        }
+        return Ok(());
+    }
+
     if cli.json {
-        print_json(&json!({"skip_onboarding": enabled}))?;
-    } else if enabled {
-        ui::status(
-            ui::Level::Ok,
-            "Onboarding modal will be marked as seen on switches",
-        );
+        print_json(&json!({"skip_onboarding": config.skip_onboarding}))?;
+    } else if config.skip_onboarding {
+        ui::status(ui::Level::Info, "onboarding marking is on");
+        ui::hint("ag marks the terms modal as seen · ag onboarding off to stop");
     } else {
-        ui::status(ui::Level::Ok, "Onboarding modal will be left unchanged");
+        ui::status(ui::Level::Info, "onboarding marking is off");
+        ui::hint("ag leaves the terms modal unchanged · ag onboarding on to enable");
     }
     Ok(())
 }

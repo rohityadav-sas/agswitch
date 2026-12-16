@@ -744,15 +744,28 @@ fn take_onboarding_notice(marked: bool, state: &mut State) -> bool {
     }
 }
 
+fn warn_onboarding_failure(state: &mut State, email: &str, error: &anyhow::Error) -> bool {
+    if state.onboarding_warning_shown {
+        return false;
+    }
+    state.onboarding_warning_shown = true;
+    eprintln!("warning: could not mark Antigravity onboarding as seen for {email}: {error:#}");
+    true
+}
+
 /// Write the onboarding marker and return whether to show the one-time notice.
 fn mark_onboarding(config: &Config, state: &mut State, email: &str) -> bool {
     if !config.skip_onboarding {
         return false;
     }
     let marked = match crate::onboarding::mark_accepted(email) {
-        Ok(marked) => marked,
+        Ok(marked) => {
+            // A later success re-arms the warning for a future failure.
+            state.onboarding_warning_shown = false;
+            marked
+        }
         Err(e) => {
-            eprintln!("warning: could not mark Antigravity onboarding as seen for {email}: {e:#}");
+            warn_onboarding_failure(state, email, &e);
             false
         }
     };
@@ -1355,6 +1368,15 @@ pub fn doctor(config: &Config) -> Vec<DoctorLine> {
         "Antigravity version",
         util::app_version(),
     ));
+    lines.push(DoctorLine::new(
+        DoctorLevel::Info,
+        "Onboarding",
+        if config.skip_onboarding {
+            "marks the terms modal as seen (ag onboarding off to stop)"
+        } else {
+            "leaves the terms modal unchanged (ag onboarding on to enable)"
+        },
+    ));
 
     match keyring::Entry::new(store::ACTIVE_SERVICE, store::ACTIVE_USER) {
         Ok(_) => lines.push(DoctorLine::new(
@@ -1807,6 +1829,28 @@ mod tests {
         assert!(state.onboarding_notice_shown);
         assert!(!take_onboarding_notice(true, &mut state));
         assert!(!take_onboarding_notice(false, &mut State::default()));
+    }
+
+    #[test]
+    fn onboarding_failure_warning_is_shown_once_until_recovery() {
+        let mut state = State::default();
+        let error = anyhow::anyhow!("permission denied");
+        assert!(warn_onboarding_failure(
+            &mut state,
+            "alice@example.com",
+            &error
+        ));
+        assert!(!warn_onboarding_failure(
+            &mut state,
+            "alice@example.com",
+            &error
+        ));
+        state.onboarding_warning_shown = false;
+        assert!(warn_onboarding_failure(
+            &mut state,
+            "alice@example.com",
+            &error
+        ));
     }
 
     #[test]

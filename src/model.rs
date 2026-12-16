@@ -435,6 +435,9 @@ pub struct State {
     /// Whether the one-time onboarding-acceptance notice has been shown.
     #[serde(default)]
     pub onboarding_notice_shown: bool,
+    /// Whether a failed onboarding-marker write has already been reported.
+    #[serde(default)]
+    pub onboarding_warning_shown: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
