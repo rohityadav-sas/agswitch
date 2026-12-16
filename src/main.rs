@@ -32,7 +32,7 @@ use util::Styled;
     long_about = None,
     subcommand_precedence_over_arg = true,
     override_usage = "ag [OPTIONS] [ACCOUNT]\n       ag <COMMAND>",
-    after_help = "Examples:\n  ag              usage table\n  ag 1            switch to account 1\n  ag alice        switch by email prefix\n  ag --filter work  narrow the table\n  ag add          add a Google account\n  ag add --many   add several accounts, q to finish\n  ag login 4      refresh an expired session\n  ag rm 2         remove a saved account\n  ag onboarding off  stop marking the terms modal\n  ag -w           live table, refresh every 60s\n  ag update       update ag in place\n  ag uninstall    remove ag and its saved data"
+    after_help = "Examples:\n  ag              usage table\n  ag 1            switch to account 1\n  ag alice        switch by email prefix\n  ag --filter work  narrow the table\n  ag --sort ready  put usable accounts first\n  ag add          add a Google account\n  ag add --many   add several accounts, q to finish\n  ag login 4      refresh an expired session\n  ag rm 2         remove a saved account\n  ag onboarding off  stop marking the terms modal\n  ag -w           live table, refresh every 60s\n  ag update       update ag in place\n  ag uninstall    remove ag and its saved data"
 )]
 struct Cli {
     /// Account to switch to: number, saved name, email, or unique prefix
@@ -57,6 +57,16 @@ struct Cli {
     /// Show only accounts matching this text (email, name, or label)
     #[arg(short = 'f', long, global = true, value_name = "QUERY")]
     filter: Option<String>,
+
+    /// Row order: `default` keeps saved order, `ready` puts usable accounts first
+    #[arg(
+        long,
+        global = true,
+        value_enum,
+        default_value = "default",
+        value_name = "ORDER"
+    )]
+    sort: SortMode,
 
     /// JSON output
     #[arg(long, global = true)]
@@ -83,6 +93,14 @@ struct Cli {
 enum OnboardingAction {
     On,
     Off,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum SortMode {
+    /// Keep the saved-account order
+    Default,
+    /// Put usable accounts first and exhausted accounts last
+    Ready,
 }
 
 #[derive(Subcommand)]
@@ -276,6 +294,10 @@ fn filter_query(cli: &Cli) -> Option<&str> {
         .filter(|query| !query.is_empty())
 }
 
+fn ready_first(cli: &Cli) -> bool {
+    cli.sort == SortMode::Ready
+}
+
 fn apply_filter(mut views: Vec<AccountView>, query: Option<&str>) -> Vec<AccountView> {
     if let Some(query) = query {
         views.retain(|view| view.matches_filter(query));
@@ -294,15 +316,21 @@ fn cmd_overview(compact: bool, cli: &Cli) -> Result<()> {
         daemon.as_ref().map(|d| d.ls_version.as_str()),
         daemon.as_ref().map(|d| d.http_port),
         None,
-        compact,
-        query,
+        render::ViewOptions {
+            filter: query,
+            force_compact: compact,
+            ready_first: ready_first(cli),
+        },
     );
     Ok(())
 }
 
 fn cmd_json_overview(cli: &Cli) -> Result<()> {
     let ctx = accounts::load_context()?;
-    let views = apply_filter(accounts::cached_views(&ctx), filter_query(cli));
+    let mut views = apply_filter(accounts::cached_views(&ctx), filter_query(cli));
+    if ready_first(cli) {
+        render::sort_ready(&mut views);
+    }
     print_json(&accounts_json(
         &views,
         util::find_app_pid().is_some(),
@@ -321,7 +349,14 @@ fn cmd_cards(account: Option<&str>, compact: bool, cli: &Cli) -> Result<()> {
             .context("account disappeared from the list")?;
         render::print_card(view);
     } else {
-        render::print_cards(&views, compact, filter_query(cli));
+        render::print_cards(
+            &views,
+            render::ViewOptions {
+                filter: filter_query(cli),
+                force_compact: compact,
+                ready_first: ready_first(cli),
+            },
+        );
     }
     Ok(())
 }
@@ -386,14 +421,24 @@ fn cmd_list(refresh: bool, include_models: bool, cli: &Cli) -> Result<()> {
     ui::clear_progress(cli.json);
     let query = filter_query(cli);
     if cli.json {
-        let views = apply_filter(out.views, query);
+        let mut views = apply_filter(out.views, query);
+        if ready_first(cli) {
+            render::sort_ready(&mut views);
+        }
         print_json(&accounts_json(
             &views,
             util::find_app_pid().is_some(),
             util::app_version(),
         ))?;
     } else if cli.cards {
-        render::print_cards(&out.views, cli.compact, query);
+        render::print_cards(
+            &out.views,
+            render::ViewOptions {
+                filter: query,
+                force_compact: cli.compact,
+                ready_first: ready_first(cli),
+            },
+        );
     } else {
         let daemon = util::current_daemon();
         render::print_dashboard(
@@ -402,8 +447,11 @@ fn cmd_list(refresh: bool, include_models: bool, cli: &Cli) -> Result<()> {
             daemon.as_ref().map(|d| d.ls_version.as_str()),
             daemon.as_ref().map(|d| d.http_port),
             None,
-            cli.compact,
-            query,
+            render::ViewOptions {
+                filter: query,
+                force_compact: cli.compact,
+                ready_first: ready_first(cli),
+            },
         );
     }
     Ok(())
@@ -851,8 +899,11 @@ fn cmd_watch_dashboard(interval: Duration, cli: &Cli) -> Result<()> {
                 daemon.as_ref().map(|d| d.ls_version.as_str()),
                 daemon.as_ref().map(|d| d.http_port),
                 Some("refreshing quotas..."),
-                cli.compact,
-                query,
+                render::ViewOptions {
+                    filter: query,
+                    force_compact: cli.compact,
+                    ready_first: ready_first(cli),
+                },
             );
         }
 
@@ -883,8 +934,11 @@ fn cmd_watch_dashboard(interval: Duration, cli: &Cli) -> Result<()> {
                     daemon.as_ref().map(|d| d.ls_version.as_str()),
                     daemon.as_ref().map(|d| d.http_port),
                     Some(&footer),
-                    cli.compact,
-                    query,
+                    render::ViewOptions {
+                        filter: query,
+                        force_compact: cli.compact,
+                        ready_first: ready_first(cli),
+                    },
                 );
                 if remaining.is_zero() {
                     break;
@@ -909,8 +963,11 @@ fn cmd_watch_dashboard(interval: Duration, cli: &Cli) -> Result<()> {
                 daemon.as_ref().map(|d| d.ls_version.as_str()),
                 daemon.as_ref().map(|d| d.http_port),
                 Some(&footer),
-                cli.compact,
-                query,
+                render::ViewOptions {
+                    filter: query,
+                    force_compact: cli.compact,
+                    ready_first: ready_first(cli),
+                },
             );
             std::thread::sleep(interval);
         }
@@ -923,8 +980,7 @@ fn print_watch_frame(
     daemon_version: Option<&str>,
     daemon_port: Option<u16>,
     footer: Option<&str>,
-    compact: bool,
-    filter: Option<&str>,
+    options: render::ViewOptions<'_>,
 ) {
     print!("\x1b[H");
     for line in render::dashboard_lines(
@@ -933,8 +989,7 @@ fn print_watch_frame(
         daemon_version,
         daemon_port,
         footer,
-        compact,
-        filter,
+        options,
     ) {
         println!("{line}\x1b[K");
     }

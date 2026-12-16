@@ -66,6 +66,7 @@ ag add          # add another Google account
 ag              # see quota for every saved account
 ag 2            # switch by number, name, or email
 ag -f work      # narrow the table
+ag --sort ready # show usable accounts first
 ag list         # refresh quotas
 ag -w           # live dashboard, refreshes every minute
 ag monitor      # low-quota alerts

@@ -252,23 +252,150 @@ fn bar(pct: u8, width: usize) -> String {
     )
 }
 
-fn email_width(views: &[&AccountView]) -> usize {
+/// Most common email domain, if at least two accounts share it. The table can
+/// then show local parts and print the domain once in the header.
+fn common_domain(views: &[&AccountView]) -> Option<String> {
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    for view in views {
+        let Some((_, domain)) = view.email.rsplit_once('@') else {
+            continue;
+        };
+        if domain.is_empty() {
+            continue;
+        }
+        let domain = domain.to_ascii_lowercase();
+        match counts.iter_mut().find(|(name, _)| *name == domain) {
+            Some((_, count)) => *count += 1,
+            None => counts.push((domain, 1)),
+        }
+    }
+    counts
+        .into_iter()
+        .filter(|(_, count)| *count >= 2)
+        .max_by_key(|(_, count)| *count)
+        .map(|(domain, _)| domain)
+}
+
+fn account_header(common: Option<&str>) -> String {
+    match common {
+        Some(domain) => format!("Account ({domain})"),
+        None => "Account".into(),
+    }
+}
+
+fn account_text(view: &AccountView, common: Option<&str>) -> String {
+    if let Some(common) = common
+        && let Some((local, domain)) = view.email.rsplit_once('@')
+        && domain.eq_ignore_ascii_case(common)
+    {
+        return local.to_string();
+    }
+    view.email.clone()
+}
+
+fn account_width(views: &[&AccountView], common: Option<&str>) -> usize {
+    let header = account_header(common);
     views
         .iter()
-        .map(|view| util::visible_width(&view.email))
+        .map(|view| util::visible_width(&account_text(view, common)))
+        .chain(std::iter::once(util::visible_width(&header)))
         .max()
         .unwrap_or(6)
         .clamp(8, 26)
 }
 
 fn table_width(views: &[&AccountView]) -> usize {
-    let names = group_names(views);
+    let names = visible_group_names(views);
     let groups = if names.is_empty() {
         0
     } else {
         names.len() * (2 + TABLE_CELL) + names.len() - 1
     };
-    7 + email_width(views) + groups
+    7 + account_width(views, common_domain(views).as_deref()) + groups
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Readiness {
+    Ready,
+    Limited,
+    Unknown,
+}
+
+fn readiness(view: &AccountView) -> Readiness {
+    let Some(quota) = &view.quota else {
+        return Readiness::Unknown;
+    };
+    let mut any_bucket = false;
+    let mut any_remaining = false;
+    for group in &quota.groups {
+        for bucket in &group.buckets {
+            any_bucket = true;
+            if util::pct(bucket.remaining) > 0 {
+                any_remaining = true;
+            }
+        }
+    }
+    if any_remaining {
+        Readiness::Ready
+    } else if any_bucket {
+        Readiness::Limited
+    } else {
+        Readiness::Unknown
+    }
+}
+
+pub fn sort_ready(views: &mut [AccountView]) {
+    views.sort_by_key(readiness);
+}
+
+fn next_limited_reset(views: &[&AccountView]) -> Option<i64> {
+    views
+        .iter()
+        .filter(|view| readiness(view) == Readiness::Limited)
+        .flat_map(|view| groups_of(view))
+        .flat_map(|group| {
+            let mut buckets = Vec::new();
+            if let Some(bucket) = group.weekly {
+                buckets.push(bucket);
+            }
+            if let Some(bucket) = group.five {
+                buckets.push(bucket);
+            }
+            buckets.extend(group.extras);
+            buckets
+        })
+        .filter(|bucket| bucket_pct(bucket) == 0)
+        .filter_map(reset_secs)
+        .filter(|secs| *secs > 0)
+        .min()
+}
+
+fn visible_group_names(views: &[&AccountView]) -> Vec<String> {
+    let total = views.len();
+    group_names(views)
+        .into_iter()
+        .filter(|name| {
+            let count = views
+                .iter()
+                .filter(|view| find_group(view, name).is_some())
+                .count();
+            count * 2 >= total
+        })
+        .collect()
+}
+
+fn hidden_group_notes(views: &[&AccountView]) -> Vec<String> {
+    let total = views.len();
+    group_names(views)
+        .into_iter()
+        .filter_map(|name| {
+            let count = views
+                .iter()
+                .filter(|view| find_group(view, &name).is_some())
+                .count();
+            (count > 0 && count * 2 < total).then(|| format!("{name}: {count} of {total}"))
+        })
+        .collect()
 }
 
 /// Return the 1-based account number with the best headroom per group. This
@@ -312,16 +439,16 @@ fn table_cell(group: Option<&GroupInfo<'_>>, is_best: bool) -> String {
         .or_else(|| group.extras.first().copied());
     let pct = primary.map(bucket_pct).unwrap_or(100);
     let star = if is_best {
-        "★".blue().bold()
+        "★".yellow().bold()
     } else {
         " ".to_string()
     };
     let pct_text = level_text(&format!("{pct:>3}%"), Level::from_pct(pct));
 
     let tail = if let Some(bucket) = group.weekly.filter(|bucket| bucket_pct(bucket) == 0) {
-        format!("wk ↻{}", reset_short_design(bucket)).red()
+        format!("wk in {}", reset_short_design(bucket)).red()
     } else if let Some(bucket) = group.five.filter(|bucket| bucket_pct(bucket) == 0) {
-        format!("5h ↻{}", reset_short_design(bucket)).red()
+        format!("5h in {}", reset_short_design(bucket)).red()
     } else if group.weekly.is_some() {
         group
             .five
@@ -337,7 +464,7 @@ fn table_cell(group: Option<&GroupInfo<'_>>, is_best: bool) -> String {
     } else {
         String::new()
     };
-    let tail = util::pad_visible(&tail, 11);
+    let tail = util::pad_visible(&tail, 12);
     format!("{star}{} {pct_text}  {tail}", bar(pct, 8))
 }
 
@@ -350,12 +477,21 @@ fn shown<'a>(views: &'a [AccountView], filter: Option<&str>) -> Vec<&'a AccountV
         .collect()
 }
 
-fn table_lines(all: &[AccountView], shown: &[&AccountView]) -> Vec<String> {
-    let ew = email_width(shown);
-    let names = group_names(shown);
-    let best = best_accounts(all, &names);
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ViewOptions<'a> {
+    pub filter: Option<&'a str>,
+    pub force_compact: bool,
+    pub ready_first: bool,
+}
 
-    let mut header = format!("  {:>2}  {} ", "#", util::pad_display("Account", ew)).dimmed();
+fn table_lines(all: &[AccountView], shown: &[&AccountView], ready_first: bool) -> Vec<String> {
+    let common = common_domain(shown);
+    let ew = account_width(shown, common.as_deref());
+    let names = visible_group_names(shown);
+    let best = best_accounts(all, &names);
+    let header_label = util::truncate_display(&account_header(common.as_deref()), ew);
+
+    let mut header = format!("  {:>2}  {} ", "#", util::pad_display(&header_label, ew)).dimmed();
     for (index, name) in names.iter().enumerate() {
         if index > 0 {
             header.push(' ');
@@ -376,8 +512,15 @@ fn table_lines(all: &[AccountView], shown: &[&AccountView]) -> Vec<String> {
             "○".dimmed()
         };
         let num = util::pad_left_visible(&number.to_string(), 2).dimmed();
-        let email = util::pad_display(&util::truncate_display(&view.email, ew), ew);
-        let email = if view.active { email.bold() } else { email };
+        let label = util::truncate_display(&account_text(view, common.as_deref()), ew);
+        let email = util::pad_display(&label, ew);
+        let email = if view.active {
+            email.bold()
+        } else if ready_first && readiness(view) == Readiness::Limited {
+            email.dimmed()
+        } else {
+            email
+        };
         let warn = if view.error.is_some() {
             " !".red().bold().to_string()
         } else {
@@ -425,20 +568,97 @@ fn table_lines(all: &[AccountView], shown: &[&AccountView]) -> Vec<String> {
     lines
 }
 
-fn compact_lines(shown: &[&AccountView]) -> Vec<String> {
-    let ew = email_width(shown);
-    let names = group_names(shown);
-    let mut lines = Vec::new();
+fn reset_compact(bucket: &QuotaBucket) -> String {
+    let Some(secs) = reset_secs(bucket) else {
+        return "?".into();
+    };
+    let secs = secs.max(0);
+    if secs >= 86_400 {
+        format!("{}d", secs / 86_400)
+    } else if secs >= 3_600 {
+        format!("{}h", secs / 3_600)
+    } else {
+        format!("{}m", secs.max(60) / 60)
+    }
+}
+
+fn zero_reset(group: &GroupInfo<'_>) -> Option<String> {
+    let bucket = group
+        .weekly
+        .filter(|bucket| bucket_pct(bucket) == 0)
+        .or_else(|| group.five.filter(|bucket| bucket_pct(bucket) == 0))
+        .or_else(|| {
+            group
+                .extras
+                .iter()
+                .copied()
+                .find(|bucket| bucket_pct(bucket) == 0)
+        })?;
+    Some(reset_compact(bucket))
+}
+
+fn compact_cell(group: &GroupInfo<'_>, with_name: bool) -> String {
+    let pct = group_score(group);
+    let level = level_text(&format!("{pct:>3}%"), Level::from_pct(pct));
+    let mut cell = if with_name {
+        format!(
+            "{} {} {}",
+            util::pad_display(&group.name, 10).dimmed(),
+            bar(pct, 6),
+            level
+        )
+    } else {
+        format!("{} {}", bar(pct, 6), level)
+    };
+    if pct == 0
+        && let Some(reset) = zero_reset(group)
+    {
+        cell.push_str(&format!(" {}", reset.dimmed()));
+    }
+    cell
+}
+
+fn compact_lines(shown: &[&AccountView], show_header: bool, ready_first: bool) -> Vec<String> {
+    let common = common_domain(shown);
+    let ew = account_width(shown, common.as_deref());
+    let names = visible_group_names(shown);
+    let one_group = show_header && names.len() == 1;
+
+    let mut header = String::new();
+    if one_group {
+        let label = util::truncate_display(&account_header(common.as_deref()), ew);
+        header = format!(
+            "  {:>2}  {}  {} {}",
+            "#",
+            util::pad_display(&label, ew).dimmed(),
+            "│".dimmed(),
+            names[0].bold()
+        );
+    }
+
+    let mut body = Vec::new();
     for view in shown {
+        let exhausted = ready_first && readiness(view) == Readiness::Limited;
         let marker = if view.active {
             "●".green().bold()
         } else {
             "○".dimmed()
         };
-        let email = util::pad_display(&util::truncate_display(&view.email, ew), ew);
-        let email = if view.active { email.bold() } else { email };
-        let mut line = format!("{marker} {} {email}  ", view.number.to_string().dimmed());
+        let label = util::truncate_display(&account_text(view, common.as_deref()), ew);
+        let email = util::pad_display(&label, ew);
+        let email = if view.active {
+            email.bold()
+        } else if exhausted {
+            email.dimmed()
+        } else {
+            email
+        };
+        let num = util::pad_left_visible(&view.number.to_string(), 2).dimmed();
+        let mut line = format!("{marker} {num}  {email}  ");
         if let Some(error) = view.error.as_ref().filter(|_| view.quota.is_none()) {
+            if one_group {
+                line.push_str(&format!("{} ", "│".dimmed()));
+            }
             line.push_str(&format!(
                 "{} {}",
                 "✗".red().bold(),
@@ -453,23 +673,39 @@ fn compact_lines(shown: &[&AccountView]) -> Vec<String> {
                 let Some(group) = find_group(view, name) else {
                     continue;
                 };
-                let pct = group_score(&group);
-                cells.push(format!(
-                    "{} {} {}",
-                    util::pad_display(name, 10).dimmed(),
-                    bar(pct, 6),
-                    level_text(&format!("{pct:>3}%"), Level::from_pct(pct))
-                ));
+                cells.push(compact_cell(&group, !one_group));
             }
             if cells.is_empty() {
                 line.push_str(&"no quota".dimmed());
+            } else if one_group {
+                line.push_str(&format!(
+                    "{} {}",
+                    "│".dimmed(),
+                    cells.join(&format!(" {} ", "│".dimmed()))
+                ));
             } else {
                 line.push_str(&cells.join(&format!(" {} ", "│".dimmed())));
             }
         }
-        lines.push(line);
+        body.push(line);
     }
-    lines
+
+    if one_group {
+        let width = std::iter::once(&header)
+            .chain(body.iter())
+            .map(|line| util::visible_width(line))
+            .max()
+            .unwrap_or(0);
+        let mut lines = vec![header];
+        lines.push(format!(
+            "  {}",
+            "─".repeat(width.saturating_sub(2)).dimmed()
+        ));
+        lines.extend(body);
+        lines
+    } else {
+        body
+    }
 }
 
 fn card_row(content: &str) -> String {
@@ -677,16 +913,18 @@ pub fn dashboard_lines(
     daemon_version: Option<&str>,
     daemon_port: Option<u16>,
     extra_footer: Option<&str>,
-    force_compact: bool,
-    filter: Option<&str>,
+    options: ViewOptions<'_>,
 ) -> Vec<String> {
-    let visible = shown(views, filter);
+    let mut visible = shown(views, options.filter);
+    if options.ready_first {
+        visible.sort_by_key(|view| readiness(view));
+    }
     let mut lines = Vec::new();
     if views.is_empty() {
         lines.push(format!("  {}", "No saved accounts.".yellow()));
         lines.push(format!("  {}  {}", "Add one:".dimmed(), "ag add".bold()));
     } else if visible.is_empty() {
-        let query = filter.unwrap_or_default();
+        let query = options.filter.unwrap_or_default();
         lines.push(format!(
             "  {} {}",
             "No accounts match".yellow(),
@@ -696,25 +934,47 @@ pub fn dashboard_lines(
             "  {}",
             "run ag without --filter to show all".dimmed()
         ));
-    } else if force_compact || table_width(&visible) > terminal_width() {
-        lines.extend(compact_lines(&visible));
+    } else if options.force_compact || table_width(&visible) > terminal_width() {
+        lines.extend(compact_lines(
+            &visible,
+            visible.len() > 1,
+            options.ready_first,
+        ));
     } else {
-        lines.extend(table_lines(views, &visible));
+        lines.extend(table_lines(views, &visible, options.ready_first));
     }
-    let extra = match (extra_footer, filter) {
-        (Some(extra), Some(query)) => Some(format!(
-            "{extra} · showing {} of {} · filter \"{query}\"",
-            visible.len(),
-            views.len()
-        )),
-        (None, Some(query)) => Some(format!(
+    let mut extra_parts = Vec::new();
+    if let Some(extra) = extra_footer {
+        extra_parts.push(extra.to_string());
+    }
+    if let Some(query) = options.filter {
+        extra_parts.push(format!(
             "showing {} of {} · filter \"{query}\"",
             visible.len(),
             views.len()
-        )),
-        (Some(extra), None) => Some(extra.to_string()),
-        (None, None) => None,
-    };
+        ));
+    }
+    if options.ready_first {
+        let ready = visible
+            .iter()
+            .filter(|view| readiness(view) == Readiness::Ready)
+            .count();
+        let limited = visible
+            .iter()
+            .filter(|view| readiness(view) == Readiness::Limited)
+            .count();
+        if ready + limited > 0 {
+            let mut summary = format!("{ready} ready · {limited} limited");
+            if let Some(secs) = next_limited_reset(&visible) {
+                summary.push_str(&format!(" · next reset {}", fmt_dur(secs)));
+            }
+            extra_parts.push(summary);
+        }
+    }
+    for note in hidden_group_notes(&visible) {
+        extra_parts.push(note);
+    }
+    let extra = (!extra_parts.is_empty()).then(|| extra_parts.join(" · "));
     lines.push(String::new());
     lines.push(footer_line(
         views,
@@ -732,8 +992,7 @@ pub fn print_dashboard(
     daemon_version: Option<&str>,
     daemon_port: Option<u16>,
     extra_footer: Option<&str>,
-    force_compact: bool,
-    filter: Option<&str>,
+    options: ViewOptions<'_>,
 ) {
     for line in dashboard_lines(
         views,
@@ -741,22 +1000,24 @@ pub fn print_dashboard(
         daemon_version,
         daemon_port,
         extra_footer,
-        force_compact,
-        filter,
+        options,
     ) {
         println!("{line}");
     }
 }
 
-pub fn print_cards(views: &[AccountView], force_compact: bool, filter: Option<&str>) {
-    let visible = shown(views, filter);
+pub fn print_cards(views: &[AccountView], options: ViewOptions<'_>) {
+    let mut visible = shown(views, options.filter);
+    if options.ready_first {
+        visible.sort_by_key(|view| readiness(view));
+    }
     if views.is_empty() {
         println!("  {}", "No saved accounts.".yellow());
         println!("  {}  {}", "Add one:".dimmed(), "ag add".bold());
         return;
     }
     if visible.is_empty() {
-        let query = filter.unwrap_or_default();
+        let query = options.filter.unwrap_or_default();
         println!(
             "  {} {}",
             "No accounts match".yellow(),
@@ -765,8 +1026,8 @@ pub fn print_cards(views: &[AccountView], force_compact: bool, filter: Option<&s
         println!("  {}", "run ag without --filter to show all".dimmed());
         return;
     }
-    if force_compact || terminal_width() < 62 {
-        for line in compact_lines(&visible) {
+    if options.force_compact || terminal_width() < 62 {
+        for line in compact_lines(&visible, visible.len() > 1, options.ready_first) {
             println!("{line}");
         }
         return;
@@ -784,7 +1045,7 @@ pub fn print_cards(views: &[AccountView], force_compact: bool, filter: Option<&s
 pub fn print_card(view: &AccountView) {
     if terminal_width() < 62 {
         let views = [view];
-        for line in compact_lines(&views) {
+        for line in compact_lines(&views, false, false) {
             println!("{line}");
         }
         return;
@@ -1163,23 +1424,40 @@ mod tests {
     use crate::model::{QuotaBucket, QuotaData, QuotaGroup};
 
     fn view(number: usize, email: &str, remaining: f64) -> AccountView {
+        view_groups(number, email, &[("Gemini", remaining)])
+    }
+
+    fn view_groups(number: usize, email: &str, groups: &[(&str, f64)]) -> AccountView {
         AccountView {
             number,
             email: email.into(),
             quota: Some(QuotaData {
-                groups: vec![QuotaGroup {
-                    name: "Gemini".into(),
-                    description: None,
-                    buckets: vec![QuotaBucket {
-                        id: "weekly".into(),
-                        name: "Weekly".into(),
-                        window: Some("weekly".into()),
-                        remaining,
-                        reset_time: None,
-                    }],
-                }],
+                groups: groups
+                    .iter()
+                    .map(|(name, remaining)| QuotaGroup {
+                        name: (*name).into(),
+                        description: None,
+                        buckets: vec![QuotaBucket {
+                            id: "weekly".into(),
+                            name: "Weekly".into(),
+                            window: Some("weekly".into()),
+                            remaining: *remaining,
+                            reset_time: None,
+                        }],
+                    })
+                    .collect(),
             }),
             ..AccountView::default()
+        }
+    }
+
+    fn set_reset(views: &mut [AccountView], reset: String) {
+        for view in views {
+            if let Some(group) = view.quota.as_mut().and_then(|q| q.groups.first_mut())
+                && let Some(bucket) = group.buckets.first_mut()
+            {
+                bucket.reset_time = Some(reset.clone());
+            }
         }
     }
 
@@ -1202,10 +1480,10 @@ mod tests {
             view(3, "carol@work.example", 0.7),
         ];
         let visible = shown(&views, Some("work"));
-        let text = table_lines(&views, &visible).join("\n");
-        assert!(text.contains("bob@work.example"));
-        assert!(text.contains("carol@work.example"));
-        assert!(!text.contains("alice@home.example"));
+        let text = table_lines(&views, &visible, false).join("\n");
+        assert!(text.contains("bob"));
+        assert!(text.contains("carol"));
+        assert!(!text.contains("alice"));
         assert!(
             !text.contains('★'),
             "the best account is filtered out, so no row should be starred"
@@ -1214,8 +1492,129 @@ mod tests {
 
     #[test]
     fn empty_vault_reports_no_saved_accounts_even_with_a_filter() {
-        let text = dashboard_lines(&[], false, None, None, None, false, Some("work")).join("\n");
+        let text = dashboard_lines(
+            &[],
+            false,
+            None,
+            None,
+            None,
+            ViewOptions {
+                filter: Some("work"),
+                ..ViewOptions::default()
+            },
+        )
+        .join("\n");
         assert!(text.contains("No saved accounts"));
         assert!(!text.contains("No accounts match"));
+    }
+
+    #[test]
+    fn common_domain_is_shown_once_in_the_header() {
+        let views = vec![
+            view(1, "alice@gmail.com", 0.5),
+            view(2, "bob@gmail.com", 0.5),
+            view(3, "carol@other.example", 0.5),
+        ];
+        let visible = shown(&views, None);
+        let text = table_lines(&views, &visible, false).join("\n");
+        assert!(text.contains("Account (gmail.com)"));
+        assert!(text.contains("alice"));
+        assert!(text.contains("carol@other.example"));
+        assert!(!text.contains("alice@gmail.com"));
+    }
+
+    #[test]
+    fn sparse_groups_are_hidden_and_noted_in_the_footer() {
+        let views = vec![
+            view(1, "alice@gmail.com", 0.5),
+            view(2, "bob@gmail.com", 0.5),
+            view_groups(
+                3,
+                "carol@gmail.com",
+                &[("Gemini", 0.5), ("Claude and GPT models", 0.5)],
+            ),
+        ];
+        let visible = shown(&views, None);
+        assert_eq!(visible_group_names(&visible), vec!["Gemini"]);
+        assert_eq!(
+            hidden_group_notes(&visible),
+            vec!["Claude/GPT: 1 of 3".to_string()]
+        );
+        let text =
+            dashboard_lines(&views, false, None, None, None, ViewOptions::default()).join("\n");
+        assert!(text.contains("Claude/GPT: 1 of 3"));
+        assert!(!text.contains("│ Claude/GPT"));
+    }
+
+    #[test]
+    fn ready_sort_puts_usable_accounts_first() {
+        let views = vec![
+            view(1, "limited@b.example", 0.0),
+            view(2, "ready@a.example", 0.9),
+        ];
+        let text = dashboard_lines(
+            &views,
+            false,
+            None,
+            None,
+            None,
+            ViewOptions {
+                ready_first: true,
+                ..ViewOptions::default()
+            },
+        )
+        .join("\n");
+        assert!(text.find("ready@a.example").unwrap() < text.find("limited@b.example").unwrap());
+        assert!(text.contains("1 ready · 1 limited"));
+    }
+
+    #[test]
+    fn compact_numbers_align_past_nine() {
+        util::set_color_enabled(false);
+        let views: Vec<AccountView> = (1..=11)
+            .map(|number| view(number, &format!("user{number}@example.com"), 0.5))
+            .collect();
+        let visible = shown(&views, None);
+        let lines = compact_lines(&visible, false, false);
+        let ninth = &lines[8];
+        let tenth = &lines[9];
+        assert!(ninth.contains("○  9  user9"));
+        assert!(tenth.contains("○ 10  user10"));
+        assert_eq!(ninth.find("user9").unwrap(), tenth.find("user10").unwrap());
+    }
+
+    #[test]
+    fn compact_header_names_a_single_group_once_and_shows_resets() {
+        util::set_color_enabled(false);
+        let mut views = vec![
+            view(1, "alice@gmail.com", 0.0),
+            view(2, "bob@gmail.com", 0.0),
+        ];
+        set_reset(
+            &mut views,
+            (chrono::Utc::now() + chrono::Duration::days(4) + chrono::Duration::hours(1))
+                .to_rfc3339(),
+        );
+        let visible = shown(&views, None);
+        let text = compact_lines(&visible, true, false).join("\n");
+        assert!(text.contains("Account (gmail.com)"));
+        assert!(text.contains("│ Gemini"));
+        assert_eq!(text.matches("Gemini").count(), 1);
+        assert!(text.contains("0% 4d"));
+    }
+
+    #[test]
+    fn table_resets_use_plain_text() {
+        util::set_color_enabled(false);
+        let mut views = vec![view(1, "alice@gmail.com", 0.0)];
+        set_reset(
+            &mut views,
+            (chrono::Utc::now() + chrono::Duration::days(4) + chrono::Duration::hours(2))
+                .to_rfc3339(),
+        );
+        let visible = shown(&views, None);
+        let text = table_lines(&views, &visible, false).join("\n");
+        assert!(text.contains("wk in 4d 1h"));
+        assert!(!text.contains('↻'));
     }
 }

@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `--sort ready` puts accounts with remaining quota first, dims exhausted
+  accounts, and adds a ready/limited summary with the next reset to the footer.
+- The table hides quota groups that appear on fewer than half of the visible
+  accounts and notes them in the footer, for example `Claude/GPT: 1 of 28`.
+
+### Changed
+
+- The account column shows the most common email domain once in the header and
+  keeps full addresses for accounts on other domains.
+- Compact rows name a single quota group once in a header and show a short
+  reset such as `0% 4d` for exhausted accounts.
+- Reset hints now read `wk in 4d 1h` instead of using the `↻` glyph, which some
+  terminal fonts render poorly.
+- The `★` best-account marker is yellow and bold for better visibility.
+
+### Fixed
+
+- Compact rows pad account numbers to two columns, so rows 10 and above no
+  longer shift right by one character.
+
 ## 1.4.0 - 2026-12-16
 
 ### Added

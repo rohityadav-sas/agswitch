@@ -69,19 +69,36 @@ fresh credential is applied to the running app and the window is refreshed.
 ## Reading the table
 
 ```text
-   #  Account                 │ Gemini                      │ Claude/GPT
-  ─────────────────────────────────────────────────────────────────────────
-●  1  you@gmail.com           │ ★━━━━━━╸─  83%  5h 100%     │ ★━╸──────  19%  5h 100%
-○  2  work@example.com        │  ╸───────   6%              │ —
+   #  Account (gmail.com)     │ Gemini
+  ─────────────────────────────────────────
+●  1  you                    │ ★━━━━━━╸─  83%  5h 100%
+○  2  work@example.com       │  ╸───────   6%
 ```
 
 - `●` is active, `○` is saved but inactive.
-- `★` is the best remaining headroom in that provider group.
+- `★` is the best remaining headroom in that provider group, computed from the
+  full saved list even when a filter is active.
 - The bar and percentage are weekly headroom.
 - `5h 100%` is the rolling five-hour headroom.
-- `wk ↻6d 1h` or `5h ↻47m` appears when a window is exhausted.
+- `wk in 6d 1h` or `5h in 47m` appears when a window is exhausted.
 - `—` means no quota data for that group on that account.
-- The footer shows app/language-server state and cache age.
+- The most common email domain is shown once in the header. Accounts on other
+  domains keep their full address.
+- A provider group that appears on fewer than half of the visible accounts is
+  hidden to save width and summarised in the footer, for example
+  `Claude/GPT: 1 of 28`. Use `ag card <number>` to see that group's detail.
+- The footer shows app/language-server state, cache age, filter counts, and
+  hidden groups.
+
+Run `ag --sort ready` to put accounts with remaining quota first. Exhausted
+accounts are dimmed, and the footer summarises them:
+
+```text
+  11 ready · 17 limited · next reset 3d 11h
+```
+
+Compact rows (`--compact`, or a narrow terminal) name a single provider group
+once in the header and show a short reset such as `0% 4d` for exhausted rows.
 
 The table uses the cache so it is instant. Run `ag list` to refresh it, or
 `ag -w` for a live view.
@@ -145,6 +162,7 @@ untouched, so the desktop app stays signed in. Stop any running `ag monitor` or
 | `--compact` | Force compact rows |
 | `--cards` | Show cards instead of the table |
 | `-f`, `--filter <QUERY>` | Show only accounts matching email, name, or label |
+| `--sort <ORDER>` | `default` saved order, or `ready` to put usable accounts first |
 | `-w`, `--watch` | Live table |
 | `--force` | Switch even if the account is already active |
 | `--restart` | Restart the language server instead of hot-swapping |
