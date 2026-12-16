@@ -1757,7 +1757,9 @@ pub fn watch(config: &Config, interval: Duration, once: bool, filter: Option<&st
         let mut current = HashMap::new();
         let mut current_reauth = HashMap::new();
         for view in &out.views {
-            let show = visible(view);
+            if !visible(view) {
+                continue;
+            }
             let mut parts = Vec::new();
             if let Some(q) = &view.quota {
                 for g in &q.groups {
@@ -1808,19 +1810,17 @@ pub fn watch(config: &Config, interval: Duration, once: bool, filter: Option<&st
                     "Sign in again with `ag login`.",
                 );
             }
-            if show {
-                let stamp = chrono::Local::now().format("%H:%M");
-                println!(
-                    "[{stamp}] {}{} | {}",
-                    view.display_label(),
-                    if view.active { " (active)" } else { "" },
-                    if parts.is_empty() {
-                        view.error.clone().unwrap_or_else(|| "no quota data".into())
-                    } else {
-                        parts.join(" | ")
-                    }
-                );
-            }
+            let stamp = chrono::Local::now().format("%H:%M");
+            println!(
+                "[{stamp}] {}{} | {}",
+                view.display_label(),
+                if view.active { " (active)" } else { "" },
+                if parts.is_empty() {
+                    view.error.clone().unwrap_or_else(|| "no quota data".into())
+                } else {
+                    parts.join(" | ")
+                }
+            );
         }
         previous = current;
         previous_reauth = current_reauth;

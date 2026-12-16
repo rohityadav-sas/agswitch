@@ -7,6 +7,9 @@
 - `-f, --filter <QUERY>` narrows the table, cards, usage, `ag list`, and live
   mode to accounts matching an email, saved name, or label. Account numbers
   stay tied to the full list, so filtered rows still show the number to switch.
+  The footer reports how many accounts matched, `★` is still computed from the
+  full list, JSON includes each account number, and `ag monitor -f` limits both
+  output and alerts to matching accounts.
 
 ### Changed
 

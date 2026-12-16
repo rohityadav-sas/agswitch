@@ -206,7 +206,7 @@ fn find_group<'a>(view: &'a AccountView, name: &str) -> Option<GroupInfo<'a>> {
         .find(|group| group.name.eq_ignore_ascii_case(name))
 }
 
-fn group_names(views: &[AccountView]) -> Vec<String> {
+fn group_names(views: &[&AccountView]) -> Vec<String> {
     let mut names = Vec::new();
     for view in views {
         for group in groups_of(view) {
@@ -252,7 +252,7 @@ fn bar(pct: u8, width: usize) -> String {
     )
 }
 
-fn email_width(views: &[AccountView]) -> usize {
+fn email_width(views: &[&AccountView]) -> usize {
     views
         .iter()
         .map(|view| util::visible_width(&view.email))
@@ -261,7 +261,7 @@ fn email_width(views: &[AccountView]) -> usize {
         .clamp(8, 26)
 }
 
-fn table_width(views: &[AccountView]) -> usize {
+fn table_width(views: &[&AccountView]) -> usize {
     let names = group_names(views);
     let groups = if names.is_empty() {
         0
@@ -271,12 +271,15 @@ fn table_width(views: &[AccountView]) -> usize {
     7 + email_width(views) + groups
 }
 
+/// Return the 1-based account number with the best headroom per group. This
+/// always runs on the full account list, so a filter cannot manufacture a
+/// misleading "best" star.
 fn best_accounts(views: &[AccountView], names: &[String]) -> Vec<Option<usize>> {
     names
         .iter()
         .map(|name| {
             let mut best: Option<(usize, u8)> = None;
-            for (index, view) in views.iter().enumerate() {
+            for view in views {
                 // Cached quota is still useful for choosing the best account
                 // even when the latest refresh failed.
                 if view.quota.is_none() {
@@ -291,10 +294,10 @@ fn best_accounts(views: &[AccountView], names: &[String]) -> Vec<Option<usize>> 
                 }
                 match best {
                     Some((_, top)) if score < top || (score == top && !view.active) => {}
-                    _ => best = Some((index, score)),
+                    _ => best = Some((view.number, score)),
                 }
             }
-            best.map(|(index, _)| index)
+            best.map(|(number, _)| number)
         })
         .collect()
 }
@@ -338,9 +341,13 @@ fn table_cell(group: Option<&GroupInfo<'_>>, is_best: bool) -> String {
     format!("{star}{} {pct_text}  {tail}", bar(pct, 8))
 }
 
-fn table_lines(views: &[AccountView]) -> Vec<String> {
-    let ew = email_width(views);
-    let names = group_names(views);
+fn table_lines(views: &[AccountView], filter: Option<&str>) -> Vec<String> {
+    let shown: Vec<&AccountView> = views
+        .iter()
+        .filter(|view| filter.is_none_or(|query| view.matches_filter(query)))
+        .collect();
+    let ew = email_width(&shown);
+    let names = group_names(&shown);
     let best = best_accounts(views, &names);
 
     let mut header = format!("  {:>2}  {} ", "#", util::pad_display("Account", ew)).dimmed();
@@ -356,7 +363,7 @@ fn table_lines(views: &[AccountView]) -> Vec<String> {
     }
 
     let mut body = Vec::new();
-    for (index, view) in views.iter().enumerate() {
+    for view in &shown {
         let number = view.number;
         let marker = if view.active {
             "●".green().bold()
@@ -393,7 +400,7 @@ fn table_lines(views: &[AccountView]) -> Vec<String> {
             let group = find_group(view, name);
             row.push_str(&table_cell(
                 group.as_ref(),
-                best[group_index] == Some(index),
+                best[group_index] == Some(view.number),
             ));
         }
         body.push(row);
@@ -413,11 +420,15 @@ fn table_lines(views: &[AccountView]) -> Vec<String> {
     lines
 }
 
-fn compact_lines(views: &[AccountView]) -> Vec<String> {
-    let ew = email_width(views);
-    let names = group_names(views);
+fn compact_lines(views: &[AccountView], filter: Option<&str>) -> Vec<String> {
+    let shown: Vec<&AccountView> = views
+        .iter()
+        .filter(|view| filter.is_none_or(|query| view.matches_filter(query)))
+        .collect();
+    let ew = email_width(&shown);
+    let names = group_names(&shown);
     let mut lines = Vec::new();
-    for view in views {
+    for view in &shown {
         let marker = if view.active {
             "●".green().bold()
         } else {
@@ -668,30 +679,41 @@ pub fn dashboard_lines(
     force_compact: bool,
     filter: Option<&str>,
 ) -> Vec<String> {
+    let shown: Vec<&AccountView> = views
+        .iter()
+        .filter(|view| filter.is_none_or(|query| view.matches_filter(query)))
+        .collect();
     let mut lines = Vec::new();
-    if views.is_empty() {
-        if let Some(query) = filter {
-            lines.push(format!(
-                "  {} {}",
-                "No accounts match".yellow(),
-                format!("\"{query}\"").bold()
-            ));
-            lines.push(format!(
-                "  {}",
-                "run ag without --filter to show all".dimmed()
-            ));
-        } else {
-            lines.push(format!("  {}", "No saved accounts.".yellow()));
-            lines.push(format!("  {}  {}", "Add one:".dimmed(), "ag add".bold()));
-        }
-    } else if force_compact || table_width(views) > terminal_width() {
-        lines.extend(compact_lines(views));
+    if views.is_empty() && filter.is_none() {
+        lines.push(format!("  {}", "No saved accounts.".yellow()));
+        lines.push(format!("  {}  {}", "Add one:".dimmed(), "ag add".bold()));
+    } else if shown.is_empty() {
+        let query = filter.unwrap_or_default();
+        lines.push(format!(
+            "  {} {}",
+            "No accounts match".yellow(),
+            format!("\"{query}\"").bold()
+        ));
+        lines.push(format!(
+            "  {}",
+            "run ag without --filter to show all".dimmed()
+        ));
+    } else if force_compact || table_width(&shown) > terminal_width() {
+        lines.extend(compact_lines(views, filter));
     } else {
-        lines.extend(table_lines(views));
+        lines.extend(table_lines(views, filter));
     }
     let extra = match (extra_footer, filter) {
-        (Some(extra), Some(query)) => Some(format!("{extra} · filter \"{query}\"")),
-        (None, Some(query)) => Some(format!("filter \"{query}\"")),
+        (Some(extra), Some(query)) => Some(format!(
+            "{extra} · showing {} of {} · filter \"{query}\"",
+            shown.len(),
+            views.len()
+        )),
+        (None, Some(query)) => Some(format!(
+            "showing {} of {} · filter \"{query}\"",
+            shown.len(),
+            views.len()
+        )),
         (Some(extra), None) => Some(extra.to_string()),
         (None, None) => None,
     };
@@ -729,27 +751,32 @@ pub fn print_dashboard(
 }
 
 pub fn print_cards(views: &[AccountView], force_compact: bool, filter: Option<&str>) {
-    if views.is_empty() {
-        if let Some(query) = filter {
-            println!(
-                "  {} {}",
-                "No accounts match".yellow(),
-                format!("\"{query}\"").bold()
-            );
-            println!("  {}", "run ag without --filter to show all".dimmed());
-        } else {
-            println!("  {}", "No saved accounts.".yellow());
-            println!("  {}  {}", "Add one:".dimmed(), "ag add".bold());
-        }
+    let shown: Vec<&AccountView> = views
+        .iter()
+        .filter(|view| filter.is_none_or(|query| view.matches_filter(query)))
+        .collect();
+    if views.is_empty() && filter.is_none() {
+        println!("  {}", "No saved accounts.".yellow());
+        println!("  {}  {}", "Add one:".dimmed(), "ag add".bold());
+        return;
+    }
+    if shown.is_empty() {
+        let query = filter.unwrap_or_default();
+        println!(
+            "  {} {}",
+            "No accounts match".yellow(),
+            format!("\"{query}\"").bold()
+        );
+        println!("  {}", "run ag without --filter to show all".dimmed());
         return;
     }
     if force_compact || terminal_width() < 62 {
-        for line in compact_lines(views) {
+        for line in compact_lines(views, filter) {
             println!("{line}");
         }
         return;
     }
-    for (index, view) in views.iter().enumerate() {
+    for (index, view) in shown.iter().enumerate() {
         if index > 0 {
             println!();
         }
@@ -762,7 +789,7 @@ pub fn print_cards(views: &[AccountView], force_compact: bool, filter: Option<&s
 pub fn print_card(view: &AccountView) {
     if terminal_width() < 62 {
         let views = std::slice::from_ref(view);
-        for line in compact_lines(views) {
+        for line in compact_lines(views, None) {
             println!("{line}");
         }
         return;
@@ -1133,4 +1160,42 @@ pub fn terminal_width() -> usize {
 
 fn pad(s: &str, width: usize) -> String {
     util::pad_display(s, width)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{QuotaBucket, QuotaData, QuotaGroup};
+
+    fn view(number: usize, email: &str, remaining: f64) -> AccountView {
+        AccountView {
+            number,
+            email: email.into(),
+            quota: Some(QuotaData {
+                groups: vec![QuotaGroup {
+                    name: "Gemini".into(),
+                    description: None,
+                    buckets: vec![QuotaBucket {
+                        id: "weekly".into(),
+                        name: "Weekly".into(),
+                        window: Some("weekly".into()),
+                        remaining,
+                        reset_time: None,
+                    }],
+                }],
+            }),
+            ..AccountView::default()
+        }
+    }
+
+    #[test]
+    fn best_accounts_returns_numbers_from_the_full_list() {
+        let views = vec![
+            view(1, "alice@home.example", 0.5),
+            view(2, "bob@work.example", 0.9),
+            view(3, "carol@work.example", 0.7),
+        ];
+        let names = vec!["Gemini".to_string()];
+        assert_eq!(best_accounts(&views, &names), vec![Some(2)]);
+    }
 }

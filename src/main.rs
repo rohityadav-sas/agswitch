@@ -286,7 +286,7 @@ fn apply_filter(mut views: Vec<AccountView>, query: Option<&str>) -> Vec<Account
 fn cmd_overview(compact: bool, cli: &Cli) -> Result<()> {
     let ctx = accounts::load_context()?;
     let query = filter_query(cli);
-    let views = apply_filter(accounts::cached_views(&ctx), query);
+    let views = accounts::cached_views(&ctx);
     let daemon = util::current_daemon();
     render::print_dashboard(
         &views,
@@ -321,9 +321,7 @@ fn cmd_cards(account: Option<&str>, compact: bool, cli: &Cli) -> Result<()> {
             .context("account disappeared from the list")?;
         render::print_card(view);
     } else {
-        let query = filter_query(cli);
-        let views = apply_filter(views, query);
-        render::print_cards(&views, compact, query);
+        render::print_cards(&views, compact, filter_query(cli));
     }
     Ok(())
 }
@@ -387,19 +385,19 @@ fn cmd_list(refresh: bool, include_models: bool, cli: &Cli) -> Result<()> {
     let out = accounts::list_views(refresh, include_models)?;
     ui::clear_progress(cli.json);
     let query = filter_query(cli);
-    let views = apply_filter(out.views, query);
     if cli.json {
+        let views = apply_filter(out.views, query);
         print_json(&accounts_json(
             &views,
             util::find_app_pid().is_some(),
             util::app_version(),
         ))?;
     } else if cli.cards {
-        render::print_cards(&views, cli.compact, query);
+        render::print_cards(&out.views, cli.compact, query);
     } else {
         let daemon = util::current_daemon();
         render::print_dashboard(
-            &views,
+            &out.views,
             util::find_app_pid().is_some(),
             daemon.as_ref().map(|d| d.ls_version.as_str()),
             daemon.as_ref().map(|d| d.http_port),
@@ -833,7 +831,7 @@ fn cmd_watch_dashboard(interval: Duration, cli: &Cli) -> Result<()> {
     let interactive = io::stdout().is_terminal();
     let ctx = accounts::load_context()?;
     let query = filter_query(cli);
-    let mut views = apply_filter(accounts::cached_views(&ctx), query);
+    let mut views = accounts::cached_views(&ctx);
     let mut error: Option<String>;
 
     if !interactive {
@@ -860,7 +858,7 @@ fn cmd_watch_dashboard(interval: Duration, cli: &Cli) -> Result<()> {
 
         match accounts::list_views(true, false) {
             Ok(out) => {
-                views = apply_filter(out.views, query);
+                views = out.views;
                 error = None;
             }
             Err(e) => error = Some(format!("{e:#}")),
@@ -1204,6 +1202,7 @@ fn cmd_logout(yes: bool, cli: &Cli) -> Result<()> {
 fn view_json(view: &AccountView) -> Value {
     let (token_status, token_level) = view.token_status();
     json!({
+        "number": view.number,
         "email": view.email,
         "label": view.label,
         "name": view.name,
@@ -1264,6 +1263,17 @@ mod tests {
         assert!(!many_continue(Some("Q")));
         assert!(many_continue(Some("")));
         assert!(many_continue(Some("y")));
+    }
+
+    #[test]
+    fn json_includes_the_account_number() {
+        let view = AccountView {
+            number: 7,
+            email: "alice@work.example".into(),
+            label: "alice".into(),
+            ..AccountView::default()
+        };
+        assert_eq!(view_json(&view)["number"], 7);
     }
 
     #[test]

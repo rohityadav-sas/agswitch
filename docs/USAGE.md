@@ -30,7 +30,13 @@ ag -w --filter work
 ```
 
 The `#` column keeps the original saved-account number, so `ag 17` still
-switches to account 17 even when the table is filtered.
+switches to account 17 even when the table is filtered. The footer reports the
+match count, for example `showing 3 of 30 · filter "work"`.
+
+The `★` marker is always computed from the complete account list, not just the
+filtered rows. If the overall best account for a group is hidden, no star is
+shown rather than starring a weaker match. `ag monitor -f work` limits both its
+printed updates and its low-quota or sign-in alerts to matching accounts.
 
 ## Adding and repairing accounts
 
@@ -97,7 +103,11 @@ notifications, use `ag monitor` (optionally with `--interval 5m` or `--once`).
 ag --json              # cached accounts, quota, token, and app state
 ag list --json         # refresh first, then JSON
 ag status --json       # active account + language server details
+ag --json -f work      # only matching accounts, with their numbers
 ```
+
+Each account in `--json` output includes its saved-list `number`, so scripts
+can use the same identifier as `ag <number>`.
 
 ## Updating
 
