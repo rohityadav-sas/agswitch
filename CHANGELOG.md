@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Added
+
+- `-f, --filter <QUERY>` narrows the table, cards, usage, `ag list`, and live
+  mode to accounts matching an email, saved name, or label. Account numbers
+  stay tied to the full list, so filtered rows still show the number to switch.
+
 ### Changed
 
 - `ag doctor` now warns when the last onboarding marker write failed, so the

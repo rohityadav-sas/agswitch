@@ -357,7 +357,7 @@ fn table_lines(views: &[AccountView]) -> Vec<String> {
 
     let mut body = Vec::new();
     for (index, view) in views.iter().enumerate() {
-        let number = index + 1;
+        let number = view.number;
         let marker = if view.active {
             "●".green().bold()
         } else {
@@ -417,7 +417,7 @@ fn compact_lines(views: &[AccountView]) -> Vec<String> {
     let ew = email_width(views);
     let names = group_names(views);
     let mut lines = Vec::new();
-    for (index, view) in views.iter().enumerate() {
+    for view in views {
         let marker = if view.active {
             "●".green().bold()
         } else {
@@ -425,7 +425,7 @@ fn compact_lines(views: &[AccountView]) -> Vec<String> {
         };
         let email = util::pad_display(&util::truncate_display(&view.email, ew), ew);
         let email = if view.active { email.bold() } else { email };
-        let mut line = format!("{marker} {} {email}  ", (index + 1).to_string().dimmed());
+        let mut line = format!("{marker} {} {email}  ", view.number.to_string().dimmed());
         if let Some(error) = view.error.as_ref().filter(|_| view.quota.is_none()) {
             line.push_str(&format!(
                 "{} {}",
@@ -491,7 +491,7 @@ fn limit_row(label: &str, bucket: &QuotaBucket) -> String {
     ))
 }
 
-fn card_lines(view: &AccountView, number: usize) -> Vec<String> {
+fn card_lines(view: &AccountView) -> Vec<String> {
     let plan = plan_short(&view.tier_name());
     let plan_styled = plan_label(&plan);
     let marker = if view.active {
@@ -499,7 +499,7 @@ fn card_lines(view: &AccountView, number: usize) -> Vec<String> {
     } else {
         "○".dimmed()
     };
-    let num = format!("#{number} ").dimmed();
+    let num = format!("#{} ", view.number).dimmed();
     let available = CARD_INNER
         .saturating_sub(
             2 + 4 + util::visible_width(&num) + util::visible_width(&plan_styled) + 2 + 1,
@@ -585,13 +585,13 @@ fn card_lines(view: &AccountView, number: usize) -> Vec<String> {
         hints.push(format!(
             "{} {}",
             "fix →".dimmed(),
-            format!("ag login {number}").bold()
+            format!("ag login {}", view.number).bold()
         ));
     } else if !view.active {
         hints.push(format!(
             "{} {}",
             "switch →".dimmed(),
-            format!("ag {number}").bold()
+            format!("ag {}", view.number).bold()
         ));
     }
     let lower_plan = plan.to_lowercase();
@@ -666,23 +666,42 @@ pub fn dashboard_lines(
     daemon_port: Option<u16>,
     extra_footer: Option<&str>,
     force_compact: bool,
+    filter: Option<&str>,
 ) -> Vec<String> {
     let mut lines = Vec::new();
     if views.is_empty() {
-        lines.push(format!("  {}", "No saved accounts.".yellow()));
-        lines.push(format!("  {}  {}", "Add one:".dimmed(), "ag add".bold()));
+        if let Some(query) = filter {
+            lines.push(format!(
+                "  {} {}",
+                "No accounts match".yellow(),
+                format!("\"{query}\"").bold()
+            ));
+            lines.push(format!(
+                "  {}",
+                "run ag without --filter to show all".dimmed()
+            ));
+        } else {
+            lines.push(format!("  {}", "No saved accounts.".yellow()));
+            lines.push(format!("  {}  {}", "Add one:".dimmed(), "ag add".bold()));
+        }
     } else if force_compact || table_width(views) > terminal_width() {
         lines.extend(compact_lines(views));
     } else {
         lines.extend(table_lines(views));
     }
+    let extra = match (extra_footer, filter) {
+        (Some(extra), Some(query)) => Some(format!("{extra} · filter \"{query}\"")),
+        (None, Some(query)) => Some(format!("filter \"{query}\"")),
+        (Some(extra), None) => Some(extra.to_string()),
+        (None, None) => None,
+    };
     lines.push(String::new());
     lines.push(footer_line(
         views,
         app_running,
         daemon_version,
         daemon_port,
-        extra_footer,
+        extra.as_deref(),
     ));
     lines
 }
@@ -694,6 +713,7 @@ pub fn print_dashboard(
     daemon_port: Option<u16>,
     extra_footer: Option<&str>,
     force_compact: bool,
+    filter: Option<&str>,
 ) {
     for line in dashboard_lines(
         views,
@@ -702,34 +722,44 @@ pub fn print_dashboard(
         daemon_port,
         extra_footer,
         force_compact,
+        filter,
     ) {
         println!("{line}");
     }
 }
 
-pub fn print_cards(views: &[AccountView], force_compact: bool) {
+pub fn print_cards(views: &[AccountView], force_compact: bool, filter: Option<&str>) {
+    if views.is_empty() {
+        if let Some(query) = filter {
+            println!(
+                "  {} {}",
+                "No accounts match".yellow(),
+                format!("\"{query}\"").bold()
+            );
+            println!("  {}", "run ag without --filter to show all".dimmed());
+        } else {
+            println!("  {}", "No saved accounts.".yellow());
+            println!("  {}  {}", "Add one:".dimmed(), "ag add".bold());
+        }
+        return;
+    }
     if force_compact || terminal_width() < 62 {
         for line in compact_lines(views) {
             println!("{line}");
         }
         return;
     }
-    if views.is_empty() {
-        println!("  {}", "No saved accounts.".yellow());
-        println!("  {}  {}", "Add one:".dimmed(), "ag add".bold());
-        return;
-    }
     for (index, view) in views.iter().enumerate() {
         if index > 0 {
             println!();
         }
-        for line in card_lines(view, index + 1) {
+        for line in card_lines(view) {
             println!("{line}");
         }
     }
 }
 
-pub fn print_card(view: &AccountView, number: usize) {
+pub fn print_card(view: &AccountView) {
     if terminal_width() < 62 {
         let views = std::slice::from_ref(view);
         for line in compact_lines(views) {
@@ -737,7 +767,7 @@ pub fn print_card(view: &AccountView, number: usize) {
         }
         return;
     }
-    for line in card_lines(view, number) {
+    for line in card_lines(view) {
         println!("{line}");
     }
 }

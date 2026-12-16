@@ -13,10 +13,24 @@ ag card             # detailed cards for every account
 ag card 2           # detailed card for account 2
 ag 2                # switch to account 2
 ag alice            # switch by unique e-mail or name prefix
+ag --filter work    # show only matching accounts
 ```
 
 `ag` accepts a list number, saved name, full e-mail, or a prefix that matches
 exactly one account. Ambiguous prefixes list the candidates instead of guessing.
+
+`--filter` (or `-f`) matches email, saved name, and label, case-insensitively.
+It applies to the table, cards, `ag list`, `ag usage --all`, and live mode:
+
+```bash
+ag --filter work
+ag list --filter gmail
+ag --cards --filter alice
+ag -w --filter work
+```
+
+The `#` column keeps the original saved-account number, so `ag 17` still
+switches to account 17 even when the table is filtered.
 
 ## Adding and repairing accounts
 
@@ -120,6 +134,7 @@ untouched, so the desktop app stays signed in. Stop any running `ag monitor` or
 | `--no-color` | Disable ANSI styling |
 | `--compact` | Force compact rows |
 | `--cards` | Show cards instead of the table |
+| `-f`, `--filter <QUERY>` | Show only accounts matching email, name, or label |
 | `-w`, `--watch` | Live table |
 | `--force` | Switch even if the account is already active |
 | `--restart` | Restart the language server instead of hot-swapping |

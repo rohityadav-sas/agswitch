@@ -250,6 +250,7 @@ fn views_from(
             .and_then(|c| c.refresh_token().map(str::to_string))
             .is_some();
         out.push(AccountView {
+            number: out.len() + 1,
             email: account.email.clone(),
             label: account.display_label(),
             name: account
@@ -1723,10 +1724,11 @@ fn grep_binary(path: &str, pattern: &str) -> Vec<String> {
     v
 }
 
-pub fn watch(config: &Config, interval: Duration, once: bool) -> Result<()> {
+pub fn watch(config: &Config, interval: Duration, once: bool, filter: Option<&str>) -> Result<()> {
+    let visible = |view: &AccountView| filter.is_none_or(|query| view.matches_filter(query));
     if once {
         let out = list_views(true, false)?;
-        for view in &out.views {
+        for view in out.views.iter().filter(|view| visible(view)) {
             println!("{}", crate::render::compact_view(view));
         }
         return Ok(());
@@ -1755,6 +1757,7 @@ pub fn watch(config: &Config, interval: Duration, once: bool) -> Result<()> {
         let mut current = HashMap::new();
         let mut current_reauth = HashMap::new();
         for view in &out.views {
+            let show = visible(view);
             let mut parts = Vec::new();
             if let Some(q) = &view.quota {
                 for g in &q.groups {
@@ -1805,17 +1808,19 @@ pub fn watch(config: &Config, interval: Duration, once: bool) -> Result<()> {
                     "Sign in again with `ag login`.",
                 );
             }
-            let stamp = chrono::Local::now().format("%H:%M");
-            println!(
-                "[{stamp}] {}{} | {}",
-                view.display_label(),
-                if view.active { " (active)" } else { "" },
-                if parts.is_empty() {
-                    view.error.clone().unwrap_or_else(|| "no quota data".into())
-                } else {
-                    parts.join(" | ")
-                }
-            );
+            if show {
+                let stamp = chrono::Local::now().format("%H:%M");
+                println!(
+                    "[{stamp}] {}{} | {}",
+                    view.display_label(),
+                    if view.active { " (active)" } else { "" },
+                    if parts.is_empty() {
+                        view.error.clone().unwrap_or_else(|| "no quota data".into())
+                    } else {
+                        parts.join(" | ")
+                    }
+                );
+            }
         }
         previous = current;
         previous_reauth = current_reauth;

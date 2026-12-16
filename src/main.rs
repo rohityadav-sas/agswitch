@@ -32,7 +32,7 @@ use util::Styled;
     long_about = None,
     subcommand_precedence_over_arg = true,
     override_usage = "ag [OPTIONS] [ACCOUNT]\n       ag <COMMAND>",
-    after_help = "Examples:\n  ag              usage table\n  ag 1            switch to account 1\n  ag alice        switch by email prefix\n  ag add          add a Google account\n  ag add --many   add several accounts, q to finish\n  ag login 4      refresh an expired session\n  ag rm 2         remove a saved account\n  ag onboarding off  stop marking the terms modal\n  ag -w           live table, refresh every 60s\n  ag update       update ag in place\n  ag uninstall    remove ag and its saved data"
+    after_help = "Examples:\n  ag              usage table\n  ag 1            switch to account 1\n  ag alice        switch by email prefix\n  ag --filter work  narrow the table\n  ag add          add a Google account\n  ag add --many   add several accounts, q to finish\n  ag login 4      refresh an expired session\n  ag rm 2         remove a saved account\n  ag onboarding off  stop marking the terms modal\n  ag -w           live table, refresh every 60s\n  ag update       update ag in place\n  ag uninstall    remove ag and its saved data"
 )]
 struct Cli {
     /// Account to switch to: number, saved name, email, or unique prefix
@@ -53,6 +53,10 @@ struct Cli {
     /// Use compact rows
     #[arg(long, global = true)]
     compact: bool,
+
+    /// Show only accounts matching this text (email, name, or label)
+    #[arg(short = 'f', long, global = true, value_name = "QUERY")]
+    filter: Option<String>,
 
     /// JSON output
     #[arg(long, global = true)]
@@ -251,10 +255,10 @@ fn run(mut cli: Cli) -> Result<()> {
         return cmd_switch(&account, &cli);
     }
     if cli.json {
-        return cmd_json_overview();
+        return cmd_json_overview(&cli);
     }
     if cli.cards {
-        return cmd_cards(None, cli.compact);
+        return cmd_cards(None, cli.compact, &cli);
     }
     if cli.restart || cli.no_ui_reload {
         bail!(
@@ -262,12 +266,27 @@ fn run(mut cli: Cli) -> Result<()> {
              run `ag <account>`, or use `ag reload` to refresh the current window"
         );
     }
-    cmd_overview(cli.compact)
+    cmd_overview(cli.compact, &cli)
 }
 
-fn cmd_overview(compact: bool) -> Result<()> {
+fn filter_query(cli: &Cli) -> Option<&str> {
+    cli.filter
+        .as_deref()
+        .map(str::trim)
+        .filter(|query| !query.is_empty())
+}
+
+fn apply_filter(mut views: Vec<AccountView>, query: Option<&str>) -> Vec<AccountView> {
+    if let Some(query) = query {
+        views.retain(|view| view.matches_filter(query));
+    }
+    views
+}
+
+fn cmd_overview(compact: bool, cli: &Cli) -> Result<()> {
     let ctx = accounts::load_context()?;
-    let views = accounts::cached_views(&ctx);
+    let query = filter_query(cli);
+    let views = apply_filter(accounts::cached_views(&ctx), query);
     let daemon = util::current_daemon();
     render::print_dashboard(
         &views,
@@ -276,13 +295,14 @@ fn cmd_overview(compact: bool) -> Result<()> {
         daemon.as_ref().map(|d| d.http_port),
         None,
         compact,
+        query,
     );
     Ok(())
 }
 
-fn cmd_json_overview() -> Result<()> {
+fn cmd_json_overview(cli: &Cli) -> Result<()> {
     let ctx = accounts::load_context()?;
-    let views = accounts::cached_views(&ctx);
+    let views = apply_filter(accounts::cached_views(&ctx), filter_query(cli));
     print_json(&accounts_json(
         &views,
         util::find_app_pid().is_some(),
@@ -291,7 +311,7 @@ fn cmd_json_overview() -> Result<()> {
     Ok(())
 }
 
-fn cmd_cards(account: Option<&str>, compact: bool) -> Result<()> {
+fn cmd_cards(account: Option<&str>, compact: bool, cli: &Cli) -> Result<()> {
     let ctx = accounts::load_context()?;
     let views = accounts::cached_views(&ctx);
     if let Some(query) = account {
@@ -299,9 +319,11 @@ fn cmd_cards(account: Option<&str>, compact: bool) -> Result<()> {
         let view = views
             .get(index)
             .context("account disappeared from the list")?;
-        render::print_card(view, index + 1);
+        render::print_card(view);
     } else {
-        render::print_cards(&views, compact);
+        let query = filter_query(cli);
+        let views = apply_filter(views, query);
+        render::print_cards(&views, compact, query);
     }
     Ok(())
 }
@@ -311,14 +333,14 @@ fn run_command(command: Command, cli: &Cli) -> Result<()> {
         Command::List { refresh, models } => cmd_list(refresh, models, cli),
         Command::Table => {
             if cli.json {
-                cmd_json_overview()
+                cmd_json_overview(cli)
             } else if cli.cards {
-                cmd_cards(None, cli.compact)
+                cmd_cards(None, cli.compact, cli)
             } else {
-                cmd_overview(cli.compact)
+                cmd_overview(cli.compact, cli)
             }
         }
-        Command::Card { account } => cmd_cards(account.as_deref(), cli.compact),
+        Command::Card { account } => cmd_cards(account.as_deref(), cli.compact, cli),
         Command::Status => cmd_status(cli),
         Command::Reload => cmd_reload(cli),
         Command::Usage {
@@ -346,7 +368,7 @@ fn run_command(command: Command, cli: &Cli) -> Result<()> {
         Command::Remove { account, yes } => cmd_remove(&account, yes, cli),
         Command::Rename { account, label } => cmd_rename(&account, &label, cli),
         Command::Switch { account } => cmd_switch(&account, cli),
-        Command::Watch { interval, once } => cmd_watch(interval.as_deref(), once),
+        Command::Watch { interval, once } => cmd_watch(interval.as_deref(), once, cli),
         Command::Log {
             account,
             since,
@@ -364,23 +386,26 @@ fn cmd_list(refresh: bool, include_models: bool, cli: &Cli) -> Result<()> {
     ui::progress_line("Refreshing quotas...", cli.json);
     let out = accounts::list_views(refresh, include_models)?;
     ui::clear_progress(cli.json);
+    let query = filter_query(cli);
+    let views = apply_filter(out.views, query);
     if cli.json {
         print_json(&accounts_json(
-            &out.views,
+            &views,
             util::find_app_pid().is_some(),
             util::app_version(),
         ))?;
     } else if cli.cards {
-        render::print_cards(&out.views, cli.compact);
+        render::print_cards(&views, cli.compact, query);
     } else {
         let daemon = util::current_daemon();
         render::print_dashboard(
-            &out.views,
+            &views,
             util::find_app_pid().is_some(),
             daemon.as_ref().map(|d| d.ls_version.as_str()),
             daemon.as_ref().map(|d| d.http_port),
             None,
             cli.compact,
+            query,
         );
     }
     Ok(())
@@ -439,7 +464,14 @@ fn cmd_usage(
     } else {
         out.views.iter().filter(|v| v.active).collect()
     };
+    let query = filter_query(cli);
+    if let Some(query) = query {
+        views.retain(|view| view.matches_filter(query));
+    }
     if views.is_empty() {
+        if let Some(query) = query {
+            bail!("no accounts match \"{query}\"");
+        }
         bail!("no active account; pass an account name or use --all");
     }
     views.sort_by_key(|a| std::cmp::Reverse(a.active));
@@ -800,7 +832,8 @@ fn cmd_switch(account: &str, cli: &Cli) -> Result<()> {
 fn cmd_watch_dashboard(interval: Duration, cli: &Cli) -> Result<()> {
     let interactive = io::stdout().is_terminal();
     let ctx = accounts::load_context()?;
-    let mut views = accounts::cached_views(&ctx);
+    let query = filter_query(cli);
+    let mut views = apply_filter(accounts::cached_views(&ctx), query);
     let mut error: Option<String>;
 
     if !interactive {
@@ -821,12 +854,13 @@ fn cmd_watch_dashboard(interval: Duration, cli: &Cli) -> Result<()> {
                 daemon.as_ref().map(|d| d.http_port),
                 Some("refreshing quotas..."),
                 cli.compact,
+                query,
             );
         }
 
         match accounts::list_views(true, false) {
             Ok(out) => {
-                views = out.views;
+                views = apply_filter(out.views, query);
                 error = None;
             }
             Err(e) => error = Some(format!("{e:#}")),
@@ -852,6 +886,7 @@ fn cmd_watch_dashboard(interval: Duration, cli: &Cli) -> Result<()> {
                     daemon.as_ref().map(|d| d.http_port),
                     Some(&footer),
                     cli.compact,
+                    query,
                 );
                 if remaining.is_zero() {
                     break;
@@ -877,6 +912,7 @@ fn cmd_watch_dashboard(interval: Duration, cli: &Cli) -> Result<()> {
                 daemon.as_ref().map(|d| d.http_port),
                 Some(&footer),
                 cli.compact,
+                query,
             );
             std::thread::sleep(interval);
         }
@@ -890,6 +926,7 @@ fn print_watch_frame(
     daemon_port: Option<u16>,
     footer: Option<&str>,
     compact: bool,
+    filter: Option<&str>,
 ) {
     print!("\x1b[H");
     for line in render::dashboard_lines(
@@ -899,6 +936,7 @@ fn print_watch_frame(
         daemon_port,
         footer,
         compact,
+        filter,
     ) {
         println!("{line}\x1b[K");
     }
@@ -906,7 +944,7 @@ fn print_watch_frame(
     let _ = io::stdout().flush();
 }
 
-fn cmd_watch(interval: Option<&str>, once: bool) -> Result<()> {
+fn cmd_watch(interval: Option<&str>, once: bool, cli: &Cli) -> Result<()> {
     let config = store::load_config()?;
     let duration = match interval {
         Some(value) => util::parse_human_duration(value)?,
@@ -915,7 +953,7 @@ fn cmd_watch(interval: Option<&str>, once: bool) -> Result<()> {
     if duration.is_zero() {
         bail!("the monitor interval must be greater than zero");
     }
-    accounts::watch(&config, duration, once)
+    accounts::watch(&config, duration, once, filter_query(cli))
 }
 
 fn cmd_log(account: Option<&str>, since: &str, limit: usize, cli: &Cli) -> Result<()> {
@@ -1226,5 +1264,27 @@ mod tests {
         assert!(!many_continue(Some("Q")));
         assert!(many_continue(Some("")));
         assert!(many_continue(Some("y")));
+    }
+
+    #[test]
+    fn filtering_keeps_original_account_numbers() {
+        let views = vec![
+            AccountView {
+                number: 1,
+                email: "alice@home.example".into(),
+                label: "alice".into(),
+                ..AccountView::default()
+            },
+            AccountView {
+                number: 2,
+                email: "bob@work.example".into(),
+                label: "bob-work".into(),
+                ..AccountView::default()
+            },
+        ];
+        let filtered = apply_filter(views, Some("work"));
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].number, 2);
+        assert_eq!(filtered[0].email, "bob@work.example");
     }
 }

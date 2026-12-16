@@ -544,6 +544,10 @@ pub struct ModelInfo {
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct AccountView {
+    /// 1-based position in the full saved-account list. Filtering preserves
+    /// this so `ag <n>` still refers to the original account.
+    #[serde(skip)]
+    pub number: usize,
     pub email: String,
     pub label: String,
     pub name: Option<String>,
@@ -562,6 +566,19 @@ pub struct AccountView {
 }
 
 impl AccountView {
+    pub fn matches_filter(&self, query: &str) -> bool {
+        let query = query.trim().to_lowercase();
+        if query.is_empty() {
+            return true;
+        }
+        self.email.to_lowercase().contains(&query)
+            || self.display_label().to_lowercase().contains(&query)
+            || self
+                .name
+                .as_deref()
+                .is_some_and(|name| name.to_lowercase().contains(&query))
+    }
+
     pub fn display_label(&self) -> String {
         if self.label.trim().is_empty() {
             suggest_label(&self.email)
@@ -874,6 +891,23 @@ pub fn models_from_api(value: &Value) -> Vec<ModelInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn account_filter_matches_email_label_and_name() {
+        let view = AccountView {
+            number: 7,
+            email: "alice@work.example".into(),
+            label: "day-job".into(),
+            name: Some("Alice Smith".into()),
+            ..AccountView::default()
+        };
+        assert!(view.matches_filter("WORK.EXAMPLE"));
+        assert!(view.matches_filter("day"));
+        assert!(view.matches_filter("smith"));
+        assert!(!view.matches_filter("bob"));
+        assert!(view.matches_filter("  "));
+        assert_eq!(view.number, 7);
+    }
 
     #[test]
     fn config_skips_onboarding_by_default_but_can_opt_out() {
