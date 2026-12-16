@@ -744,21 +744,16 @@ fn take_onboarding_notice(marked: bool, state: &mut State) -> bool {
     }
 }
 
-fn warn_onboarding_failure(state: &mut State, email: &str, error: &anyhow::Error) -> bool {
+fn warn_onboarding_failure(state: &mut State, email: &str, error: &anyhow::Error) {
     if state.onboarding_warning_shown {
-        return false;
+        return;
     }
     state.onboarding_warning_shown = true;
     eprintln!("warning: could not mark Antigravity onboarding as seen for {email}: {error:#}");
-    true
 }
 
-/// Write the onboarding marker and return whether to show the one-time notice.
-fn mark_onboarding(config: &Config, state: &mut State, email: &str) -> bool {
-    if !config.skip_onboarding {
-        return false;
-    }
-    let marked = match crate::onboarding::mark_accepted(email) {
+fn handle_onboarding_write(result: Result<bool>, state: &mut State, email: &str) -> bool {
+    match result {
         Ok(marked) => {
             // A later success re-arms the warning for a future failure.
             state.onboarding_warning_shown = false;
@@ -768,7 +763,15 @@ fn mark_onboarding(config: &Config, state: &mut State, email: &str) -> bool {
             warn_onboarding_failure(state, email, &e);
             false
         }
-    };
+    }
+}
+
+/// Write the onboarding marker and return whether to show the one-time notice.
+fn mark_onboarding(config: &Config, state: &mut State, email: &str) -> bool {
+    if !config.skip_onboarding {
+        return false;
+    }
+    let marked = handle_onboarding_write(crate::onboarding::mark_accepted(email), state, email);
     take_onboarding_notice(marked, state)
 }
 
@@ -1356,7 +1359,26 @@ pub fn logout() -> Result<Option<String>> {
     Ok(email)
 }
 
-pub fn doctor(config: &Config) -> Vec<DoctorLine> {
+fn onboarding_doctor_line(config: &Config, state: &State) -> DoctorLine {
+    let failed = config.skip_onboarding && state.onboarding_warning_shown;
+    DoctorLine::new(
+        if failed {
+            DoctorLevel::Warn
+        } else {
+            DoctorLevel::Info
+        },
+        "Onboarding",
+        if !config.skip_onboarding {
+            "leaves the terms modal unchanged (ag onboarding on to enable)"
+        } else if failed {
+            "last marker write failed; the terms modal may still appear"
+        } else {
+            "marks the terms modal as seen (ag onboarding off to stop)"
+        },
+    )
+}
+
+pub fn doctor(config: &Config, state: &State) -> Vec<DoctorLine> {
     let mut lines = Vec::new();
     lines.push(DoctorLine::new(
         DoctorLevel::Info,
@@ -1368,15 +1390,7 @@ pub fn doctor(config: &Config) -> Vec<DoctorLine> {
         "Antigravity version",
         util::app_version(),
     ));
-    lines.push(DoctorLine::new(
-        DoctorLevel::Info,
-        "Onboarding",
-        if config.skip_onboarding {
-            "marks the terms modal as seen (ag onboarding off to stop)"
-        } else {
-            "leaves the terms modal unchanged (ag onboarding on to enable)"
-        },
-    ));
+    lines.push(onboarding_doctor_line(config, state));
 
     match keyring::Entry::new(store::ACTIVE_SERVICE, store::ACTIVE_USER) {
         Ok(_) => lines.push(DoctorLine::new(
@@ -1832,25 +1846,52 @@ mod tests {
     }
 
     #[test]
-    fn onboarding_failure_warning_is_shown_once_until_recovery() {
+    fn doctor_warns_after_onboarding_write_failure() {
+        let config = Config::default();
+        let state = State {
+            onboarding_warning_shown: true,
+            ..State::default()
+        };
+        let line = onboarding_doctor_line(&config, &state);
+        assert_eq!(line.level, DoctorLevel::Warn);
+        assert!(line.detail.contains("last marker write failed"));
+
+        let line = onboarding_doctor_line(&config, &State::default());
+        assert_eq!(line.level, DoctorLevel::Info);
+    }
+
+    #[test]
+    fn onboarding_write_success_rearms_failure_warning() {
         let mut state = State::default();
-        let error = anyhow::anyhow!("permission denied");
-        assert!(warn_onboarding_failure(
+        let failure = || Err(anyhow::anyhow!("permission denied"));
+
+        assert!(!handle_onboarding_write(
+            failure(),
             &mut state,
-            "alice@example.com",
-            &error
+            "alice@example.com"
         ));
-        assert!(!warn_onboarding_failure(
+        assert!(state.onboarding_warning_shown);
+
+        assert!(!handle_onboarding_write(
+            failure(),
             &mut state,
-            "alice@example.com",
-            &error
+            "alice@example.com"
         ));
-        state.onboarding_warning_shown = false;
-        assert!(warn_onboarding_failure(
+        assert!(state.onboarding_warning_shown);
+
+        assert!(handle_onboarding_write(
+            Ok(true),
             &mut state,
-            "alice@example.com",
-            &error
+            "alice@example.com"
         ));
+        assert!(!state.onboarding_warning_shown);
+
+        assert!(!handle_onboarding_write(
+            failure(),
+            &mut state,
+            "alice@example.com"
+        ));
+        assert!(state.onboarding_warning_shown);
     }
 
     #[test]

@@ -1030,7 +1030,8 @@ fn cmd_onboarding(action: Option<OnboardingAction>, cli: &Cli) -> Result<()> {
 
 fn cmd_doctor(cli: &Cli) -> Result<()> {
     let config = store::load_config()?;
-    let lines = accounts::doctor(&config);
+    let state = store::load_state().unwrap_or_default();
+    let lines = accounts::doctor(&config, &state);
     if cli.json {
         print_json(&json!({
             "lines": lines.iter().map(|l| json!({

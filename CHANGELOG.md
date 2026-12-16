@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- `ag doctor` now warns when the last onboarding marker write failed, so the
+  failure is still visible after the one-time switch warning.
+
 ## 1.3.3 - 2026-12-16
 
 ### Added
