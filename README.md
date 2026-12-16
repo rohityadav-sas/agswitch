@@ -20,7 +20,7 @@
 </div>
 
 <p align="center">
-  <img src="assets/readme/usage.svg" alt="ag usage table showing weekly and 5-hour quota for five accounts" width="100%">
+  <img src="assets/readme/usage.svg" alt="ag list table showing weekly and 5-hour quota for five accounts" width="100%">
 </p>
 <p align="center"><sub>Every account. Every quota. One table.</sub></p>
 

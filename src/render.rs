@@ -341,14 +341,19 @@ fn table_cell(group: Option<&GroupInfo<'_>>, is_best: bool) -> String {
     format!("{star}{} {pct_text}  {tail}", bar(pct, 8))
 }
 
-fn table_lines(views: &[AccountView], filter: Option<&str>) -> Vec<String> {
-    let shown: Vec<&AccountView> = views
+/// Filter accounts for display. The full list stays authoritative for account
+/// numbers and the `★` best-account marker.
+fn shown<'a>(views: &'a [AccountView], filter: Option<&str>) -> Vec<&'a AccountView> {
+    views
         .iter()
         .filter(|view| filter.is_none_or(|query| view.matches_filter(query)))
-        .collect();
-    let ew = email_width(&shown);
-    let names = group_names(&shown);
-    let best = best_accounts(views, &names);
+        .collect()
+}
+
+fn table_lines(all: &[AccountView], shown: &[&AccountView]) -> Vec<String> {
+    let ew = email_width(shown);
+    let names = group_names(shown);
+    let best = best_accounts(all, &names);
 
     let mut header = format!("  {:>2}  {} ", "#", util::pad_display("Account", ew)).dimmed();
     for (index, name) in names.iter().enumerate() {
@@ -363,7 +368,7 @@ fn table_lines(views: &[AccountView], filter: Option<&str>) -> Vec<String> {
     }
 
     let mut body = Vec::new();
-    for view in &shown {
+    for view in shown {
         let number = view.number;
         let marker = if view.active {
             "●".green().bold()
@@ -420,15 +425,11 @@ fn table_lines(views: &[AccountView], filter: Option<&str>) -> Vec<String> {
     lines
 }
 
-fn compact_lines(views: &[AccountView], filter: Option<&str>) -> Vec<String> {
-    let shown: Vec<&AccountView> = views
-        .iter()
-        .filter(|view| filter.is_none_or(|query| view.matches_filter(query)))
-        .collect();
-    let ew = email_width(&shown);
-    let names = group_names(&shown);
+fn compact_lines(shown: &[&AccountView]) -> Vec<String> {
+    let ew = email_width(shown);
+    let names = group_names(shown);
     let mut lines = Vec::new();
-    for view in &shown {
+    for view in shown {
         let marker = if view.active {
             "●".green().bold()
         } else {
@@ -679,15 +680,12 @@ pub fn dashboard_lines(
     force_compact: bool,
     filter: Option<&str>,
 ) -> Vec<String> {
-    let shown: Vec<&AccountView> = views
-        .iter()
-        .filter(|view| filter.is_none_or(|query| view.matches_filter(query)))
-        .collect();
+    let visible = shown(views, filter);
     let mut lines = Vec::new();
-    if views.is_empty() && filter.is_none() {
+    if views.is_empty() {
         lines.push(format!("  {}", "No saved accounts.".yellow()));
         lines.push(format!("  {}  {}", "Add one:".dimmed(), "ag add".bold()));
-    } else if shown.is_empty() {
+    } else if visible.is_empty() {
         let query = filter.unwrap_or_default();
         lines.push(format!(
             "  {} {}",
@@ -698,20 +696,20 @@ pub fn dashboard_lines(
             "  {}",
             "run ag without --filter to show all".dimmed()
         ));
-    } else if force_compact || table_width(&shown) > terminal_width() {
-        lines.extend(compact_lines(views, filter));
+    } else if force_compact || table_width(&visible) > terminal_width() {
+        lines.extend(compact_lines(&visible));
     } else {
-        lines.extend(table_lines(views, filter));
+        lines.extend(table_lines(views, &visible));
     }
     let extra = match (extra_footer, filter) {
         (Some(extra), Some(query)) => Some(format!(
             "{extra} · showing {} of {} · filter \"{query}\"",
-            shown.len(),
+            visible.len(),
             views.len()
         )),
         (None, Some(query)) => Some(format!(
             "showing {} of {} · filter \"{query}\"",
-            shown.len(),
+            visible.len(),
             views.len()
         )),
         (Some(extra), None) => Some(extra.to_string()),
@@ -751,16 +749,13 @@ pub fn print_dashboard(
 }
 
 pub fn print_cards(views: &[AccountView], force_compact: bool, filter: Option<&str>) {
-    let shown: Vec<&AccountView> = views
-        .iter()
-        .filter(|view| filter.is_none_or(|query| view.matches_filter(query)))
-        .collect();
-    if views.is_empty() && filter.is_none() {
+    let visible = shown(views, filter);
+    if views.is_empty() {
         println!("  {}", "No saved accounts.".yellow());
         println!("  {}  {}", "Add one:".dimmed(), "ag add".bold());
         return;
     }
-    if shown.is_empty() {
+    if visible.is_empty() {
         let query = filter.unwrap_or_default();
         println!(
             "  {} {}",
@@ -771,12 +766,12 @@ pub fn print_cards(views: &[AccountView], force_compact: bool, filter: Option<&s
         return;
     }
     if force_compact || terminal_width() < 62 {
-        for line in compact_lines(views, filter) {
+        for line in compact_lines(&visible) {
             println!("{line}");
         }
         return;
     }
-    for (index, view) in shown.iter().enumerate() {
+    for (index, view) in visible.iter().enumerate() {
         if index > 0 {
             println!();
         }
@@ -788,8 +783,8 @@ pub fn print_cards(views: &[AccountView], force_compact: bool, filter: Option<&s
 
 pub fn print_card(view: &AccountView) {
     if terminal_width() < 62 {
-        let views = std::slice::from_ref(view);
-        for line in compact_lines(views, None) {
+        let views = [view];
+        for line in compact_lines(&views) {
             println!("{line}");
         }
         return;
@@ -1197,5 +1192,30 @@ mod tests {
         ];
         let names = vec!["Gemini".to_string()];
         assert_eq!(best_accounts(&views, &names), vec![Some(2)]);
+    }
+
+    #[test]
+    fn filtered_table_skips_hidden_rows_and_stars() {
+        let views = vec![
+            view(1, "alice@home.example", 0.9),
+            view(2, "bob@work.example", 0.6),
+            view(3, "carol@work.example", 0.7),
+        ];
+        let visible = shown(&views, Some("work"));
+        let text = table_lines(&views, &visible).join("\n");
+        assert!(text.contains("bob@work.example"));
+        assert!(text.contains("carol@work.example"));
+        assert!(!text.contains("alice@home.example"));
+        assert!(
+            !text.contains('★'),
+            "the best account is filtered out, so no row should be starred"
+        );
+    }
+
+    #[test]
+    fn empty_vault_reports_no_saved_accounts_even_with_a_filter() {
+        let text = dashboard_lines(&[], false, None, None, None, false, Some("work")).join("\n");
+        assert!(text.contains("No saved accounts"));
+        assert!(!text.contains("No accounts match"));
     }
 }
