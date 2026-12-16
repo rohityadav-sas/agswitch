@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::model::{CONFIG_VERSION, Config, Credential, State, Vault, suggest_label};
+use crate::model::{CONFIG_VERSION, Config, Credential, State, Vault};
 use crate::util;
 
 pub const ACTIVE_SERVICE: &str = "gemini";
@@ -57,8 +57,6 @@ struct AccountMeta {
     email: String,
     #[serde(default)]
     name: Option<String>,
-    #[serde(default)]
-    label: String,
     #[serde(default)]
     added_at: String,
     #[serde(default)]
@@ -145,12 +143,6 @@ fn read_index_backup() -> Result<Option<VaultIndex>> {
 
 /// Whether the metadata backup matches the on-disk index. An absent local
 /// index (fresh install) counts as in sync.
-pub fn index_backup_ok() -> Result<bool> {
-    let Some(index) = read_index()? else {
-        return Ok(true);
-    };
-    Ok(read_index_backup()?.as_ref() == Some(&index))
-}
 
 fn write_index_backup(index: &VaultIndex) -> Result<()> {
     let e = entry(VAULT_SERVICE, INDEX_USER)?;
@@ -200,7 +192,6 @@ fn vault_from_index(index: VaultIndex) -> Result<Vault> {
         vault.accounts.push(crate::model::SavedAccount {
             email: meta.email,
             name: meta.name,
-            label: meta.label,
             credential,
             added_at: meta.added_at,
             last_used_at: meta.last_used_at,
@@ -240,9 +231,6 @@ fn sanitize_legacy(mut vault: Vault) -> Vault {
             // The 1.1.1 identity bug could have saved a credential under the
             // wrong e-mail. Quarantine it instead of propagating the mix-up.
             account.credential = json!({});
-        }
-        if account.label.trim().is_empty() {
-            account.label = suggest_label(&account.email);
         }
         true
     });
@@ -321,7 +309,6 @@ fn write_vault_locked(vault: &Vault) -> Result<()> {
         accounts.push(AccountMeta {
             email: account.email.clone(),
             name: account.name.clone(),
-            label: account.label.clone(),
             added_at: account.added_at.clone(),
             last_used_at: account.last_used_at.clone(),
             order: account.order,
@@ -365,82 +352,6 @@ pub fn update_vault<T>(f: impl FnOnce(&mut Vault) -> Result<T>) -> Result<(T, Va
     Ok((out, vault))
 }
 
-pub struct PurgeOutcome {
-    pub removed: usize,
-    pub warnings: Vec<String>,
-}
-
-fn remove_keyring_entry(user: &str, removed: &mut usize, warnings: &mut Vec<String>) {
-    match entry(VAULT_SERVICE, user) {
-        Ok(e) => match e.delete_credential() {
-            Ok(()) => *removed += 1,
-            Err(keyring::Error::NoEntry) => {}
-            Err(error) => warnings.push(format!(
-                "could not remove keyring entry {VAULT_SERVICE}/{user}: {error}"
-            )),
-        },
-        Err(error) => warnings.push(format!(
-            "could not open keyring entry {VAULT_SERVICE}/{user}: {}",
-            error.root_cause()
-        )),
-    }
-}
-
-/// Delete every credential owned by ag (`service=agswitch`).
-///
-/// Antigravity's active credential (`service=gemini, username=antigravity`)
-/// is deliberately left alone so the desktop app stays signed in.
-pub fn purge_saved_credentials() -> PurgeOutcome {
-    let mut emails = BTreeSet::new();
-    let mut warnings = Vec::new();
-
-    match read_index() {
-        Ok(Some(index)) => {
-            emails.extend(
-                index
-                    .accounts
-                    .into_iter()
-                    .map(|meta| account_key(&meta.email)),
-            );
-        }
-        Ok(None) => {}
-        Err(error) => warnings.push(format!("could not read saved accounts: {error:#}")),
-    }
-    // The keyring backup and the legacy vault catch installs whose local
-    // index was already removed.
-    if let Ok(Some(index)) = read_index_backup() {
-        emails.extend(
-            index
-                .accounts
-                .into_iter()
-                .map(|meta| account_key(&meta.email)),
-        );
-    }
-    if let Ok(Some(vault)) = read_legacy_vault() {
-        emails.extend(
-            vault
-                .accounts
-                .into_iter()
-                .map(|account| account_key(&account.email)),
-        );
-    }
-
-    let mut removed = 0;
-    for email in emails {
-        remove_keyring_entry(&account_user(&email), &mut removed, &mut warnings);
-    }
-    remove_keyring_entry(INDEX_USER, &mut removed, &mut warnings);
-    remove_keyring_entry(LEGACY_VAULT_USER, &mut removed, &mut warnings);
-
-    PurgeOutcome { removed, warnings }
-}
-
-/// Bring an older config up to the current schema.
-///
-/// Before 1.3.1 `skip_onboarding` was an opt-in field that defaulted to
-/// false, so existing files store `false` even though the user never chose it.
-/// The new default is on; treat files without a schema version as legacy and
-/// preserve explicit opt-outs only once they carry `config_version`.
 fn migrate_config(cfg: &mut Config) -> bool {
     if cfg.config_version >= CONFIG_VERSION {
         return false;
@@ -509,11 +420,10 @@ mod tests {
     use super::*;
     use crate::model::SavedAccount;
 
-    fn account(email: &str, label: &str, credential: Value) -> SavedAccount {
+    fn account(email: &str, credential: Value) -> SavedAccount {
         SavedAccount {
             email: email.into(),
             name: None,
-            label: label.into(),
             credential,
             added_at: String::new(),
             last_used_at: None,
@@ -563,7 +473,7 @@ mod tests {
         credential.set_email("bob@work.example");
         let vault = Vault {
             version: 1,
-            accounts: vec![account("alice@home.example", "alice", credential.value)],
+            accounts: vec![account("alice@home.example", credential.value)],
         };
         let error = validate_identity(&vault).unwrap_err().to_string();
         assert!(error.contains("refusing to store"), "{error}");
@@ -576,7 +486,6 @@ mod tests {
             accounts: vec![AccountMeta {
                 email: "alice@home.example".into(),
                 name: Some("Alice".into()),
-                label: "alice".into(),
                 added_at: "2025-01-01T00:00:00Z".into(),
                 last_used_at: None,
                 order: 0,
@@ -597,14 +506,14 @@ mod tests {
         let vault = Vault {
             version: 1,
             accounts: vec![
-                account("alice@home.example", "", alice.value),
-                account("ALICE@home.example", "duplicate", json!({"token": {}})),
-                account("carol@work.example", "carol", bob.value),
+                account("alice@home.example", alice.value),
+                account("ALICE@home.example", json!({"token": {}})),
+                account("carol@work.example", bob.value),
             ],
         };
         let sanitized = sanitize_legacy(vault);
         assert_eq!(sanitized.accounts.len(), 2);
-        assert_eq!(sanitized.accounts[0].display_label(), "alice");
+        assert_eq!(sanitized.accounts[0].email, "alice@home.example");
         assert_eq!(sanitized.accounts[1].credential, json!({}));
         assert!(sanitized.accounts[1].credential().is_err());
     }

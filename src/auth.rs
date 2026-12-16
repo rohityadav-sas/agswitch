@@ -13,7 +13,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use url::Url;
 
-use crate::model::{Credential, SavedAccount, suggest_label};
+use crate::model::{Credential, SavedAccount};
 use crate::store;
 use crate::ui;
 use crate::util::{self, Styled};
@@ -306,7 +306,6 @@ pub fn ensure_fresh(credential: &mut Credential, config: &crate::model::Config) 
 
 pub fn add_account(
     config: &crate::model::Config,
-    label: Option<&str>,
     email_hint: Option<&str>,
     show_ui: bool,
 ) -> Result<SavedAccount> {
@@ -386,16 +385,9 @@ pub fn add_account(
     };
     credential.set_email(&email);
 
-    let suggested = suggest_label(&email);
-    let label = match label {
-        Some(l) if !l.trim().is_empty() => l.trim().to_string(),
-        _ => suggested,
-    };
-
     Ok(SavedAccount {
         email,
         name,
-        label,
         credential: credential.value,
         added_at: util::now_rfc3339(),
         last_used_at: None,
@@ -624,7 +616,6 @@ fn fetch_userinfo(access_token: &str) -> Result<UserInfo> {
 
 pub fn add_via_cli(
     _config: &crate::model::Config,
-    label: Option<&str>,
     email_hint: Option<&str>,
     interactive: bool,
 ) -> Result<SavedAccount> {
@@ -685,15 +676,9 @@ pub fn add_via_cli(
     let email = fresh
         .email()
         .context("the captured credential has no email address")?;
-    let suggested = suggest_label(&email);
-    let label = match label {
-        Some(l) if !l.trim().is_empty() => l.trim().to_string(),
-        _ => suggested,
-    };
     Ok(SavedAccount {
         email,
         name: None,
-        label,
         credential: fresh.value,
         added_at: util::now_rfc3339(),
         last_used_at: None,

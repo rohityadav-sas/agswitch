@@ -3,7 +3,7 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use crate::util;
@@ -55,10 +55,6 @@ impl Credential {
             .and_then(Value::as_str)
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty() && !s.ends_with("@example.com"))
-    }
-
-    pub fn writer_id(&self) -> Option<&str> {
-        self.value.get("writer_id").and_then(Value::as_str)
     }
 
     /// Whether this credential is allowed to represent `email`.
@@ -169,8 +165,6 @@ pub struct SavedAccount {
     pub email: String,
     #[serde(default)]
     pub name: Option<String>,
-    #[serde(default)]
-    pub label: String,
     pub credential: Value,
     #[serde(default)]
     pub added_at: String,
@@ -189,13 +183,6 @@ impl SavedAccount {
         self.credential = cred.value.clone();
     }
 
-    pub fn display_label(&self) -> String {
-        if self.label.trim().is_empty() {
-            suggest_label(&self.email)
-        } else {
-            self.label.clone()
-        }
-    }
 }
 
 impl Vault {
@@ -215,15 +202,9 @@ impl Vault {
         if let Some(existing) = self.find_email_mut(&account.email) {
             existing.credential = account.credential;
             existing.name = account.name.or(existing.name.clone());
-            if !account.label.trim().is_empty() {
-                existing.label = account.label;
-            }
             existing.last_used_at = account.last_used_at.or(existing.last_used_at.clone());
             false
         } else {
-            if account.label.trim().is_empty() {
-                account.label = suggest_label(&account.email);
-            }
             if account.added_at.is_empty() {
                 account.added_at = util::now_rfc3339();
             }
@@ -242,29 +223,13 @@ impl Vault {
     }
 }
 
-pub fn suggest_label(email: &str) -> String {
-    email
-        .split('@')
-        .next()
-        .unwrap_or(email)
-        .replace(['.', '_', '+'], "-")
-        .trim_matches('-')
-        .to_string()
-}
-
 fn unique_match(accounts: &[SavedAccount], matches: Vec<usize>, query: &str) -> Result<usize> {
     match matches.as_slice() {
-        [] => bail!("no account matches '{query}'. Run `ag list` to see saved accounts."),
+        [] => bail!("no account matches '{query}'. Run `ag` to see saved accounts."),
         [i] => Ok(*i),
         many => {
-            let names: Vec<String> = many
-                .iter()
-                .map(|i| {
-                    let a = &accounts[*i];
-                    format!("{} ({})", a.display_label(), a.email)
-                })
-                .collect();
-            bail!("'{query}' is ambiguous: {}", names.join(", "))
+            let emails: Vec<&str> = many.iter().map(|i| accounts[*i].email.as_str()).collect();
+            bail!("'{query}' is ambiguous: {}", emails.join(", "))
         }
     }
 }
@@ -274,7 +239,7 @@ pub fn resolve_index(accounts: &[SavedAccount], query: &str) -> Result<usize> {
     if q.is_empty() {
         bail!("no account specified");
     }
-    // Numbers are indexes only. Never fall through to e-mail/label matching
+    // Numbers are indexes only. Never fall through to e-mail matching
     // for an out-of-range number, or `ag 7` can silently switch to `7seven@…`.
     if q.chars().all(|c| c.is_ascii_digit()) {
         let n = q.parse::<usize>().map_err(|_| {
@@ -298,10 +263,6 @@ pub fn resolve_index(accounts: &[SavedAccount], query: &str) -> Result<usize> {
     if !matches.is_empty() {
         return unique_match(accounts, matches, q);
     }
-    let matches = matching(&|a| a.label.eq_ignore_ascii_case(q));
-    if !matches.is_empty() {
-        return unique_match(accounts, matches, q);
-    }
     let matches = matching(&|a| {
         a.email
             .split('@')
@@ -313,12 +274,40 @@ pub fn resolve_index(accounts: &[SavedAccount], query: &str) -> Result<usize> {
         return unique_match(accounts, matches, q);
     }
     let lower = q.to_lowercase();
-    let matches = matching(&|a| {
-        a.email.to_lowercase().starts_with(&lower) || a.label.to_lowercase().starts_with(&lower)
-    });
+    let matches = matching(&|a| a.email.to_lowercase().starts_with(&lower));
     match matches.as_slice() {
-        [] => bail!("no account matches '{q}'. Run `ag list` to see saved accounts."),
+        [] => bail!("no account matches '{q}'. Run `ag` to see saved accounts."),
         _ => unique_match(accounts, matches, q),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum SortBy {
+    /// Saved account order
+    #[default]
+    Default,
+    /// Gemini remaining quota (highest first by default)
+    Gemini,
+    /// Claude/GPT remaining quota (highest first by default)
+    Claude,
+    /// Usable accounts first, exhausted last
+    Ready,
+    /// Alphabetical by email
+    Email,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SortOrder {
+    Asc,
+    Desc,
+}
+
+impl SortBy {
+    pub fn default_order(self) -> SortOrder {
+        match self {
+            SortBy::Default | SortBy::Email => SortOrder::Asc,
+            SortBy::Gemini | SortBy::Claude | SortBy::Ready => SortOrder::Desc,
+        }
     }
 }
 
@@ -393,9 +382,6 @@ impl Default for Config {
 }
 
 impl Config {
-    pub fn poll_interval(&self) -> Duration {
-        Duration::from_secs(self.poll_interval_secs.max(10))
-    }
     pub fn cache_ttl(&self) -> Duration {
         Duration::from_secs(self.cache_ttl_secs.max(5))
     }
@@ -549,7 +535,6 @@ pub struct AccountView {
     #[serde(skip)]
     pub number: usize,
     pub email: String,
-    pub label: String,
     pub name: Option<String>,
     pub active: bool,
     pub saved: bool,
@@ -563,38 +548,11 @@ pub struct AccountView {
     pub token_expires_at: Option<i64>,
     pub refresh_token_present: bool,
     pub plan_name: Option<String>,
+    #[serde(skip)]
+    pub refreshing: bool,
 }
 
 impl AccountView {
-    pub fn matches_filter(&self, query: &str) -> bool {
-        let query = query.trim().to_lowercase();
-        if query.is_empty() {
-            return true;
-        }
-        self.email.to_lowercase().contains(&query)
-            || self.display_label().to_lowercase().contains(&query)
-            || self
-                .name
-                .as_deref()
-                .is_some_and(|name| name.to_lowercase().contains(&query))
-    }
-
-    pub fn display_label(&self) -> String {
-        if self.label.trim().is_empty() {
-            suggest_label(&self.email)
-        } else {
-            self.label.clone()
-        }
-    }
-
-    pub fn tier_name(&self) -> String {
-        self.tier
-            .as_ref()
-            .map(|t| t.name.clone())
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| self.plan_name.clone())
-            .unwrap_or_else(|| "Antigravity".into())
-    }
 
     pub fn token_status(&self) -> (String, TokenLevel) {
         if self.reauth_required {
@@ -696,9 +654,6 @@ impl QuotaData {
         Ok(Self { groups: out })
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.groups.iter().all(|g| g.buckets.is_empty())
-    }
 }
 
 pub fn bucket_name(id: &str, window: Option<&str>) -> String {
@@ -822,92 +777,10 @@ pub fn ls_tier_name(value: &Value) -> Option<String> {
         })
 }
 
-pub fn models_from_api(value: &Value) -> Vec<ModelInfo> {
-    let Some(models) = value.get("models").and_then(Value::as_object) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for (id, m) in models {
-        let name = m
-            .get("displayName")
-            .and_then(Value::as_str)
-            .unwrap_or(id)
-            .to_string();
-        let provider = m
-            .get("modelProvider")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        let remaining = m
-            .pointer("/quotaInfo/remainingFraction")
-            .and_then(Value::as_f64);
-        let reset_time = m
-            .pointer("/quotaInfo/resetTime")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        let recommended = m
-            .get("recommended")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        out.push(ModelInfo {
-            id: id.clone(),
-            name,
-            provider,
-            remaining,
-            reset_time,
-            recommended,
-        });
-    }
-    // Several model ids can share a display name (aliases and variants).
-    // Keep one row per name, preferring the entry with the least remaining quota
-    // so the card shows the tightest limit.
-    let mut best: HashMap<String, ModelInfo> = HashMap::new();
-    for model in out {
-        let key = model.name.to_lowercase();
-        match best.get_mut(&key) {
-            Some(existing) => {
-                let tighter = match (model.remaining, existing.remaining) {
-                    (Some(a), Some(b)) => a < b,
-                    (Some(_), None) => true,
-                    _ => false,
-                };
-                if tighter {
-                    *existing = model;
-                }
-            }
-            None => {
-                best.insert(key, model);
-            }
-        }
-    }
-    let mut out: Vec<ModelInfo> = best.into_values().collect();
-    out.sort_by(|a, b| {
-        b.recommended
-            .cmp(&a.recommended)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
-    out
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn account_filter_matches_email_label_and_name() {
-        let view = AccountView {
-            number: 7,
-            email: "alice@work.example".into(),
-            label: "day-job".into(),
-            name: Some("Alice Smith".into()),
-            ..AccountView::default()
-        };
-        assert!(view.matches_filter("WORK.EXAMPLE"));
-        assert!(view.matches_filter("day"));
-        assert!(view.matches_filter("smith"));
-        assert!(!view.matches_filter("bob"));
-        assert!(view.matches_filter("  "));
-        assert_eq!(view.number, 7);
-    }
 
     #[test]
     fn config_skips_onboarding_by_default_but_can_opt_out() {
@@ -923,11 +796,10 @@ mod tests {
         assert!(!opted_out.skip_onboarding);
     }
 
-    fn account(email: &str, label: &str, order: i64) -> SavedAccount {
+    fn account(email: &str, order: i64) -> SavedAccount {
         SavedAccount {
             email: email.into(),
             name: None,
-            label: label.into(),
             credential: json!({"token": {}}),
             added_at: String::new(),
             last_used_at: None,
@@ -937,29 +809,30 @@ mod tests {
 
     fn accounts() -> Vec<SavedAccount> {
         vec![
-            account("alice@example.com", "alice", 0),
-            account("bob@work.example", "bob-work", 1),
-            account("alice@work.example", "work", 2),
+            account("rohit@gmail.com", 0),
+            account("bob@work.example", 1),
+            account("rohit.work@gmail.com", 2),
         ]
     }
 
     #[test]
-    fn resolves_number_email_label_and_prefix() {
+    fn resolves_number_email_local_part_and_prefix() {
         let accounts = accounts();
+        assert_eq!(resolve_index(&accounts, "1").unwrap(), 0);
         assert_eq!(resolve_index(&accounts, "2").unwrap(), 1);
-        assert_eq!(resolve_index(&accounts, "bob@work.example").unwrap(), 1);
-        assert_eq!(resolve_index(&accounts, "work").unwrap(), 2);
-        assert_eq!(resolve_index(&accounts, "bob").unwrap(), 1);
+        assert_eq!(resolve_index(&accounts, "rohit@gmail.com").unwrap(), 0);
+        assert_eq!(resolve_index(&accounts, "rohit").unwrap(), 0);
+        assert_eq!(resolve_index(&accounts, "bo").unwrap(), 1);
+        assert_eq!(resolve_index(&accounts, "rohit.w").unwrap(), 2);
     }
 
     #[test]
     fn rejects_ambiguous_prefixes() {
-        let accounts = vec![
-            account("alice@one.example", "alice", 0),
-            account("alice@two.example", "alice-two", 1),
-        ];
-        let error = resolve_index(&accounts, "ali").unwrap_err().to_string();
+        let accounts = accounts();
+        let error = resolve_index(&accounts, "roh").unwrap_err().to_string();
         assert!(error.contains("ambiguous"), "{error}");
+        assert!(error.contains("rohit@gmail.com"), "{error}");
+        assert!(error.contains("rohit.work@gmail.com"), "{error}");
     }
 
     #[test]
@@ -968,25 +841,16 @@ mod tests {
         let error = resolve_index(&accounts, "7").unwrap_err().to_string();
         assert!(error.contains("no account 7"), "{error}");
 
-        let numeric = vec![account("7seven@example.com", "seven", 0)];
+        let numeric = vec![account("7seven@example.com", 0)];
         let error = resolve_index(&numeric, "7").unwrap_err().to_string();
         assert!(error.contains("no account 7"), "{error}");
     }
 
     #[test]
-    fn rejects_duplicate_labels_and_local_parts() {
-        let duplicate_labels = vec![
-            account("sam@home.example", "sam", 0),
-            account("sam@work.example", "sam", 1),
-        ];
-        let error = resolve_index(&duplicate_labels, "sam")
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("ambiguous"), "{error}");
-
+    fn rejects_duplicate_local_parts() {
         let duplicate_local_parts = vec![
-            account("alice@home.example", "home", 0),
-            account("alice@work.example", "work", 1),
+            account("alice@home.example", 0),
+            account("alice@work.example", 1),
         ];
         let error = resolve_index(&duplicate_local_parts, "alice")
             .unwrap_err()
@@ -995,22 +859,16 @@ mod tests {
     }
 
     #[test]
-    fn suggests_clean_labels() {
-        assert_eq!(suggest_label("jane.doe+ag@example.com"), "jane-doe-ag");
-    }
-
-    #[test]
     fn upsert_preserves_identity_fields_and_adds_in_order() {
         let mut vault = Vault::default();
-        let mut first = account("alice@home.example", "home", 0);
+        let mut first = account("alice@home.example", 0);
         first.added_at = "2025-01-01T00:00:00Z".into();
         first.last_used_at = Some("2025-02-01T00:00:00Z".into());
         assert!(vault.upsert(first));
 
-        let mut update = account("alice@home.example", "", 99);
+        let mut update = account("alice@home.example", 99);
         update.credential = json!({"token": {"access_token": "new"}});
         assert!(!vault.upsert(update));
-        assert_eq!(vault.accounts[0].display_label(), "home");
         assert_eq!(vault.accounts[0].added_at, "2025-01-01T00:00:00Z");
         assert_eq!(
             vault.accounts[0].last_used_at.as_deref(),
@@ -1018,7 +876,7 @@ mod tests {
         );
         assert_eq!(vault.accounts[0].credential["token"]["access_token"], "new");
 
-        assert!(vault.upsert(account("bob@work.example", "work", 0)));
+        assert!(vault.upsert(account("bob@work.example", 0)));
         assert_eq!(vault.accounts[1].order, 1);
     }
 
@@ -1037,7 +895,6 @@ mod tests {
         let bad = SavedAccount {
             email: "bad@work.example".into(),
             name: None,
-            label: "bad".into(),
             credential: json!({}),
             added_at: String::new(),
             last_used_at: None,

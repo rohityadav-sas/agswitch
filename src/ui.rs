@@ -8,7 +8,6 @@ pub enum Level {
     Ok,
     Warn,
     Err,
-    Info,
 }
 
 /// Leading glyph shared by status lines and `ag doctor`.
@@ -17,7 +16,6 @@ pub fn glyph(level: Level) -> String {
         Level::Ok => "✓".green().bold(),
         Level::Warn => "!".yellow().bold(),
         Level::Err => "✗".red().bold(),
-        Level::Info => "·".dimmed(),
     }
 }
 

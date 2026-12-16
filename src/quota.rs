@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::time::Duration;
 
-use crate::model::{Config, Credential, ModelInfo, QuotaData, models_from_api};
+use crate::model::{Config, Credential, QuotaData};
 use crate::util;
 use crate::util::{DaemonInfo, arch_name, os_name};
 
@@ -99,18 +99,6 @@ impl ApiClient {
         QuotaData::from_api(root).map_err(|e| QuotaError::Other(e.to_string()))
     }
 
-    pub fn models(
-        &self,
-        cred: &Credential,
-        project: Option<&str>,
-    ) -> Result<Vec<ModelInfo>, QuotaError> {
-        let value = self.call(
-            "fetchAvailableModels",
-            cred,
-            json!({"project": project.unwrap_or(DEFAULT_PROJECT)}),
-        )?;
-        Ok(models_from_api(&value))
-    }
 }
 
 pub struct LsClient {

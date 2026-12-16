@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Local, SecondsFormat, TimeZone, Utc};
+use chrono::{DateTime, SecondsFormat, TimeZone, Utc};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::fs::{self, File, OpenOptions};
@@ -36,7 +36,6 @@ pub trait Styled {
     fn yellow(&self) -> String;
     fn red(&self) -> String;
     fn blue(&self) -> String;
-    fn violet(&self) -> String;
 }
 
 impl<T: std::fmt::Display + ?Sized> Styled for T {
@@ -64,9 +63,6 @@ impl<T: std::fmt::Display + ?Sized> Styled for T {
         paint(&self.to_string(), "34")
     }
 
-    fn violet(&self) -> String {
-        paint(&self.to_string(), "35")
-    }
 }
 
 /// Width of a string after removing ANSI SGR sequences.
@@ -136,10 +132,6 @@ pub fn config_path() -> PathBuf {
 
 pub fn accounts_path() -> PathBuf {
     data_dir().join("accounts.json")
-}
-
-pub fn history_path() -> PathBuf {
-    data_dir().join("history.db")
 }
 
 pub fn lock_path() -> PathBuf {
@@ -230,15 +222,7 @@ pub fn parse_rfc3339(s: &str) -> Option<DateTime<Utc>> {
         .map(|d| d.with_timezone(&Utc))
 }
 
-pub fn local_time(dt: DateTime<Utc>) -> String {
-    dt.with_timezone(&Local)
-        .format("%a %d %b, %H:%M")
-        .to_string()
-}
 
-pub fn local_short(dt: DateTime<Utc>) -> String {
-    dt.with_timezone(&Local).format("%a %H:%M").to_string()
-}
 
 pub fn format_secs(secs: i64) -> String {
     if secs <= 0 {
@@ -274,12 +258,6 @@ pub fn relative_from_ts(ts: i64) -> String {
     relative_time(Utc.timestamp_opt(ts, 0).single().unwrap_or_else(Utc::now))
 }
 
-pub fn reset_parts(reset: &str) -> Option<(String, String)> {
-    let dt = parse_rfc3339(reset)?;
-    let rel = relative_time(dt);
-    let abs = local_time(dt);
-    Some((rel, abs))
-}
 
 pub fn pct(fraction: f64) -> u8 {
     (fraction.clamp(0.0, 1.0) * 100.0).round() as u8
@@ -313,11 +291,6 @@ pub fn pad_display(s: &str, width: usize) -> String {
     let s = truncate_display(s, width);
     let w = UnicodeWidthStr::width(s.as_str());
     format!("{s}{}", " ".repeat(width.saturating_sub(w)))
-}
-
-pub fn parse_human_duration(s: &str) -> Result<Duration> {
-    humantime::parse_duration(s)
-        .with_context(|| format!("invalid duration '{s}' (try 30s, 5m, 1h, 7d)"))
 }
 
 pub fn app_version() -> String {
