@@ -93,10 +93,7 @@ pub fn progress_line(message: &str, quiet: bool) {
             if stop_bg.load(Ordering::Relaxed) {
                 break;
             }
-            let current = msg_bg
-                .lock()
-                .map(|m| m.clone())
-                .unwrap_or_default();
+            let current = msg_bg.lock().map(|m| m.clone()).unwrap_or_default();
             draw_progress(&current, frame, started_at);
             frame = frame.wrapping_add(1);
         }

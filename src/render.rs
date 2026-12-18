@@ -203,17 +203,14 @@ fn compare_views(a: &AccountView, b: &AccountView, sort: SortBy, order: SortOrde
                 SortOrder::Desc => base.reverse(),
             }
         }
-        SortBy::Ready => {
-            let r_ord = match order {
-                SortOrder::Desc => readiness(a)
-                    .cmp(&readiness(b))
-                    .then_with(|| overall_score(b).cmp(&overall_score(a))),
-                SortOrder::Asc => readiness(b)
-                    .cmp(&readiness(a))
-                    .then_with(|| overall_score(a).cmp(&overall_score(b))),
-            };
-            r_ord
-        }
+        SortBy::Ready => match order {
+            SortOrder::Desc => readiness(a)
+                .cmp(&readiness(b))
+                .then_with(|| overall_score(b).cmp(&overall_score(a))),
+            SortOrder::Asc => readiness(b)
+                .cmp(&readiness(a))
+                .then_with(|| overall_score(a).cmp(&overall_score(b))),
+        },
         SortBy::Gemini => compare_group_rank(a, b, "Gemini", order),
         SortBy::Claude => compare_group_rank(a, b, "Claude/GPT", order),
     };
@@ -311,10 +308,9 @@ fn account_width(views: &[&AccountView], common: Option<&str>) -> usize {
 }
 
 fn has_five_bucket(views: &[&AccountView], group_name: &str) -> bool {
-    views.iter().any(|v| {
-        find_group(v, group_name)
-            .is_some_and(|g| g.weekly.is_some() && g.five.is_some())
-    })
+    views
+        .iter()
+        .any(|v| find_group(v, group_name).is_some_and(|g| g.weekly.is_some() && g.five.is_some()))
 }
 
 fn table_width(views: &[&AccountView]) -> usize {
@@ -322,7 +318,11 @@ fn table_width(views: &[&AccountView]) -> usize {
     let groups = if names.is_empty() {
         0
     } else if names.len() == 1 {
-        24 + if has_five_bucket(views, &names[0]) { 15 } else { 0 }
+        24 + if has_five_bucket(views, &names[0]) {
+            15
+        } else {
+            0
+        }
     } else {
         names.len() * (2 + TABLE_CELL) + names.len() - 1
     };
@@ -624,7 +624,12 @@ fn compact_cell(group: &GroupInfo<'_>, with_name: bool) -> String {
     cell
 }
 
-fn compact_lines(shown: &[&AccountView], show_header: bool, dim_limited: bool, spinner_frame: usize) -> Vec<String> {
+fn compact_lines(
+    shown: &[&AccountView],
+    show_header: bool,
+    dim_limited: bool,
+    spinner_frame: usize,
+) -> Vec<String> {
     let common = common_domain(shown);
     let ew = account_width(shown, common.as_deref());
     let names = visible_group_names(shown);
@@ -727,7 +732,12 @@ pub fn dashboard_lines(views: &[AccountView], options: ViewOptions) -> Vec<Strin
         lines.push(format!("  {}", "No saved accounts.".yellow()));
         lines.push(format!("  {}  {}", "Add one:".dimmed(), "ag add".bold()));
     } else if table_width(&visible) > terminal_width() {
-        lines.extend(compact_lines(&visible, visible.len() > 1, dim_limited, options.spinner_frame));
+        lines.extend(compact_lines(
+            &visible,
+            visible.len() > 1,
+            dim_limited,
+            options.spinner_frame,
+        ));
     } else {
         lines.extend(table_lines(&visible, dim_limited, options.spinner_frame));
     }
@@ -809,7 +819,10 @@ pub fn fit_live_frame(lines: Vec<String>, max_lines: usize) -> Vec<String> {
     let hidden = lines.len().saturating_sub(keep_top);
     let mut out = Vec::with_capacity(max_lines);
     out.extend_from_slice(&lines[..keep_top]);
-    out.push(format!("  {}", format!("… +{hidden} more accounts").dimmed()));
+    out.push(format!(
+        "  {}",
+        format!("… +{hidden} more accounts").dimmed()
+    ));
     out
 }
 
@@ -896,7 +909,7 @@ mod tests {
 
     #[test]
     fn common_domain_is_shown_once_in_the_header() {
-        let views = vec![
+        let views = [
             view(1, "alice@gmail.com", 0.5),
             view(2, "bob@gmail.com", 0.5),
             view(3, "carol@other.example", 0.5),
@@ -949,7 +962,7 @@ mod tests {
     #[test]
     fn refreshing_row_shows_optimistic_placeholder() {
         util::set_color_enabled(false);
-        let views = vec![
+        let views = [
             view(1, "cached@example.com", 0.8),
             AccountView {
                 number: 2,
@@ -1016,8 +1029,9 @@ mod tests {
         assert!(!text.contains("wk in"));
         assert!(!text.contains('↻'));
 
-        let wk_reset = (chrono::Utc::now() + chrono::Duration::days(3) + chrono::Duration::hours(23))
-            .to_rfc3339();
+        let wk_reset =
+            (chrono::Utc::now() + chrono::Duration::days(3) + chrono::Duration::hours(23))
+                .to_rfc3339();
         let five_reset = (chrono::Utc::now() + chrono::Duration::minutes(13)).to_rfc3339();
         let pro_partial = AccountView {
             number: 2,
@@ -1046,7 +1060,7 @@ mod tests {
             }),
             ..AccountView::default()
         };
-        let pro_views = vec![pro_partial];
+        let pro_views = [pro_partial];
         let pro_visible: Vec<&AccountView> = pro_views.iter().collect();
         let pro_text = table_lines(&pro_visible, false, 0).join("\n");
         assert!(pro_text.contains("WEEKLY"));
@@ -1061,7 +1075,7 @@ mod tests {
         let mut v1 = view(1, "alice@gmail.com", 0.8);
         v1.error = Some("stale".into());
         let v2 = view(2, "bob@gmail.com", 0.9);
-        let views = vec![v1, v2];
+        let views = [v1, v2];
         let visible: Vec<&AccountView> = views.iter().collect();
         let lines = table_lines(&visible, false, 0);
         let hdr_col = util::visible_width(&lines[0][..lines[0].find("WEEKLY").unwrap()]);

@@ -679,11 +679,7 @@ where
 }
 
 /// Pick the next account email in order (wrapping around from last to first).
-pub fn next_account_email(
-    views: &[AccountView],
-    sort: SortBy,
-    order: SortOrder,
-) -> Result<String> {
+pub fn next_account_email(views: &[AccountView], sort: SortBy, order: SortOrder) -> Result<String> {
     if views.is_empty() {
         bail!("no saved accounts; run `ag add` first");
     }
@@ -787,9 +783,7 @@ pub fn switch_to(
     match auth::ensure_fresh(&mut target, config) {
         RefreshOutcome::StillValid | RefreshOutcome::Refreshed(_) => {}
         RefreshOutcome::ReauthRequired(msg) => {
-            bail!(
-                "{target_email} needs to sign in again ({msg}). Run `ag add` to refresh it."
-            )
+            bail!("{target_email} needs to sign in again ({msg}). Run `ag add` to refresh it.")
         }
         RefreshOutcome::Error(msg) => {
             bail!("could not refresh {target_email}: {msg}");

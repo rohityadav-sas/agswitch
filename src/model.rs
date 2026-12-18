@@ -182,7 +182,6 @@ impl SavedAccount {
     pub fn set_credential(&mut self, cred: &Credential) {
         self.credential = cred.value.clone();
     }
-
 }
 
 impl Vault {
@@ -553,7 +552,6 @@ pub struct AccountView {
 }
 
 impl AccountView {
-
     pub fn token_status(&self) -> (String, TokenLevel) {
         if self.reauth_required {
             return ("sign-in required".into(), TokenLevel::Bad);
@@ -653,7 +651,6 @@ impl QuotaData {
         }
         Ok(Self { groups: out })
     }
-
 }
 
 pub fn bucket_name(id: &str, window: Option<&str>) -> String {
@@ -776,7 +773,6 @@ pub fn ls_tier_name(value: &Value) -> Option<String> {
                 .map(str::to_string)
         })
 }
-
 
 #[cfg(test)]
 mod tests {

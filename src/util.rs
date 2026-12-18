@@ -62,7 +62,6 @@ impl<T: std::fmt::Display + ?Sized> Styled for T {
     fn blue(&self) -> String {
         paint(&self.to_string(), "34")
     }
-
 }
 
 /// Width of a string after removing ANSI SGR sequences.
@@ -222,8 +221,6 @@ pub fn parse_rfc3339(s: &str) -> Option<DateTime<Utc>> {
         .map(|d| d.with_timezone(&Utc))
 }
 
-
-
 pub fn format_secs(secs: i64) -> String {
     if secs <= 0 {
         return "now".into();
@@ -257,7 +254,6 @@ pub fn relative_time(dt: DateTime<Utc>) -> String {
 pub fn relative_from_ts(ts: i64) -> String {
     relative_time(Utc.timestamp_opt(ts, 0).single().unwrap_or_else(Utc::now))
 }
-
 
 pub fn pct(fraction: f64) -> u8 {
     (fraction.clamp(0.0, 1.0) * 100.0).round() as u8

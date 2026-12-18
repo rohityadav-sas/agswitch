@@ -155,7 +155,9 @@ fn resolve_order(sort: SortBy, asc: bool, desc: bool) -> SortOrder {
 fn run(mut cli: Cli) -> Result<()> {
     if let Some(command) = cli.command.take() {
         return match command {
-            Command::Next { sort, asc, desc } => cmd_next(sort, resolve_order(sort, asc, desc), &cli),
+            Command::Next { sort, asc, desc } => {
+                cmd_next(sort, resolve_order(sort, asc, desc), &cli)
+            }
             Command::Add { many, via_cli } => cmd_add(many, via_cli, &cli),
             Command::Remove { account, yes } => cmd_remove(&account, yes, &cli),
             Command::Update { check, force } => cmd_update(check, force, &cli),

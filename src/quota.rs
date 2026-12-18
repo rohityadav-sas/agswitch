@@ -98,7 +98,6 @@ impl ApiClient {
         let root = value.get("response").unwrap_or(&value);
         QuotaData::from_api(root).map_err(|e| QuotaError::Other(e.to_string()))
     }
-
 }
 
 pub struct LsClient {
