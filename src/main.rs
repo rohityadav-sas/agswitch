@@ -433,12 +433,8 @@ fn print_json(value: &impl serde::Serialize) -> Result<()> {
 }
 
 fn progress_fn(json: bool) -> impl Fn(&str) {
-    let enabled = !json && io::stdout().is_terminal();
     move |msg: &str| {
-        if enabled {
-            print!("\r\x1b[K  {}", msg.dimmed());
-            let _ = io::stdout().flush();
-        }
+        ui::progress_line(msg, json);
     }
 }
 

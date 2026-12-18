@@ -629,14 +629,14 @@ impl QuotaData {
                     .and_then(Value::as_str)
                     .map(str::to_string)
                     .unwrap_or_else(|| bucket_name(&id, window.as_deref()));
-                let remaining = b
-                    .get("remainingFraction")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(1.0);
                 let reset_time = b
                     .get("resetTime")
                     .and_then(Value::as_str)
                     .map(str::to_string);
+                let remaining = b
+                    .get("remainingFraction")
+                    .and_then(Value::as_f64)
+                    .unwrap_or_else(|| if reset_time.is_some() { 0.0 } else { 1.0 });
                 buckets.push(QuotaBucket {
                     id,
                     name,

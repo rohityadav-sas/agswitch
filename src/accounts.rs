@@ -530,13 +530,16 @@ where
         && let Some(reported) = ls_email(&status)
         && reported.eq_ignore_ascii_case(active_email)
     {
+        let cloud_got_quota = results.iter().any(|(email, fetch)| {
+            email.eq_ignore_ascii_case(active_email) && fetch.quota.is_some()
+        });
         let quota_is_stale = force
             || snapshot_state
                 .get_cache(active_email)
                 .and_then(|c| c.fetched_at)
                 .map(|ts| now - ts >= ttl)
                 .unwrap_or(true);
-        let quota = if quota_is_stale {
+        let quota = if !cloud_got_quota && quota_is_stale {
             ls.quota().ok()
         } else {
             None

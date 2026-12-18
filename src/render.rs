@@ -764,8 +764,9 @@ pub fn print_switch(outcome: &SwitchOutcome) {
     ui::status(
         ui::Level::Ok,
         format!(
-            "{}  {}",
+            "{} {} {}",
             outcome.email.bold(),
+            "·".dimmed(),
             format!("{:.1}s", outcome.duration_ms as f64 / 1000.0).dimmed()
         ),
     );
