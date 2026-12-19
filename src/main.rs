@@ -26,7 +26,7 @@ use util::Styled;
     long_about = None,
     subcommand_precedence_over_arg = true,
     override_usage = "ag [OPTIONS] [ACCOUNT]\n       ag <COMMAND>",
-    after_help = "Examples:\n  ag                    list accounts (auto-refreshes after 1m)\n  ag -r                 force refresh all quotas\n  ag -s quota           sort by highest available quota\n  ag -s quota --asc     sort by lowest available quota\n  ag 1                  switch to account 1\n  ag rohit              switch by email prefix\n  ag rohit@gmail.com    switch by email\n  ag next               switch to the next account in order\n  ag add                add a Google account\n  ag add -m             add multiple accounts (q to finish)\n  ag remove 2           remove account 2 (alias: rm)\n  ag update             update ag to the latest release"
+    after_help = "Examples:\n  ag                    list accounts (auto-refreshes after 1m)\n  ag -r                 force refresh all quotas\n  ag -s                 sort by highest available quota\n  ag -s --asc           sort by lowest available quota\n  ag 1                  switch to account 1\n  ag rohit              switch by email prefix\n  ag rohit@gmail.com    switch by email\n  ag next               switch to the next account in order\n  ag add                add a Google account\n  ag add -m             add multiple accounts (q to finish)\n  ag remove 2           remove account 2 (alias: rm)\n  ag update             update ag to the latest release"
 )]
 struct Cli {
     /// Account to switch to: number, email, or unique email prefix
@@ -40,8 +40,15 @@ struct Cli {
     #[arg(short = 'r', long = "refresh")]
     refresh: bool,
 
-    /// Sort order for listing
-    #[arg(short = 's', long = "sort", value_enum, value_name = "BY")]
+    /// Sort order for listing (defaults to quota descending)
+    #[arg(
+        short = 's',
+        long = "sort",
+        value_enum,
+        value_name = "BY",
+        num_args = 0..=1,
+        default_missing_value = "quota"
+    )]
     sort: Option<SortBy>,
 
     /// Sort ascending
@@ -57,8 +64,15 @@ struct Cli {
 enum Command {
     /// Switch to the next account in order
     Next {
-        /// Order to cycle accounts in
-        #[arg(short = 's', long = "sort", value_enum, value_name = "BY")]
+        /// Order to cycle accounts in (defaults to quota descending)
+        #[arg(
+            short = 's',
+            long = "sort",
+            value_enum,
+            value_name = "BY",
+            num_args = 0..=1,
+            default_missing_value = "quota"
+        )]
         sort: Option<SortBy>,
         /// Sort ascending
         #[arg(long = "asc", conflicts_with = "desc")]
@@ -349,12 +363,39 @@ mod tests {
             SortOrder::Asc
         );
 
+        let cli = Cli::try_parse_from(["ag", "-s"]).unwrap();
+        assert_eq!(cli.sort, Some(SortBy::Quota));
+        assert_eq!(
+            resolve_order(cli.sort.unwrap(), cli.asc, cli.desc),
+            SortOrder::Desc
+        );
+
+        let cli = Cli::try_parse_from(["ag", "-s", "--asc"]).unwrap();
+        assert_eq!(cli.sort, Some(SortBy::Quota));
+        assert_eq!(
+            resolve_order(cli.sort.unwrap(), cli.asc, cli.desc),
+            SortOrder::Asc
+        );
+
+        let cli = Cli::try_parse_from(["ag", "-s", "-r"]).unwrap();
+        assert_eq!(cli.sort, Some(SortBy::Quota));
+        assert!(cli.refresh);
+
         let cli = Cli::try_parse_from(["ag", "--sort", "quota"]).unwrap();
         assert_eq!(cli.sort, Some(SortBy::Quota));
         assert_eq!(
             resolve_order(cli.sort.unwrap(), cli.asc, cli.desc),
             SortOrder::Desc
         );
+
+        let cli = Cli::try_parse_from(["ag", "next", "-s"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Next {
+                sort: Some(SortBy::Quota),
+                ..
+            })
+        ));
 
         let cli = Cli::try_parse_from(["ag", "rohit"]).unwrap();
         assert_eq!(cli.account.as_deref(), Some("rohit"));

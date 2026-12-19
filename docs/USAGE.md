@@ -57,15 +57,14 @@ Numbers stay tied to the saved account list, shown in the `#` column.
 ## Sorting and next
 
 ```bash
-ag -s quota         # highest available quota first (default)
-ag -s quota --asc   # lowest available quota first
-ag -s quota --desc  # highest available quota first
+ag -s               # highest available quota first (default)
+ag -s --asc         # lowest available quota first
+ag -s --desc        # highest available quota first
 ag --desc           # reverse saved-account order
 ag next -s quota    # switch to the next account in quota order
 ```
 
-`-s` / `--sort` accepts `quota`, which sorts by highest available quota by
-default. Accounts without quota data always sort last, regardless of direction.
+`-s` / `--sort` defaults to `quota` (highest available quota first). Accounts without quota data always sort last, regardless of direction.
 `--asc` and `--desc` override the sort direction.
 
 `ag next` switches to the account after the active one in the selected order,
@@ -167,9 +166,9 @@ writable.
 | Flag / command | Meaning |
 | --- | --- |
 | `-r`, `--refresh` | Force quota refresh instead of using cache up to 1 minute old |
-| `-s`, `--sort quota` | Sort by remaining quota (highest first by default) |
+| `-s`, `--sort [quota]` | Sort by remaining quota (highest first by default) |
 | `--asc` / `--desc` | Override the default sort direction |
-| `next [-s quota] [--asc\|--desc]` | Switch to the next account in order |
+| `next [-s [quota]] [--asc\|--desc]` | Switch to the next account in order |
 | `add [-m]` | Add one account, or several in a row |
 | `remove <ACCOUNT> [-y]` | Remove a saved account (alias `rm`) |
 | `update` | Install the latest release |

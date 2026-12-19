@@ -1,7 +1,6 @@
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
-use std::collections::VecDeque;
-use std::sync::{Mutex, mpsc};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use crate::auth::{self, RefreshOutcome};
@@ -485,7 +484,7 @@ where
     let mut results: Vec<(String, AccountFetch)> = Vec::with_capacity(jobs.len());
 
     let mut active_job: Option<Job> = None;
-    let mut other_jobs: VecDeque<Job> = VecDeque::with_capacity(jobs.len());
+    let mut other_jobs: Vec<Job> = Vec::with_capacity(jobs.len());
     for job in jobs {
         if active_job.is_none()
             && snapshot_active_email
@@ -494,18 +493,33 @@ where
         {
             active_job = Some(job);
         } else {
-            other_jobs.push_back(job);
+            other_jobs.push(job);
         }
     }
 
-    let has_active = active_job.is_some();
-    let worker_count = other_jobs.len().min(6);
-    let queue = Mutex::new(other_jobs);
+    let active_api = if active_job.is_some() {
+        Some(ApiClient::new(&config)?)
+    } else {
+        None
+    };
 
     std::thread::scope(|scope| {
         let (tx, rx) = mpsc::channel::<(String, AccountFetch)>();
 
-        if let Some(job) = active_job {
+        if let (Some(job), Some(active_api)) = (active_job, active_api) {
+            let cfg = config.clone();
+            let tx = tx.clone();
+            scope.spawn(move || {
+                let email = job.email.clone();
+                let fetch = refresh_one(job, &cfg, &active_api);
+                let _ = tx.send((email, fetch));
+            });
+            if !other_jobs.is_empty() {
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        }
+
+        for job in other_jobs {
             let cfg = config.clone();
             let api = api.clone();
             let tx = tx.clone();
@@ -513,25 +527,6 @@ where
                 let email = job.email.clone();
                 let fetch = refresh_one(job, &cfg, &api);
                 let _ = tx.send((email, fetch));
-            });
-        }
-
-        for _ in 0..worker_count {
-            let cfg = config.clone();
-            let api = api.clone();
-            let tx = tx.clone();
-            let queue = &queue;
-            scope.spawn(move || {
-                if has_active {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                loop {
-                    let next = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
-                    let Some(job) = next else { break };
-                    let email = job.email.clone();
-                    let fetch = refresh_one(job, &cfg, &api);
-                    let _ = tx.send((email, fetch));
-                }
             });
         }
         drop(tx);
