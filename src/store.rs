@@ -25,6 +25,7 @@ const INDEX_VERSION: u32 = 2;
 /// Uses the exact same attributes (`service`, `username`), default collection,
 /// and `keyring:{user}@{service}` label as `keyring = "4"` so existing entries
 /// remain 100% readable and writable without migration.
+#[cfg(unix)]
 mod secret_store {
     use anyhow::{Context, Result, anyhow, bail};
     use std::ffi::{CStr, CString, c_char, c_int, c_void};
@@ -304,6 +305,131 @@ mod secret_store {
             let stderr = String::from_utf8_lossy(&output.stderr);
             if !stderr.trim().is_empty() {
                 bail!("secret-tool clear failed: {}", stderr.trim());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+mod secret_store {
+    use anyhow::{Result, bail};
+    use std::ffi::c_void;
+    use std::ptr;
+
+    const CRED_TYPE_GENERIC: u32 = 1;
+    const CRED_PERSIST_LOCAL_MACHINE: u32 = 2;
+    const ERROR_NOT_FOUND: i32 = 1168;
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct CredentialW {
+        flags: u32,
+        cred_type: u32,
+        target_name: *mut u16,
+        comment: *mut u16,
+        last_written: [u32; 2],
+        credential_blob_size: u32,
+        credential_blob: *mut u8,
+        persist: u32,
+        attribute_count: u32,
+        attributes: *mut c_void,
+        target_alias: *mut u16,
+        user_name: *mut u16,
+    }
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn CredReadW(
+            target_name: *const u16,
+            cred_type: u32,
+            flags: u32,
+            credential: *mut *mut CredentialW,
+        ) -> i32;
+        fn CredWriteW(credential: *const CredentialW, flags: u32) -> i32;
+        fn CredDeleteW(target_name: *const u16, cred_type: u32, flags: u32) -> i32;
+        fn CredFree(buffer: *mut c_void);
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn target_name(service: &str, user: &str) -> Vec<u16> {
+        // Matches `keyring = "4"`'s Windows Credential Manager target format.
+        to_wide(&format!("{user}.{service}"))
+    }
+
+    pub fn get(service: &str, user: &str) -> Result<Option<String>> {
+        let target = target_name(service, user);
+        let mut cred_ptr: *mut CredentialW = ptr::null_mut();
+        let ok = unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut cred_ptr) };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_NOT_FOUND) {
+                return Ok(None);
+            }
+            bail!("Windows Credential Manager read failed: {err}");
+        }
+        let text = unsafe {
+            let cred = &*cred_ptr;
+            let bytes = if cred.credential_blob.is_null() || cred.credential_blob_size == 0 {
+                &[][..]
+            } else {
+                std::slice::from_raw_parts(cred.credential_blob, cred.credential_blob_size as usize)
+            };
+            // Decode UTF-16LE entries written by `keyring = "4"` as well as UTF-8.
+            let decoded = if bytes.len() >= 2 && bytes.len().is_multiple_of(2) && bytes[1] == 0 {
+                let units: Vec<u16> = bytes
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .collect();
+                String::from_utf16_lossy(&units)
+            } else {
+                String::from_utf8_lossy(bytes).into_owned()
+            };
+            CredFree(cred_ptr.cast());
+            decoded
+        };
+        Ok(Some(text))
+    }
+
+    pub fn set(service: &str, user: &str, password: &str) -> Result<()> {
+        let mut target = target_name(service, user);
+        let mut user_wide = to_wide(user);
+        let mut blob = password.as_bytes().to_vec();
+        let cred = CredentialW {
+            flags: 0,
+            cred_type: CRED_TYPE_GENERIC,
+            target_name: target.as_mut_ptr(),
+            comment: ptr::null_mut(),
+            last_written: [0, 0],
+            credential_blob_size: u32::try_from(blob.len())
+                .map_err(|_| anyhow::anyhow!("credential exceeds Windows size limit"))?,
+            credential_blob: blob.as_mut_ptr(),
+            persist: CRED_PERSIST_LOCAL_MACHINE,
+            attribute_count: 0,
+            attributes: ptr::null_mut(),
+            target_alias: ptr::null_mut(),
+            user_name: user_wide.as_mut_ptr(),
+        };
+        let ok = unsafe { CredWriteW(&cred, 0) };
+        if ok == 0 {
+            bail!(
+                "Windows Credential Manager write failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        Ok(())
+    }
+
+    pub fn delete(service: &str, user: &str) -> Result<()> {
+        let target = target_name(service, user);
+        let ok = unsafe { CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0) };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(ERROR_NOT_FOUND) {
+                bail!("Windows Credential Manager delete failed: {err}");
             }
         }
         Ok(())

@@ -100,6 +100,7 @@ fn write_storage(path: &Path, value: &Value) -> Result<()> {
     file.write_all(&data)?;
     file.write_all(b"\n")?;
     file.sync_all()?;
+    drop(file);
     if let Ok(meta) = fs::metadata(path) {
         let _ = fs::set_permissions(&tmp, meta.permissions());
     }

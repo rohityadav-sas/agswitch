@@ -9,11 +9,9 @@
 //! Secrets never appear on a command line: libcurl takes them in-process and
 //! the `curl` fallback reads its whole config from stdin.
 use anyhow::{Context, Result, bail};
-use std::ffi::{CStr, CString, c_char, c_int, c_long, c_void};
 use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 pub struct Response {
@@ -32,13 +30,14 @@ pub fn request(
     if url.starts_with("http://") {
         return local(method, url, headers, body, timeout_s);
     }
-    if let Some(lib) = lib() {
+    #[cfg(unix)]
+    if let Some(lib) = libcurl::lib() {
         let head = method == "HEAD";
-        let mut sink = Sink::Mem(Vec::new());
-        let (status, location) = lib_perform(
+        let mut sink = libcurl::Sink::Mem(Vec::new());
+        let (status, location) = libcurl::perform(
             lib, url, headers, body, timeout_s, head, !head, false, &mut sink,
         )?;
-        let Sink::Mem(bytes) = sink else {
+        let libcurl::Sink::Mem(bytes) = sink else {
             unreachable!()
         };
         return Ok(Response {
@@ -56,14 +55,15 @@ pub fn download(
     headers: &[(&str, &str)],
     timeout_s: u64,
 ) -> Result<()> {
-    if let Some(lib) = lib() {
+    #[cfg(unix)]
+    if let Some(lib) = libcurl::lib() {
         let file =
             std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
-        let mut sink = Sink::File(file);
-        lib_perform(
+        let mut sink = libcurl::Sink::File(file);
+        libcurl::perform(
             lib, url, headers, None, timeout_s, false, true, true, &mut sink,
         )?;
-        if let Sink::File(f) = &mut sink {
+        if let libcurl::Sink::File(f) = &mut sink {
             f.flush()?;
         }
         return Ok(());
@@ -73,206 +73,219 @@ pub fn download(
 
 // ---------------------------------------------------------------- libcurl --
 
-type Setopt = unsafe extern "C" fn(*mut c_void, c_int, ...) -> c_int;
-type Getinfo = unsafe extern "C" fn(*mut c_void, c_int, ...) -> c_int;
-type GlobalInitFn = unsafe extern "C" fn(c_long) -> c_int;
-type InitFn = unsafe extern "C" fn() -> *mut c_void;
-type HandleFn = unsafe extern "C" fn(*mut c_void);
-type PerformFn = unsafe extern "C" fn(*mut c_void) -> c_int;
-type SlistAppendFn = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void;
-type StrerrorFn = unsafe extern "C" fn(c_int) -> *const c_char;
+#[cfg(unix)]
+mod libcurl {
+    use anyhow::{Context, Result, bail};
+    use std::ffi::{CStr, CString, c_char, c_int, c_long, c_void};
+    use std::io::Write;
+    use std::sync::{Mutex, OnceLock};
 
-struct Lib {
-    init: InitFn,
-    cleanup: HandleFn,
-    reset: HandleFn,
-    perform: PerformFn,
-    setopt: Setopt,
-    getinfo: Getinfo,
-    slist_append: SlistAppendFn,
-    slist_free_all: HandleFn,
-    strerror: StrerrorFn,
-}
+    type Setopt = unsafe extern "C" fn(*mut c_void, c_int, ...) -> c_int;
+    type Getinfo = unsafe extern "C" fn(*mut c_void, c_int, ...) -> c_int;
+    type GlobalInitFn = unsafe extern "C" fn(c_long) -> c_int;
+    type InitFn = unsafe extern "C" fn() -> *mut c_void;
+    type HandleFn = unsafe extern "C" fn(*mut c_void);
+    type PerformFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type SlistAppendFn = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void;
+    type StrerrorFn = unsafe extern "C" fn(c_int) -> *const c_char;
 
-// Stable libcurl ABI constants (curl/curl.h).
-const OPT_WRITEDATA: c_int = 10001;
-const OPT_URL: c_int = 10002;
-const OPT_POSTFIELDS: c_int = 10015;
-const OPT_HTTPHEADER: c_int = 10023;
-const OPT_WRITEFUNCTION: c_int = 20011;
-const OPT_TIMEOUT: c_int = 13;
-const OPT_NOBODY: c_int = 44;
-const OPT_FAILONERROR: c_int = 45;
-const OPT_FOLLOWLOCATION: c_int = 52;
-const OPT_POSTFIELDSIZE: c_int = 60;
-const OPT_MAXREDIRS: c_int = 68;
-const OPT_CONNECTTIMEOUT: c_int = 78;
-const OPT_NOSIGNAL: c_int = 99;
-const INFO_RESPONSE_CODE: c_int = 0x20_0002;
-const INFO_REDIRECT_URL: c_int = 0x10_001F;
-
-fn lib() -> Option<&'static Lib> {
-    static LIB: OnceLock<Option<Lib>> = OnceLock::new();
-    LIB.get_or_init(|| {
-        [c"libcurl.so.4", c"libcurl-gnutls.so.4"]
-            .into_iter()
-            .find_map(load_from)
-    })
-    .as_ref()
-}
-
-fn load_from(name: &CStr) -> Option<Lib> {
-    let h = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
-    if h.is_null() {
-        return None;
+    pub struct Lib {
+        init: InitFn,
+        cleanup: HandleFn,
+        reset: HandleFn,
+        perform: PerformFn,
+        setopt: Setopt,
+        getinfo: Getinfo,
+        slist_append: SlistAppendFn,
+        slist_free_all: HandleFn,
+        strerror: StrerrorFn,
     }
-    let lib = bind(h);
-    if lib.is_none() {
-        // Never leave a half-usable libcurl mapped next to the next candidate.
-        unsafe { libc::dlclose(h) };
+
+    // Stable libcurl ABI constants (curl/curl.h).
+    const OPT_WRITEDATA: c_int = 10001;
+    const OPT_URL: c_int = 10002;
+    const OPT_POSTFIELDS: c_int = 10015;
+    const OPT_HTTPHEADER: c_int = 10023;
+    const OPT_WRITEFUNCTION: c_int = 20011;
+    const OPT_TIMEOUT: c_int = 13;
+    const OPT_NOBODY: c_int = 44;
+    const OPT_FAILONERROR: c_int = 45;
+    const OPT_FOLLOWLOCATION: c_int = 52;
+    const OPT_POSTFIELDSIZE: c_int = 60;
+    const OPT_MAXREDIRS: c_int = 68;
+    const OPT_CONNECTTIMEOUT: c_int = 78;
+    const OPT_NOSIGNAL: c_int = 99;
+    const INFO_RESPONSE_CODE: c_int = 0x20_0002;
+    const INFO_REDIRECT_URL: c_int = 0x10_001F;
+
+    pub fn lib() -> Option<&'static Lib> {
+        static LIB: OnceLock<Option<Lib>> = OnceLock::new();
+        LIB.get_or_init(|| {
+            [c"libcurl.so.4", c"libcurl-gnutls.so.4"]
+                .into_iter()
+                .find_map(load_from)
+        })
+        .as_ref()
     }
-    lib
-}
 
-fn bind(h: *mut c_void) -> Option<Lib> {
-    macro_rules! sym {
-        ($n:literal, $t:ty) => {{
-            let p = unsafe { libc::dlsym(h, concat!($n, "\0").as_ptr().cast()) };
-            if p.is_null() {
-                return None;
-            }
-            unsafe { std::mem::transmute::<*mut c_void, $t>(p) }
-        }};
-    }
-    let global_init = sym!("curl_global_init", GlobalInitFn);
-    let lib = Lib {
-        init: sym!("curl_easy_init", InitFn),
-        cleanup: sym!("curl_easy_cleanup", HandleFn),
-        reset: sym!("curl_easy_reset", HandleFn),
-        perform: sym!("curl_easy_perform", PerformFn),
-        setopt: sym!("curl_easy_setopt", Setopt),
-        getinfo: sym!("curl_easy_getinfo", Getinfo),
-        slist_append: sym!("curl_slist_append", SlistAppendFn),
-        slist_free_all: sym!("curl_slist_free_all", HandleFn),
-        strerror: sym!("curl_easy_strerror", StrerrorFn),
-    };
-    // CURL_GLOBAL_DEFAULT; must run once, before any other thread uses curl.
-    (unsafe { global_init(3) } == 0).then_some(lib)
-}
-
-enum Sink {
-    Mem(Vec<u8>),
-    File(std::fs::File),
-}
-
-extern "C" fn write_cb(ptr: *const c_char, size: usize, nmemb: usize, user: *mut c_void) -> usize {
-    let n = size * nmemb;
-    let data = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), n) };
-    match unsafe { &mut *user.cast::<Sink>() } {
-        Sink::Mem(v) => {
-            v.extend_from_slice(data);
-            n
-        }
-        Sink::File(f) => {
-            if f.write_all(data).is_ok() {
-                n
-            } else {
-                0
-            }
-        }
-    }
-}
-
-/// Idle easy handles. A handle keeps its connection alive between requests, so
-/// the per-account refresh threads reuse each other's TLS sessions.
-struct Handle(*mut c_void);
-unsafe impl Send for Handle {}
-
-fn pool() -> &'static Mutex<Vec<Handle>> {
-    static POOL: OnceLock<Mutex<Vec<Handle>>> = OnceLock::new();
-    POOL.get_or_init(|| Mutex::new(Vec::new()))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn lib_perform(
-    lib: &Lib,
-    url: &str,
-    headers: &[(&str, &str)],
-    body: Option<&str>,
-    timeout_s: u64,
-    nobody: bool,
-    follow: bool,
-    fail_on_error: bool,
-    sink: &mut Sink,
-) -> Result<(u16, Option<String>)> {
-    let c_url = CString::new(url).context("invalid URL")?;
-    let c_headers = headers
-        .iter()
-        .map(|(k, v)| CString::new(format!("{k}: {v}")))
-        .collect::<Result<Vec<_>, _>>()
-        .context("invalid header")?;
-    let timeout = timeout_s.max(1) as c_long;
-    unsafe {
-        let pooled = pool().lock().ok().and_then(|mut p| p.pop());
-        let h = match pooled {
-            Some(Handle(h)) => h,
-            None => (lib.init)(),
-        };
+    pub fn load_from(name: &CStr) -> Option<Lib> {
+        let h = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
         if h.is_null() {
-            bail!("libcurl could not create a request handle");
+            return None;
         }
-        let mut list = std::ptr::null_mut();
-        for c in &c_headers {
-            list = (lib.slist_append)(list, c.as_ptr());
+        let lib = bind(h);
+        if lib.is_none() {
+            // Never leave a half-usable libcurl mapped next to the next candidate.
+            unsafe { libc::dlclose(h) };
         }
-        let mut rc = 0;
-        rc |= (lib.setopt)(h, OPT_NOSIGNAL, 1 as c_long);
-        rc |= (lib.setopt)(h, OPT_URL, c_url.as_ptr());
-        rc |= (lib.setopt)(h, OPT_TIMEOUT, timeout);
-        rc |= (lib.setopt)(h, OPT_CONNECTTIMEOUT, timeout.min(15));
-        rc |= (lib.setopt)(h, OPT_HTTPHEADER, list);
-        rc |= (lib.setopt)(h, OPT_WRITEFUNCTION, write_cb as *const c_void);
-        rc |= (lib.setopt)(h, OPT_WRITEDATA, sink as *mut Sink as *mut c_void);
-        if nobody {
-            rc |= (lib.setopt)(h, OPT_NOBODY, 1 as c_long);
+        lib
+    }
+
+    fn bind(h: *mut c_void) -> Option<Lib> {
+        macro_rules! sym {
+            ($n:literal, $t:ty) => {{
+                let p = unsafe { libc::dlsym(h, concat!($n, "\0").as_ptr().cast()) };
+                if p.is_null() {
+                    return None;
+                }
+                unsafe { std::mem::transmute::<*mut c_void, $t>(p) }
+            }};
         }
-        if follow {
-            rc |= (lib.setopt)(h, OPT_FOLLOWLOCATION, 1 as c_long);
-            rc |= (lib.setopt)(h, OPT_MAXREDIRS, 10 as c_long);
+        let global_init = sym!("curl_global_init", GlobalInitFn);
+        let lib = Lib {
+            init: sym!("curl_easy_init", InitFn),
+            cleanup: sym!("curl_easy_cleanup", HandleFn),
+            reset: sym!("curl_easy_reset", HandleFn),
+            perform: sym!("curl_easy_perform", PerformFn),
+            setopt: sym!("curl_easy_setopt", Setopt),
+            getinfo: sym!("curl_easy_getinfo", Getinfo),
+            slist_append: sym!("curl_slist_append", SlistAppendFn),
+            slist_free_all: sym!("curl_slist_free_all", HandleFn),
+            strerror: sym!("curl_easy_strerror", StrerrorFn),
+        };
+        // CURL_GLOBAL_DEFAULT; must run once, before any other thread uses curl.
+        (unsafe { global_init(3) } == 0).then_some(lib)
+    }
+
+    pub enum Sink {
+        Mem(Vec<u8>),
+        File(std::fs::File),
+    }
+
+    extern "C" fn write_cb(
+        ptr: *const c_char,
+        size: usize,
+        nmemb: usize,
+        user: *mut c_void,
+    ) -> usize {
+        let n = size * nmemb;
+        let data = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), n) };
+        match unsafe { &mut *user.cast::<Sink>() } {
+            Sink::Mem(v) => {
+                v.extend_from_slice(data);
+                n
+            }
+            Sink::File(f) => {
+                if f.write_all(data).is_ok() {
+                    n
+                } else {
+                    0
+                }
+            }
         }
-        if fail_on_error {
-            rc |= (lib.setopt)(h, OPT_FAILONERROR, 1 as c_long);
-        }
-        if let Some(b) = body {
-            rc |= (lib.setopt)(h, OPT_POSTFIELDSIZE, b.len() as c_long);
-            rc |= (lib.setopt)(h, OPT_POSTFIELDS, b.as_ptr().cast::<c_void>());
-        }
-        let perform_rc = if rc == 0 { (lib.perform)(h) } else { -1 };
-        if perform_rc != 0 {
-            let msg = if rc != 0 {
-                "this libcurl rejected a request option".to_string()
-            } else {
-                CStr::from_ptr((lib.strerror)(perform_rc))
-                    .to_string_lossy()
-                    .into_owned()
+    }
+
+    /// Idle easy handles. A handle keeps its connection alive between requests, so
+    /// the per-account refresh threads reuse each other's TLS sessions.
+    struct Handle(*mut c_void);
+    unsafe impl Send for Handle {}
+
+    fn pool() -> &'static Mutex<Vec<Handle>> {
+        static POOL: OnceLock<Mutex<Vec<Handle>>> = OnceLock::new();
+        POOL.get_or_init(|| Mutex::new(Vec::new()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn perform(
+        lib: &Lib,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Option<&str>,
+        timeout_s: u64,
+        nobody: bool,
+        follow: bool,
+        fail_on_error: bool,
+        sink: &mut Sink,
+    ) -> Result<(u16, Option<String>)> {
+        let c_url = CString::new(url).context("invalid URL")?;
+        let c_headers = headers
+            .iter()
+            .map(|(k, v)| CString::new(format!("{k}: {v}")))
+            .collect::<Result<Vec<_>, _>>()
+            .context("invalid header")?;
+        let timeout = timeout_s.max(1) as c_long;
+        unsafe {
+            let pooled = pool().lock().ok().and_then(|mut p| p.pop());
+            let h = match pooled {
+                Some(Handle(h)) => h,
+                None => (lib.init)(),
             };
-            (lib.cleanup)(h);
+            if h.is_null() {
+                bail!("libcurl could not create a request handle");
+            }
+            let mut list = std::ptr::null_mut();
+            for c in &c_headers {
+                list = (lib.slist_append)(list, c.as_ptr());
+            }
+            let mut rc = 0;
+            rc |= (lib.setopt)(h, OPT_NOSIGNAL, 1 as c_long);
+            rc |= (lib.setopt)(h, OPT_URL, c_url.as_ptr());
+            rc |= (lib.setopt)(h, OPT_TIMEOUT, timeout);
+            rc |= (lib.setopt)(h, OPT_CONNECTTIMEOUT, timeout.min(15));
+            rc |= (lib.setopt)(h, OPT_HTTPHEADER, list);
+            rc |= (lib.setopt)(h, OPT_WRITEFUNCTION, write_cb as *const c_void);
+            rc |= (lib.setopt)(h, OPT_WRITEDATA, sink as *mut Sink as *mut c_void);
+            if nobody {
+                rc |= (lib.setopt)(h, OPT_NOBODY, 1 as c_long);
+            }
+            if follow {
+                rc |= (lib.setopt)(h, OPT_FOLLOWLOCATION, 1 as c_long);
+                rc |= (lib.setopt)(h, OPT_MAXREDIRS, 10 as c_long);
+            }
+            if fail_on_error {
+                rc |= (lib.setopt)(h, OPT_FAILONERROR, 1 as c_long);
+            }
+            if let Some(b) = body {
+                rc |= (lib.setopt)(h, OPT_POSTFIELDSIZE, b.len() as c_long);
+                rc |= (lib.setopt)(h, OPT_POSTFIELDS, b.as_ptr().cast::<c_void>());
+            }
+            let perform_rc = if rc == 0 { (lib.perform)(h) } else { -1 };
+            if perform_rc != 0 {
+                let msg = if rc != 0 {
+                    "this libcurl rejected a request option".to_string()
+                } else {
+                    CStr::from_ptr((lib.strerror)(perform_rc))
+                        .to_string_lossy()
+                        .into_owned()
+                };
+                (lib.cleanup)(h);
+                (lib.slist_free_all)(list);
+                bail!("{msg}");
+            }
+            let mut code: c_long = 0;
+            (lib.getinfo)(h, INFO_RESPONSE_CODE, &mut code as *mut c_long);
+            let mut redirect: *const c_char = std::ptr::null();
+            (lib.getinfo)(h, INFO_REDIRECT_URL, &mut redirect as *mut *const c_char);
+            let location = (!redirect.is_null())
+                .then(|| CStr::from_ptr(redirect).to_string_lossy().into_owned());
+            (lib.reset)(h); // drops options, keeps the live connection
             (lib.slist_free_all)(list);
-            bail!("{msg}");
+            match pool().lock() {
+                Ok(mut p) if p.len() < 64 => p.push(Handle(h)),
+                _ => (lib.cleanup)(h),
+            }
+            Ok((code as u16, location))
         }
-        let mut code: c_long = 0;
-        (lib.getinfo)(h, INFO_RESPONSE_CODE, &mut code as *mut c_long);
-        let mut redirect: *const c_char = std::ptr::null();
-        (lib.getinfo)(h, INFO_REDIRECT_URL, &mut redirect as *mut *const c_char);
-        let location =
-            (!redirect.is_null()).then(|| CStr::from_ptr(redirect).to_string_lossy().into_owned());
-        (lib.reset)(h); // drops options, keeps the live connection
-        (lib.slist_free_all)(list);
-        match pool().lock() {
-            Ok(mut p) if p.len() < 64 => p.push(Handle(h)),
-            _ => (lib.cleanup)(h),
-        }
-        Ok((code as u16, location))
     }
 }
 
@@ -295,16 +308,27 @@ fn cfg_quote(s: &str) -> String {
 }
 
 fn run_curl(cfg: &str) -> Result<std::process::Output> {
-    let mut child = Command::new("curl")
+    #[cfg(unix)]
+    let mut cmd = Command::new("curl");
+    #[cfg(windows)]
+    let mut cmd = {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut c = Command::new("curl.exe");
+        c.creation_flags(CREATE_NO_WINDOW);
+        c
+    };
+    #[cfg(unix)]
+    let missing_msg = "HTTPS needs libcurl (libcurl.so.4 or libcurl-gnutls.so.4) or the `curl`         command, and neither is available";
+    #[cfg(windows)]
+    let missing_msg = "HTTPS needs curl.exe (built into Windows 10 1803+ / Windows 11), which was         not found in PATH";
+    let mut child = cmd
         .args(["-K", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .context(
-            "HTTPS needs libcurl (libcurl.so.4 or libcurl-gnutls.so.4) or the `curl` command, \
-             and neither is available",
-        )?;
+        .context(missing_msg)?;
     child
         .stdin
         .take()
@@ -600,15 +624,16 @@ mod tests {
     /// Mixing libcurl.so.4 and libcurl-gnutls.so.4 in one process is unsupported by
     /// libcurl itself, so run once per soname:
     /// `AG_TEST_SONAME=libcurl-gnutls.so.4 cargo test -- --ignored net_libcurl`
+    #[cfg(unix)]
     #[test]
     #[ignore]
     fn net_libcurl_soname() {
         let ua = [("User-Agent", "ag-test")];
         let name = std::env::var("AG_TEST_SONAME").unwrap_or("libcurl.so.4".into());
-        let name = CString::new(name).unwrap();
-        let l = load_from(&name).expect("soname not loadable");
-        let mut sink = Sink::Mem(Vec::new());
-        let (st, _) = lib_perform(
+        let name = std::ffi::CString::new(name).unwrap();
+        let l = libcurl::load_from(&name).expect("soname not loadable");
+        let mut sink = libcurl::Sink::Mem(Vec::new());
+        let (st, _) = libcurl::perform(
             &l,
             "https://github.com/robots.txt",
             &ua,
@@ -621,8 +646,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(st, 200);
-        let mut sink = Sink::Mem(Vec::new());
-        let (st, loc) = lib_perform(
+        let mut sink = libcurl::Sink::Mem(Vec::new());
+        let (st, loc) = libcurl::perform(
             &l,
             "https://github.com/rohityadav-sas/agswitch/releases/latest",
             &ua,

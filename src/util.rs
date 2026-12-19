@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+#[cfg(unix)]
 pub const APP_BINARY: &str = "/usr/bin/antigravity-app";
 
 pub const SIGTERM: i32 = 15;
@@ -93,9 +94,11 @@ pub fn pad_left_visible(s: &str, width: usize) -> String {
     let w = visible_width(s);
     format!("{}{s}", " ".repeat(width.saturating_sub(w)))
 }
+#[cfg(unix)]
 pub const APP_FALLBACK_BINARY: &str = "/opt/antigravity-app/antigravity";
 pub const DAEMON_DIR_REL: &str = ".gemini/antigravity/daemon";
 
+#[cfg(unix)]
 fn xdg_dir(var: &str, fallback_rel: &str) -> PathBuf {
     std::env::var_os(var)
         .filter(|v| !v.is_empty())
@@ -104,6 +107,10 @@ fn xdg_dir(var: &str, fallback_rel: &str) -> PathBuf {
 }
 
 pub fn home_dir() -> PathBuf {
+    #[cfg(windows)]
+    if let Some(v) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+        return PathBuf::from(v);
+    }
     std::env::var_os("HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -111,15 +118,44 @@ pub fn home_dir() -> PathBuf {
 }
 
 pub fn config_dir() -> PathBuf {
-    xdg_dir("XDG_CONFIG_HOME", ".config").join("agswitch")
+    #[cfg(unix)]
+    {
+        xdg_dir("XDG_CONFIG_HOME", ".config").join("agswitch")
+    }
+    #[cfg(windows)]
+    {
+        std::env::var_os("APPDATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home_dir().join("AppData").join("Roaming"))
+            .join("agswitch")
+    }
 }
 
 pub fn cache_dir() -> PathBuf {
-    xdg_dir("XDG_CACHE_HOME", ".cache").join("agswitch")
+    #[cfg(unix)]
+    {
+        xdg_dir("XDG_CACHE_HOME", ".cache").join("agswitch")
+    }
+    #[cfg(windows)]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home_dir().join("AppData").join("Local"))
+            .join("agswitch")
+    }
 }
 
 pub fn data_dir() -> PathBuf {
-    xdg_dir("XDG_DATA_HOME", ".local/share").join("agswitch")
+    #[cfg(unix)]
+    {
+        xdg_dir("XDG_DATA_HOME", ".local/share").join("agswitch")
+    }
+    #[cfg(windows)]
+    {
+        config_dir()
+    }
 }
 
 pub fn state_path() -> PathBuf {
@@ -209,10 +245,36 @@ pub fn now_rfc3339() -> String {
 }
 
 pub fn fill_random(buf: &mut [u8]) {
+    #[cfg(unix)]
     if let Ok(mut file) = File::open("/dev/urandom")
         && file.read_exact(buf).is_ok()
     {
         return;
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "bcrypt")]
+        unsafe extern "system" {
+            fn BCryptGenRandom(
+                h_algorithm: *mut std::ffi::c_void,
+                pb_buffer: *mut u8,
+                cb_buffer: u32,
+                dw_flags: u32,
+            ) -> i32;
+        }
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+        if let Ok(len) = u32::try_from(buf.len())
+            && unsafe {
+                BCryptGenRandom(
+                    std::ptr::null_mut(),
+                    buf.as_mut_ptr(),
+                    len,
+                    BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+                )
+            } == 0
+        {
+            return;
+        }
     }
     let mut seed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -246,6 +308,8 @@ pub fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 }
 
 pub fn write_atomic(path: &Path, data: &[u8], mode: u32) -> Result<()> {
+    #[cfg(not(unix))]
+    let _ = mode;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
         #[cfg(unix)]

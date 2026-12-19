@@ -76,6 +76,27 @@ jobs:
       - name: Build
         run: cargo build --locked --release
 
+  windows:
+    name: Windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build
+        run: cargo build --locked --release
+
   build-linux:
     name: Build Linux x86_64
     needs: version
@@ -126,9 +147,42 @@ jobs:
           name: ag-linux-x86_64
           path: dist/*
 
+  build-windows:
+    name: Build Windows x86_64
+    needs: version
+    if: needs.version.outputs.release == 'true'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --locked --release
+
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/ag.exe dist/ag-windows-x86_64.exe
+          ./dist/ag-windows-x86_64.exe --version
+          $size = (Get-Item dist/ag-windows-x86_64.exe).Length
+          Write-Host "size=$size bytes"
+          if ($size -gt 1200000) {
+            Write-Host "::error::release binary is unexpectedly large ($size bytes)"
+            exit 1
+          }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ag-windows-x86_64.exe
+          path: dist/*
+
   release:
     name: Publish release
-    needs: [version, linux, build-linux]
+    needs: [version, linux, windows, build-linux, build-windows]
     if: needs.version.outputs.release == 'true'
     runs-on: ubuntu-latest
     permissions:

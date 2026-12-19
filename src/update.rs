@@ -25,6 +25,7 @@ pub struct UpdateOutcome {
 pub fn asset_name() -> Option<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("linux", "x86_64") => Some("ag-linux-x86_64"),
+        ("windows", "x86_64") => Some("ag-windows-x86_64.exe"),
         _ => None,
     }
 }
@@ -153,7 +154,7 @@ fn download(url: &str, path: &Path) -> Result<()> {
 /// Check for and install the latest release if newer than the current version.
 pub fn run() -> Result<UpdateOutcome> {
     let asset = asset_name().context(
-        "self-update is only supported on Linux x86_64. \
+        "self-update is only supported on Linux x86_64 and Windows x86_64. \
          Build from source for other platforms.",
     )?;
     let tag = latest_tag()?;
@@ -208,9 +209,25 @@ pub fn run() -> Result<UpdateOutcome> {
                 .context("making the update executable")?;
         }
 
-        // `temp` lives in the same directory as `exe`, so rename(2) atomically
-        // replaces the running binary on Unix.
-        fs::rename(&temp, &exe).context("replacing the running executable")?;
+        #[cfg(unix)]
+        {
+            // `temp` lives in the same directory as `exe`, so rename(2) atomically
+            // replaces the running binary on Unix.
+            fs::rename(&temp, &exe).context("replacing the running executable")?;
+        }
+        #[cfg(windows)]
+        {
+            // Windows locks the running `.exe` against overwrite/delete, but allows
+            // renaming it aside before moving the new binary into place.
+            let old = dir.join(format!(".ag-old-{}.exe", std::process::id()));
+            let _ = fs::remove_file(&old);
+            fs::rename(&exe, &old).context("moving the running executable aside")?;
+            if let Err(error) = fs::rename(&temp, &exe) {
+                let _ = fs::rename(&old, &exe);
+                return Err(error).context("replacing the running executable");
+            }
+            let _ = fs::remove_file(&old);
+        }
         Ok(())
     })();
 
@@ -264,7 +281,7 @@ mod tests {
             assert_eq!(asset_name(), Some("ag-linux-x86_64"));
         }
         if cfg!(all(windows, target_arch = "x86_64")) {
-            assert_eq!(asset_name(), None);
+            assert_eq!(asset_name(), Some("ag-windows-x86_64.exe"));
         }
     }
 
