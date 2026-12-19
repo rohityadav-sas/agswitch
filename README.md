@@ -26,7 +26,7 @@ curl -fsSL https://raw.githubusercontent.com/rohityadav-sas/agswitch/main/instal
   <img src="assets/readme/switch.svg" alt="Switching accounts with ag work in 2.4 seconds" width="100%">
 </p>
 
-## 📊 Sort by what's left
+## 📊 Sort by quota
 
 <p align="center">
   <img src="assets/readme/ready.svg" alt="ag -s ready showing accounts with quota left first and exhausted accounts dimmed" width="100%">
@@ -48,7 +48,7 @@ ag remove 2     # remove a saved account
 ag update       # update ag to the latest release
 ```
 
-Need more? See the [usage guide](docs/USAGE.md) for every command and troubleshooting.
+See the [usage guide](docs/USAGE.md) for every command and troubleshooting.
 
 <div align="center">
   <sub>Official releases are Linux x86_64 only. Made for the Antigravity desktop app.</sub>
