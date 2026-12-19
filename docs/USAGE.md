@@ -1,130 +1,195 @@
 # ag usage guide
 
-`ag` switches accounts for the **Antigravity desktop app** and shows quota
-headroom without opening the app.
+`ag` switches accounts for the **Antigravity desktop app** and shows weekly and
+5-hour quota headroom in a compact table.
 
 ## Everyday commands
 
 ```bash
-ag                  # cached usage table
-ag list             # refresh quotas, then show the table
-ag -w               # live table, refresh every 60 seconds
-ag card             # detailed cards for every account
-ag card 2           # detailed card for account 2
-ag 2                # switch to account 2
-ag alice            # switch by unique e-mail or name prefix
-ag --filter work    # show only matching accounts
+ag                  # quota table (refreshes quotas older than 1 minute)
+ag -r               # force refresh every quota now
+ag work             # switch by email, local part, or unique prefix
+ag 2                # switch by saved-list number
+ag next             # switch to the next account in order
+ag next -s gemini   # cycle accounts ordered by Gemini quota
 ```
 
-`ag` accepts a list number, saved name, full e-mail, or a prefix that matches
+`ag` accepts a list number, full e-mail, local part, or a prefix that matches
 exactly one account. Ambiguous prefixes list the candidates instead of guessing.
-
-`--filter` (or `-f`) matches email, saved name, and label, case-insensitively.
-It applies to the table, cards, `ag list`, `ag usage --all`, and live mode:
-
-```bash
-ag --filter work
-ag list --filter gmail
-ag --cards --filter alice
-ag -w --filter work
-```
-
-The `#` column keeps the original saved-account number, so `ag 17` still
-switches to account 17 even when the table is filtered. The footer reports the
-match count, for example `showing 3 of 30 · filter "work"`.
-
-The `★` marker is always computed from the complete account list, not just the
-filtered rows. If the overall best account for a group is hidden, no star is
-shown rather than starring a weaker match. `ag monitor -f work` limits both its
-printed updates and its low-quota or sign-in alerts to matching accounts.
-
-## Adding and repairing accounts
-
-```bash
-ag add                        # browser OAuth, then save the new account
-ag add --many                 # add several accounts in a row (q to finish)
-ag add --label work --use     # add and switch immediately
-ag add --via-cli              # capture the official agy CLI login
-ag login 2                    # sign in again for an expired account
-ag login alice --via-cli      # same, using agy
-ag adopt                      # save the account Antigravity already uses
-ag rename 2 work              # set a friendly name
-ag rm 2                       # remove a saved account (not the active one)
-ag rm 2 --yes                 # skip the confirmation (scripts)
-```
-
-New accounts use a suggested name; pass `--label` or run `ag rename <n> <name>`
-to change it. The browser always shows the account chooser, and the sign-in
-link is only printed if the browser cannot open it or has not returned after
-45 seconds. `ag add` clearly distinguishes a new account from one that was
-already saved.
-
-`ag add --many` cannot be combined with `--label`, `--email`, or `--use`,
-because those options would apply to every account in the session. Press Enter
-after each account to add another, or `q` (or Ctrl-D) to finish.
-
-`ag login` keeps the existing name and position. If the account is active, the
-fresh credential is applied to the running app and the window is refreshed.
+Numbers stay tied to the saved account list, shown in the `#` column.
 
 ## Reading the table
 
 ```text
-   #  Account (gmail.com)     │ Gemini
-  ─────────────────────────────────────────
-●  1  you                    │ ★━━━━━━╸─  83%  5h 100%
-○  2  work@example.com       │  ╸───────   6%
+   #  ACCOUNT (gmail.com)       WEEKLY                      5H
+  ──────────────────────────────────────────────────────────────
+○  1  alice                     ▰▰▱▱▱▱▱▱▱▱  17% · 1d 7h     100%
+○  2  work                      ▱▱▱▱▱▱▱▱▱▱   0% · 3d 18h
+●  3  carol                     ▰▰▰▰▰▱▱▱▱▱  46% · 5d 11h    100%
+○  4  sideproject               ▰▰▰▰▰▰▰▰▱▱  83% · 4d 2h     100%
+○ 21  long.address.for.demos    ▰▱▱▱▱▱▱▱▱▱   9% · 16h 17m    100%
 ```
 
-- `●` is active, `○` is saved but inactive.
-- `★` is the best remaining headroom in that provider group, computed from the
-  full saved list even when a filter is active.
-- The bar and percentage are weekly headroom.
-- `5h 100%` is the rolling five-hour headroom.
-- `wk in 6d 1h` or `5h in 47m` appears when a window is exhausted.
-- `—` means no quota data for that group on that account.
-- The most common email domain is shown once in the header. Accounts on other
-  domains keep their full address.
-- A provider group that appears on fewer than half of the visible accounts is
-  hidden to save width and summarised in the footer, for example
-  `Claude/GPT: 1 of 28`. Use `ag card <number>` to see that group's detail.
-- The footer shows app/language-server state, cache age, filter counts, and
-  hidden groups.
+- `●` is the active account; `○` is saved but inactive. During a refresh a
+  spinner replaces the marker for that row.
+- With one visible quota group the table shows `WEEKLY` and `5H` columns. The
+  10-cell bar and percentage are weekly headroom; `5H` is rolling five-hour
+  headroom.
+- Bars and percentages are green at 50% or more, yellow from 20–49%, and red
+  below 20%. A reset countdown such as `· 1d 7h` appears when the window is not
+  full and its reset time is known; an exhausted window shows its countdown in
+  red.
+- Rows without a five-hour bucket end after the weekly column, as `work` does
+  above. `—` means an account has no quota data for a visible group.
+- The most common email domain appears once in the header
+  (`ACCOUNT (gmail.com)`) when at least two visible accounts share it. Those
+  accounts show only their local part; accounts on other domains keep the full
+  address.
+- Quota groups that appear on fewer than half of accounts with quota data are
+  hidden to keep the table compact. `ag --json` still includes every group.
+- When the table is wider than the terminal, `ag` switches to compact rows
+  automatically: a 6-cell bar and percentage, the group named once in the
+  header, and short reset hints such as `0% 3d` for exhausted accounts.
+- In the table, accounts with errors get a red `!` after the address. When
+  quota is unavailable, the error replaces the quota cells; compact rows mark
+  it with `✗`.
 
-Run `ag --sort ready` to put accounts with remaining quota first. Exhausted
-accounts are dimmed, and the footer summarises them:
+## Sorting and next
 
-```text
-  11 ready · 17 limited · next reset 3d 11h
+```bash
+ag -s gemini        # highest Gemini remaining quota first
+ag -s claude        # highest Claude/GPT remaining quota first
+ag -s ready         # usable accounts first, exhausted last
+ag -s email         # alphabetical by email
+ag --desc           # reverse the default direction
+ag next -s ready    # switch to the next account in ready order
 ```
 
-Compact rows (`--compact`, or a narrow terminal) name a single provider group
-once in the header and show a short reset such as `0% 4d` for exhausted rows.
+| `--sort` value | Default order |
+| --- | --- |
+| `default` | Saved-account order |
+| `gemini` | Gemini remaining quota, highest first |
+| `claude` | Claude/GPT remaining quota, highest first |
+| `ready` | Accounts with any quota left first, exhausted accounts next and dimmed, accounts without quota data last |
+| `email` | Alphabetical by email |
 
-The table uses the cache so it is instant. Run `ag list` to refresh it, or
-`ag -w` for a live view.
+`--asc` and `--desc` override the default direction; `-s` is short for
+`--sort`. For `gemini` and `claude`, accounts without quota data always sort
+last, regardless of direction. For `ready`, `--asc` reverses the grouping so
+exhausted and unknown accounts come before usable ones.
 
-## Live mode
+`ag next` switches to the account after the active one in the selected order,
+wrapping from the last account back to the first. It sorts the cached quota
+table, so run `ag` or `ag -r` first if you want it ordered by fresh quota data.
 
-`ag -w` redraws in place. The footer counts down to the next refresh:
+## Refreshing quotas
 
-```text
-  app up · LS 2.39.0 :35747 · updated 15:42 · next refresh in 42s · Ctrl+C to stop
+`ag` shows cached rows immediately and refreshes any account whose quota is
+older than one minute (`cache_ttl_secs` in the config, default `60`). In a
+terminal the table redraws in place while accounts refresh. `ag -r` (or
+`--refresh`) forces every account to refresh even when the cache is fresh.
+
+When output is piped or `--json` is used, `ag` waits for the refresh to finish
+and prints the final table or JSON once.
+
+## Adding accounts
+
+```bash
+ag add              # sign in with Google in the browser
+ag add --many       # add several accounts in a row (alias: -m)
+ag add --via-cli    # capture the official agy CLI login instead
 ```
 
-It records quota samples in the local history database. For low-quota desktop
-notifications, use `ag monitor` (optionally with `--interval 5m` or `--once`).
+`ag add` opens Google's account chooser in your browser and saves the account
+you sign in with. If the browser cannot open, the sign-in link is printed; it
+is also shown if the browser has not returned after 45 seconds. Sign-in waits
+up to five minutes.
+
+Adding an account that is already saved refreshes its stored credentials and
+keeps its name and position in the list. Use this to repair an expired or
+invalid saved credential.
+
+`ag add --many` prompts `↵ add another · q to finish` after each account. Press
+Enter to add another, or `q` (or Ctrl-D) to finish.
+
+`ag add --via-cli` temporarily signs out of the active account, runs
+`agy login --no-browser`, captures the resulting credential, and restores the
+previously active account. It looks for `agy` at `~/.gemini/bin/agy` and on
+`PATH`.
+
+## Removing accounts
+
+```bash
+ag remove 2            # alias: ag rm 2
+ag remove work --yes   # skip the confirmation prompt
+```
+
+`ag remove` resolves the account the same way as switching and asks for
+confirmation unless `-y`/`--yes` is passed. Non-interactive shells require
+`-y`. The active account cannot be removed; switch to another account first.
+Removing an account deletes its saved credential from the keyring and its entry
+from the local account list.
 
 ## JSON
 
 ```bash
-ag --json              # cached accounts, quota, token, and app state
-ag list --json         # refresh first, then JSON
-ag status --json       # active account + language server details
-ag --json -f work      # only matching accounts, with their numbers
+ag --json                 # quota list (same refresh and sort flags as the table)
+ag -r --json              # force refresh, then JSON
+ag -s ready --json        # sorted JSON
+ag 2 --json               # switch result
+ag next --json            # switch result
+ag add --json             # {added, number, email}
+ag remove 2 --yes --json  # {removed, email}
+ag update --json          # {current, latest, update_available, updated}
 ```
 
-Each account in `--json` output includes its saved-list `number`, so scripts
-can use the same identifier as `ag <number>`.
+The listing JSON has top-level `accounts`, `active`, `app_running`, and
+`antigravity_version`. Each account includes `number`, `email`, `active`,
+`tier`, `quota`, `fetched_at`, `fetched_at_iso`, `updated`, `error`,
+`reauth_required`, `token_status`, and `token_level`. `number` is the
+saved-list position used by `ag <number>`, and `quota` contains every quota
+group and bucket, including groups hidden in the table. Sorting flags apply to
+the JSON account list too.
+
+Switch JSON includes `email`, `restarted`, `hot_swap`, `ui_reloaded`,
+`app_was_running`, `already_active`, and `duration_ms`. If an error occurs with
+`--json`, `ag` prints `{"error": "..."}` and exits with status 1.
+
+## Switching behavior
+
+The active Google credential lives in the keyring item
+`service=gemini, username=antigravity`. Each saved account's credential lives
+in its own keyring entry (`service=agswitch, username=account:<email>`).
+Labels, order, and credential hashes live in
+`~/.local/share/agswitch/accounts.json`, with a metadata backup in the keyring
+(`service=agswitch, username=index`). The older single-vault entry is kept as a
+migration backup.
+
+When Antigravity is not running, `ag` updates the active credential and prints
+`applies on next launch`. When it is running, a normal switch:
+
+1. Refreshes or verifies the target account's access token.
+2. Snapshots the active credential into its saved account entry.
+3. Asks the language server to sign out.
+4. Writes the target credential to the active keyring slot.
+5. Polls `GetUserStatus` until Antigravity reports the target e-mail.
+6. Reloads the window through its DevTools port when available.
+
+If the in-place swap cannot be verified, `ag` falls back to restarting the
+language server (or the app after repeated fallbacks) and verifies the active
+account again. If verification still fails, it restores the previous credential
+when possible.
+
+A completed switch prints `✓ <email> · <seconds>` with a note such as
+`window refreshed`, `switched in place`, `LS restarted`, or `keyring updated`.
+Switching to the account that is already active prints `✓ <email> already
+active` and does nothing.
+
+Before reloading the window, `ag` marks the target account as having seen
+Antigravity's post-onboarding terms modal in its `app_storage.json`. This is
+equivalent to clicking Continue with both optional boxes unchecked and keeps
+the modal from appearing on every switch. Write failures print a one-time
+warning to stderr.
 
 ## Updating
 
@@ -134,106 +199,51 @@ ag update           # download, verify, and replace the running binary
 ag update --force   # reinstall the current release
 ```
 
-`ag update` downloads the single `ag-linux-x86_64` asset, verifies it against
-`SHA256SUMS`, and atomically replaces the executable. Accounts, config, and
-quota history are left alone. It refuses corrupt downloads and fails cleanly
-when the install directory is not writable.
+`ag update` finds the latest GitHub release, downloads the single
+`ag-linux-x86_64` asset, verifies it against `SHA256SUMS`, and replaces the
+running executable. Accounts, config, and cached quota data are left alone. It
+refuses corrupt downloads and fails cleanly when the install directory is not
+writable. `--check` only reports whether an update is available; `--force`
+reinstalls even when the current version is already latest (it never
+downgrades).
 
-## Uninstalling
+## Global flags and subcommands
 
-```bash
-ag uninstall              # confirm, then remove the CLI and its saved data
-ag uninstall --yes        # skip the confirmation prompt
-ag uninstall --keep-data  # remove the CLI but keep accounts and history
-```
-
-`ag uninstall` removes the running executable and the `agswitch` alias, saved
-account credentials from the system keyring, and the `agswitch` config, cache,
-and data directories. It leaves Antigravity's active credential in the keyring
-untouched, so the desktop app stays signed in. Stop any running `ag monitor` or
-`ag -w` session before uninstalling.
-
-## Global flags
-
-| Flag | Meaning |
+| Flag / command | Meaning |
 | --- | --- |
+| `-r`, `--refresh` | Force quota refresh instead of using cache up to 1 minute old |
+| `-s`, `--sort <BY>` | `default`, `gemini`, `claude`, `ready`, or `email` |
+| `--asc` / `--desc` | Override the default sort direction |
 | `--json` | Machine-readable output |
-| `--no-color` | Disable ANSI styling |
-| `--compact` | Force compact rows |
-| `--cards` | Show cards instead of the table |
-| `-f`, `--filter <QUERY>` | Show only accounts matching email, name, or label |
-| `--sort <ORDER>` | `default` saved order, or `ready` to put usable accounts first |
-| `-w`, `--watch` | Live table |
-| `--force` | Switch even if the account is already active |
-| `--restart` | Restart the language server instead of hot-swapping |
-| `--no-ui-reload` | Do not reload Antigravity's window after a switch |
-
-`NO_COLOR` is honored, and colors are suppressed automatically when stdout is
-not a terminal.
-
-## Switching behavior
-
-The active Google credential lives in the keyring item
-`service=gemini, username=antigravity`. Each saved account's credential lives
-in its own keyring entry (`service=agswitch, username=account:<email>`); labels
-and ordering live in `~/.local/share/agswitch/accounts.json`. The 1.1.x
-single-vault entry is migrated automatically and kept as a recovery backup.
-
-A switch performs:
-
-1. Refresh or verify the target access token.
-2. Snapshot the current credential into the account store.
-3. Ask the language server to sign out.
-4. Write the target credential to the active keyring slot.
-5. Poll `GetUserStatus` until Antigravity reports the target e-mail.
-6. Reload the window through the DevTools port when available.
-
-The Google re-authentication usually takes 2-4 seconds. `ag` waits up to 6
-seconds before falling back to a language-server restart, which adds several
-seconds. A normal hot swap should finish in roughly 3-4 seconds.
-
-Before reloading the window, `ag` marks the target account as having seen
-Antigravity's post-onboarding terms modal, so it does not appear on every
-switch. This is equivalent to clicking Continue with both optional boxes
-unchecked. The first time a marker is written, the switch output includes a
-one-line notice; it is not repeated. `ag reload` never changes this state.
-
-The setting defaults to on. To change it:
-
-```bash
-ag onboarding       # show the current setting
-ag onboarding off   # leave the terms modal alone
-ag onboarding on    # mark it as seen on switches (default)
-```
-
-These commands update `skip_onboarding` and the config schema version in
-`~/.config/agswitch/config.json`. Prefer them over editing the file by hand:
-a config without a schema version is treated as legacy and migrated to the new
-default. This behaviour is unrelated to the telemetry and newsletter
-checkboxes, which are left unchecked.
+| `--no-color` | Disable ANSI styling (`NO_COLOR` is also honored; color is off when stdout is not a terminal) |
+| `next [-s BY] [--asc\|--desc]` | Switch to the next account in order |
+| `add [-m] [--via-cli]` | Add one account, or several in a row |
+| `remove <ACCOUNT> [-y]` | Remove a saved account (alias `rm`) |
+| `update [-c] [-f]` | Check for or install the latest release |
 
 ## Troubleshooting
 
-```bash
-ag doctor          # keyring, token, OAuth client, language server, APIs
-ag status          # active account and app/LS state
-ag reload          # refresh the app window without switching
-ag logout --yes    # sign out without the interactive confirmation
-```
-
-- **Window label is stale:** enable `--remote-debugging-port=9333` in
-  `~/.config/antigravity-app-flags.conf`, or run `ag reload`.
-- **Switches always restart:** check `fast_switch` in the config and run
-  `ag doctor`.
-- **Want the terms modal left alone:** run `ag onboarding off`; `ag onboarding
-  on` restores the default.
-- **Token expired:** run `ag login <account>`. Auto-refresh only works while the
-  saved refresh token is valid.
-- **OAuth client not detected:** `ag` reads the consumer OAuth client from the
-  Antigravity language server binary. If that fails, set `client_id` and
-  `client_secret` in the config, or set `AGSWITCH_CLIENT_ID` and
-  `AGSWITCH_CLIENT_SECRET`. `AGSWITCH_LS_BINARY` can point at a custom
-  language-server path.
+- **Saved account needs sign-in:** run `ag add` and choose the same Google
+  account. It recognizes the existing account and refreshes its credentials in
+  place. The table marks accounts with errors using `!`.
+- **OAuth client not detected:** `ag` reads Antigravity's Google OAuth client
+  from the installed language server binary. If detection fails, set
+  `client_id` and `client_secret` in `~/.config/agswitch/config.json`, or set
+  `AGSWITCH_CLIENT_ID` and `AGSWITCH_CLIENT_SECRET`. `AGSWITCH_LS_BINARY` can
+  point at a different language server binary.
+- **Google did not return a refresh token:** remove ag's access at
+  `myaccount.google.com/permissions` and try `ag add` again, or use
+  `ag add --via-cli`.
+- **Window label is stale after switching:** launch Antigravity with
+  `--remote-debugging-port=9333` (or set `AGSWITCH_CDP_PORT` to its DevTools
+  port) so `ag` can reload the window after an in-place switch. Without it the
+  switch still completes (`switched in place`).
+- **`ag next` used old quota order:** it sorts from the cached table. Run `ag`
+  or `ag -r` first to refresh.
+- **`ag update` cannot write the binary:** reinstall with `install.sh` or run
+  `ag update` with permission to write the install directory.
+- **Antigravity not found:** `ag` looks at `/usr/bin/antigravity-app` and
+  `/opt/antigravity-app/antigravity`; set `AGSWITCH_APP_BINARY` to override.
 
 ## Platform support
 
@@ -246,7 +256,7 @@ longer built, tested, or updated.
 
 | Path | Purpose |
 | --- | --- |
-| `~/.config/agswitch/config.json` | Configuration |
-| `~/.cache/agswitch/state.json` | Quota/account metadata cache |
-| `~/.local/share/agswitch/accounts.json` | Saved account labels, order, and credential hashes |
-| `~/.local/share/agswitch/history.db` | Quota samples and switch events |
+| `~/.config/agswitch/config.json` | Configuration (cache lifetime, optional OAuth overrides, and other settings) |
+| `~/.cache/agswitch/state.json` | Cached quota/tier data and last-active metadata |
+| `~/.cache/agswitch/restarts.json` | Recent fallback restart timestamps |
+| `~/.local/share/agswitch/accounts.json` | Saved-account metadata and order; credentials stay in the system keyring |

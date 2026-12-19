@@ -11,7 +11,7 @@
 
   <h3>Switch Antigravity accounts without logging out.</h3>
 
-  <p>See live quota for every account, switch in one command,<br>and keep your sessions safely in your system keyring.</p>
+  <p>See weekly and 5-hour quota for every saved account in one compact table,<br>and keep your sessions safely in your system keyring.</p>
 
   <p>
     <a href="#install"><img src="https://img.shields.io/badge/Install%20now-6366F1?style=for-the-badge&logo=gnometerminal&logoColor=white" alt="Install now"></a>
@@ -20,17 +20,18 @@
 </div>
 
 <p align="center">
-  <img src="assets/readme/usage.svg" alt="ag list table showing weekly and 5-hour quota for five accounts" width="100%">
+  <img src="assets/readme/usage.svg" alt="ag table showing weekly and 5-hour quota for five accounts" width="100%">
 </p>
 <p align="center"><sub>Every account. Every quota. One table.</sub></p>
 
 ## ✨ What you get
 
-- 🔁 **Switch in one command** — `ag work` moves Antigravity to another account while it stays open.
-- 📊 **See every quota** — weekly and 5-hour quota for all saved accounts at a glance.
-- ⚡ **Fast switching** — switches usually finish in 2–4 seconds.
+- 🔁 **Switch in one command** — `ag work` or `ag 2` moves Antigravity to another account while it stays open.
+- 📊 **See every quota** — weekly and 5-hour headroom for every saved account at a glance, with reset times.
+- ⚡ **Refresh as you look** — cached rows appear immediately and update as stale quotas refresh; `ag -r` forces every account to refresh.
+- 🔎 **Sort what's left** — order by Gemini or Claude/GPT quota, put usable accounts first, or sort by email; `ag next` cycles in the same order.
 - 🔐 **Private by default** — sessions stay in your system keyring, never in plaintext files.
-- 🔔 **Stay ahead of limits** — live watch mode, low-quota alerts, and local usage history.
+- 📥 **Updates built in** — `ag update` verifies and replaces the binary in place.
 
 ## 🔁 Switch in seconds
 
@@ -39,12 +40,12 @@
 </p>
 <p align="center"><sub>No logout. No browser. Antigravity stays open.</sub></p>
 
-## 📊 Know where you stand
+## 📊 Sort by what's left
 
 <p align="center">
-  <img src="assets/readme/card.svg" alt="ag card showing detailed quota for one account" width="100%">
+  <img src="assets/readme/ready.svg" alt="ag -s ready showing accounts with quota left first and exhausted accounts dimmed" width="100%">
 </p>
-<p align="center"><sub><code>ag card</code> shows both quota windows, credits, and token health for one account.</sub></p>
+<p align="center"><sub><code>ag -s ready</code> puts accounts with quota left first and dims exhausted ones.</sub></p>
 
 ## 🚀 Install
 
@@ -56,20 +57,21 @@ curl -fsSL https://raw.githubusercontent.com/rohityadav-sas/agswitch/main/instal
 
 Then run `ag` to see your accounts. You’ll need the **Antigravity desktop app** (the Hub app, not the IDE) and a running **system keyring** such as GNOME Keyring.
 
-Update anytime with `ag update`, or uninstall with `ag uninstall`.
+Update anytime with `ag update`.
 
 ## ⚡ Quick start
 
 ```sh
-ag adopt        # save the account Antigravity is already using
-ag add          # add another Google account
-ag              # see quota for every saved account
-ag 2            # switch by number, name, or email
-ag -f work      # narrow the table
-ag --sort ready # show usable accounts first
-ag list         # refresh quotas
-ag -w           # live dashboard, refreshes every minute
-ag monitor      # low-quota alerts
+ag add          # add a Google account
+ag add -m       # add several accounts in a row (press q to finish)
+ag              # see weekly and 5-hour quota for every saved account
+ag 2            # switch by number, email, or unique email prefix
+ag next         # switch to the next account in order
+ag -s ready     # put accounts with quota left first
+ag -s gemini    # sort by Gemini remaining quota (highest first)
+ag -r           # force refresh every account's quota
+ag remove 2     # remove a saved account
+ag update       # update ag to the latest release
 ```
 
 Need more? See the [usage guide](docs/USAGE.md) for every command and troubleshooting.
