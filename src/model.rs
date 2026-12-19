@@ -284,15 +284,10 @@ pub fn resolve_index(accounts: &[SavedAccount], query: &str) -> Result<usize> {
 pub enum SortBy {
     /// Saved account order
     #[default]
+    #[value(skip)]
     Default,
-    /// Gemini remaining quota (highest first by default)
-    Gemini,
-    /// Claude/GPT remaining quota (highest first by default)
-    Claude,
-    /// Usable accounts first, exhausted last
-    Ready,
-    /// Alphabetical by email
-    Email,
+    /// Remaining quota (highest first by default)
+    Quota,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -304,8 +299,8 @@ pub enum SortOrder {
 impl SortBy {
     pub fn default_order(self) -> SortOrder {
         match self {
-            SortBy::Default | SortBy::Email => SortOrder::Asc,
-            SortBy::Gemini | SortBy::Claude | SortBy::Ready => SortOrder::Desc,
+            SortBy::Default => SortOrder::Asc,
+            SortBy::Quota => SortOrder::Desc,
         }
     }
 }
@@ -549,46 +544,6 @@ pub struct AccountView {
     pub plan_name: Option<String>,
     #[serde(skip)]
     pub refreshing: bool,
-}
-
-impl AccountView {
-    pub fn token_status(&self) -> (String, TokenLevel) {
-        if self.reauth_required {
-            return ("sign-in required".into(), TokenLevel::Bad);
-        }
-        match self.token_expires_at {
-            Some(exp) => {
-                let secs = exp - util::now_ts();
-                if secs <= 0 {
-                    if self.refresh_token_present {
-                        ("token expired (auto-refresh)".into(), TokenLevel::Warn)
-                    } else {
-                        ("token expired".into(), TokenLevel::Bad)
-                    }
-                } else {
-                    (
-                        format!("token {}", util::format_secs(secs)),
-                        TokenLevel::Good,
-                    )
-                }
-            }
-            None => ("token ok".into(), TokenLevel::Good),
-        }
-    }
-
-    pub fn updated(&self) -> String {
-        match self.fetched_at {
-            Some(ts) => util::relative_from_ts(ts),
-            None => "not refreshed".into(),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TokenLevel {
-    Good,
-    Warn,
-    Bad,
 }
 
 impl QuotaData {

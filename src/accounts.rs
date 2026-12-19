@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
-use std::sync::mpsc;
+use std::collections::VecDeque;
+use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use crate::auth::{self, RefreshOutcome};
@@ -483,9 +484,28 @@ where
     let api = ApiClient::new(&config)?;
     let mut results: Vec<(String, AccountFetch)> = Vec::with_capacity(jobs.len());
 
+    let mut active_job: Option<Job> = None;
+    let mut other_jobs: VecDeque<Job> = VecDeque::with_capacity(jobs.len());
+    for job in jobs {
+        if active_job.is_none()
+            && snapshot_active_email
+                .as_deref()
+                .is_some_and(|e| e.eq_ignore_ascii_case(&job.email))
+        {
+            active_job = Some(job);
+        } else {
+            other_jobs.push_back(job);
+        }
+    }
+
+    let has_active = active_job.is_some();
+    let worker_count = other_jobs.len().min(6);
+    let queue = Mutex::new(other_jobs);
+
     std::thread::scope(|scope| {
         let (tx, rx) = mpsc::channel::<(String, AccountFetch)>();
-        for job in jobs {
+
+        if let Some(job) = active_job {
             let cfg = config.clone();
             let api = api.clone();
             let tx = tx.clone();
@@ -493,6 +513,25 @@ where
                 let email = job.email.clone();
                 let fetch = refresh_one(job, &cfg, &api);
                 let _ = tx.send((email, fetch));
+            });
+        }
+
+        for _ in 0..worker_count {
+            let cfg = config.clone();
+            let api = api.clone();
+            let tx = tx.clone();
+            let queue = &queue;
+            scope.spawn(move || {
+                if has_active {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                loop {
+                    let next = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+                    let Some(job) = next else { break };
+                    let email = job.email.clone();
+                    let fetch = refresh_one(job, &cfg, &api);
+                    let _ = tx.send((email, fetch));
+                }
             });
         }
         drop(tx);

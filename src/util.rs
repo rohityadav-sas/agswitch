@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, SecondsFormat, TimeZone, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::fs::{self, File, OpenOptions};
@@ -219,40 +219,6 @@ pub fn parse_rfc3339(s: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(s)
         .ok()
         .map(|d| d.with_timezone(&Utc))
-}
-
-pub fn format_secs(secs: i64) -> String {
-    if secs <= 0 {
-        return "now".into();
-    }
-    let d = secs / 86_400;
-    let h = (secs % 86_400) / 3_600;
-    let m = (secs % 3_600) / 60;
-    let s = secs % 60;
-    if d > 0 {
-        format!("{d}d {h}h")
-    } else if h > 0 {
-        format!("{h}h {m}m")
-    } else if m > 0 {
-        format!("{m}m")
-    } else {
-        format!("{s}s")
-    }
-}
-
-pub fn relative_time(dt: DateTime<Utc>) -> String {
-    let delta = dt.timestamp() - now_ts();
-    if delta.abs() < 60 {
-        "now".into()
-    } else if delta > 0 {
-        format!("in {}", format_secs(delta))
-    } else {
-        format!("{} ago", format_secs(-delta))
-    }
-}
-
-pub fn relative_from_ts(ts: i64) -> String {
-    relative_time(Utc.timestamp_opt(ts, 0).single().unwrap_or_else(Utc::now))
 }
 
 pub fn pct(fraction: f64) -> u8 {

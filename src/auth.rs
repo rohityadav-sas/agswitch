@@ -5,16 +5,14 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::io::{IsTerminal, Read, Write};
+use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use url::Url;
 
 use crate::model::{Credential, SavedAccount};
-use crate::store;
 use crate::ui;
 use crate::util::{self, Styled};
 
@@ -416,7 +414,7 @@ fn wait_for_callback(
         let elapsed = start.elapsed();
         if elapsed >= timeout {
             if line_visible {
-                ui::clear_progress(false);
+                ui::clear_progress();
             }
             bail!("sign-in timed out after {} minutes", timeout.as_secs() / 60);
         }
@@ -425,7 +423,7 @@ fn wait_for_callback(
         // interrupted by a wall of text.
         if on_slow.is_some() && elapsed > Duration::from_secs(45) {
             if line_visible {
-                ui::clear_progress(false);
+                ui::clear_progress();
                 line_visible = false;
             }
             if let Some(callback) = on_slow.take() {
@@ -435,14 +433,11 @@ fn wait_for_callback(
         }
         let remaining = timeout.saturating_sub(elapsed).as_secs();
         if show_ui && shown_remaining != Some(remaining) {
-            ui::progress_line(
-                &format!(
-                    "◐ Waiting for Google sign-in… {}:{:02}",
-                    remaining / 60,
-                    remaining % 60
-                ),
-                false,
-            );
+            ui::progress_line(&format!(
+                "◐ Waiting for Google sign-in… {}:{:02}",
+                remaining / 60,
+                remaining % 60
+            ));
             shown_remaining = Some(remaining);
             line_visible = true;
         }
@@ -454,7 +449,7 @@ fn wait_for_callback(
                 let _ = stream.set_nonblocking(false);
                 if let Some(result) = handle_callback_connection(stream, expected_state) {
                     if line_visible {
-                        ui::clear_progress(false);
+                        ui::clear_progress();
                     }
                     return result;
                 }
@@ -464,7 +459,7 @@ fn wait_for_callback(
             }
             Err(e) => {
                 if line_visible {
-                    ui::clear_progress(false);
+                    ui::clear_progress();
                 }
                 return Err(e).context("accepting OAuth callback");
             }
@@ -612,89 +607,6 @@ fn fetch_userinfo(access_token: &str) -> Result<UserInfo> {
         );
     }
     serde_json::from_str(&text).context("parsing user info")
-}
-
-pub fn add_via_cli(
-    _config: &crate::model::Config,
-    email_hint: Option<&str>,
-    interactive: bool,
-) -> Result<SavedAccount> {
-    let agy = find_agy()?;
-    // The active keyring slot is temporarily emptied while the official CLI
-    // signs in. Prevent a concurrent switch or login from racing that window.
-    let _lock = util::lock_exclusive()?;
-    let previous = store::read_active_credential()?;
-    eprintln!(
-        "Temporarily signing out of the active account to capture a new one with the official CLI."
-    );
-    eprintln!("Do not use Antigravity until this finishes.");
-    let _ = Command::new(&agy).arg("logout").status();
-    let mut cmd = Command::new(&agy);
-    cmd.args(["login", "--no-browser"]);
-    if let Some(email) = email_hint {
-        eprintln!("Tip: sign in with {email} in the browser window.");
-    }
-    if interactive && std::io::stdin().is_terminal() {
-        cmd.stdin(Stdio::inherit());
-    } else {
-        cmd.stdin(Stdio::null());
-    }
-    if interactive {
-        cmd.stdout(Stdio::inherit());
-    } else {
-        cmd.stdout(Stdio::null());
-    }
-    cmd.stderr(Stdio::inherit());
-    let captured = (|| -> Result<Credential> {
-        let status = cmd.status().context("running `agy login --no-browser`")?;
-        if !status.success() {
-            bail!("`agy login` failed with {status}");
-        }
-        store::read_active_credential()
-            .context("reading the credential captured by `agy login`")?
-            .context("agy login finished but no credential appeared in the keyring")
-    })();
-    let had_previous = previous.is_some();
-    let restored = previous
-        .map(|prev| store::write_active_credential(&prev))
-        .transpose()
-        .context("restoring the previous active account");
-    let fresh = match (captured, restored) {
-        (Ok(fresh), Ok(_)) => {
-            if had_previous {
-                eprintln!("Restored the previously active account.");
-            }
-            fresh
-        }
-        (Err(error), Ok(_)) | (Ok(_), Err(error)) => return Err(error),
-        (Err(error), Err(restore_error)) => {
-            return Err(error.context(format!(
-                "the previous active account also could not be restored: {restore_error:#}"
-            )));
-        }
-    };
-    let email = fresh
-        .email()
-        .context("the captured credential has no email address")?;
-    Ok(SavedAccount {
-        email,
-        name: None,
-        credential: fresh.value,
-        added_at: util::now_rfc3339(),
-        last_used_at: None,
-        order: 0,
-    })
-}
-
-fn find_agy() -> Result<String> {
-    let candidate = util::home_dir().join(".gemini/bin/agy");
-    if candidate.exists() {
-        return Ok(candidate.to_string_lossy().to_string());
-    }
-    if Command::new("agy").arg("--help").output().is_ok() {
-        return Ok("agy".into());
-    }
-    bail!("the `agy` CLI was not found (looked in ~/.gemini/bin/agy and PATH)")
 }
 
 #[cfg(test)]

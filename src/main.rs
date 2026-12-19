@@ -12,10 +12,9 @@ mod util;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use serde_json::{Value, json};
 use std::io::{self, IsTerminal, Write};
 
-use model::{AccountView, SortBy, SortOrder};
+use model::{SortBy, SortOrder};
 use util::Styled;
 
 #[derive(Parser)]
@@ -27,7 +26,7 @@ use util::Styled;
     long_about = None,
     subcommand_precedence_over_arg = true,
     override_usage = "ag [OPTIONS] [ACCOUNT]\n       ag <COMMAND>",
-    after_help = "Examples:\n  ag                     list accounts (auto-refreshes after 1m)\n  ag -r                  force refresh all quotas\n  ag -s gemini           sort by Gemini remaining quota (highest first)\n  ag -s gemini --asc     sort by Gemini remaining quota (lowest first)\n  ag 1                   switch to account 1\n  ag rohit               switch by email prefix\n  ag rohit@gmail.com     switch by email\n  ag next                switch to the next account in order\n  ag add                 add a Google account\n  ag add -m              add multiple accounts (q to finish)\n  ag remove 2            remove account 2 (alias: rm)\n  ag update              update ag to the latest release"
+    after_help = "Examples:\n  ag                    list accounts (auto-refreshes after 1m)\n  ag -r                 force refresh all quotas\n  ag -s quota           sort by highest available quota\n  ag -s quota --asc     sort by lowest available quota\n  ag 1                  switch to account 1\n  ag rohit              switch by email prefix\n  ag rohit@gmail.com    switch by email\n  ag next               switch to the next account in order\n  ag add                add a Google account\n  ag add -m             add multiple accounts (q to finish)\n  ag remove 2           remove account 2 (alias: rm)\n  ag update             update ag to the latest release"
 )]
 struct Cli {
     /// Account to switch to: number, email, or unique email prefix
@@ -42,14 +41,8 @@ struct Cli {
     refresh: bool,
 
     /// Sort order for listing
-    #[arg(
-        short = 's',
-        long = "sort",
-        value_enum,
-        default_value_t = SortBy::Default,
-        value_name = "BY"
-    )]
-    sort: SortBy,
+    #[arg(short = 's', long = "sort", value_enum, value_name = "BY")]
+    sort: Option<SortBy>,
 
     /// Sort ascending
     #[arg(long = "asc", conflicts_with = "desc")]
@@ -58,14 +51,6 @@ struct Cli {
     /// Sort descending
     #[arg(long = "desc", conflicts_with = "asc")]
     desc: bool,
-
-    /// Output JSON
-    #[arg(long = "json", global = true)]
-    json: bool,
-
-    /// Disable colored output
-    #[arg(long = "no-color", global = true)]
-    no_color: bool,
 }
 
 #[derive(Subcommand)]
@@ -73,14 +58,8 @@ enum Command {
     /// Switch to the next account in order
     Next {
         /// Order to cycle accounts in
-        #[arg(
-            short = 's',
-            long = "sort",
-            value_enum,
-            default_value_t = SortBy::Default,
-            value_name = "BY"
-        )]
-        sort: SortBy,
+        #[arg(short = 's', long = "sort", value_enum, value_name = "BY")]
+        sort: Option<SortBy>,
         /// Sort ascending
         #[arg(long = "asc", conflicts_with = "desc")]
         asc: bool,
@@ -93,9 +72,6 @@ enum Command {
         /// Add multiple accounts in a row (press q to finish)
         #[arg(short = 'm', long = "many")]
         many: bool,
-        /// Use the official agy CLI instead of native OAuth
-        #[arg(long = "via-cli")]
-        via_cli: bool,
     },
     /// Remove a saved account
     #[command(alias = "rm")]
@@ -108,14 +84,7 @@ enum Command {
         yes: bool,
     },
     /// Update ag to the latest release
-    Update {
-        /// Only check for a newer release
-        #[arg(short = 'c', long = "check")]
-        check: bool,
-        /// Reinstall even if already up to date
-        #[arg(short = 'f', long = "force")]
-        force: bool,
-    },
+    Update,
 }
 
 fn main() {
@@ -127,17 +96,11 @@ fn main() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     let cli = Cli::parse();
-    let color =
-        !cli.no_color && io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+    let color = io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
     util::set_color_enabled(color);
-    let json = cli.json;
 
     if let Err(e) = run(cli) {
-        if json {
-            println!("{}", json!({"error": format!("{e:#}")}));
-        } else {
-            eprintln!("{} {e:#}", "error:".red().bold());
-        }
+        eprintln!("{} {e:#}", "error:".red().bold());
         std::process::exit(1);
     }
 }
@@ -156,16 +119,17 @@ fn run(mut cli: Cli) -> Result<()> {
     if let Some(command) = cli.command.take() {
         return match command {
             Command::Next { sort, asc, desc } => {
-                cmd_next(sort, resolve_order(sort, asc, desc), &cli)
+                let sort = sort.unwrap_or(SortBy::Default);
+                cmd_next(sort, resolve_order(sort, asc, desc))
             }
-            Command::Add { many, via_cli } => cmd_add(many, via_cli, &cli),
-            Command::Remove { account, yes } => cmd_remove(&account, yes, &cli),
-            Command::Update { check, force } => cmd_update(check, force, &cli),
+            Command::Add { many } => cmd_add(many),
+            Command::Remove { account, yes } => cmd_remove(&account, yes),
+            Command::Update => cmd_update(),
         };
     }
 
     if let Some(account) = cli.account.clone() {
-        return cmd_switch(&account, &cli);
+        return cmd_switch(&account);
     }
 
     cmd_list(&cli)
@@ -173,12 +137,13 @@ fn run(mut cli: Cli) -> Result<()> {
 
 fn cmd_list(cli: &Cli) -> Result<()> {
     let ctx = accounts::load_context()?;
+    let sort = cli.sort.unwrap_or(SortBy::Default);
     let options = render::ViewOptions {
-        sort: cli.sort,
-        order: resolve_order(cli.sort, cli.asc, cli.desc),
+        sort,
+        order: resolve_order(sort, cli.asc, cli.desc),
         spinner_frame: 0,
     };
-    let interactive = io::stdout().is_terminal() && !cli.json;
+    let interactive = io::stdout().is_terminal();
     let mut rendered_lines: usize = 0;
     let mut spinner_frame: usize = 0;
 
@@ -200,12 +165,7 @@ fn cmd_list(cli: &Cli) -> Result<()> {
         redraw_in_place(&lines, &mut rendered_lines);
     })?;
 
-    if cli.json {
-        let mut views = out.views;
-        render::sort_views(&mut views, options.sort, options.order);
-        let app_running = util::find_app_pid().is_some();
-        print_json(&accounts_json(&views, app_running, util::app_version()))?;
-    } else if !interactive {
+    if !interactive {
         render::print_dashboard(&out.views, options);
     }
 
@@ -228,45 +188,34 @@ fn redraw_in_place(lines: &[String], prev_count: &mut usize) {
     *prev_count = lines.len();
 }
 
-fn cmd_switch(account: &str, cli: &Cli) -> Result<()> {
+fn cmd_switch(account: &str) -> Result<()> {
     let config = store::load_config()?;
-    let progress = progress_fn(cli.json);
+    let progress = progress_fn();
     match accounts::switch_to(account, &config, false, false, &progress) {
         Ok(outcome) => {
-            ui::clear_progress(cli.json);
-            if cli.json {
-                print_json(&outcome)?;
-            } else {
-                render::print_switch(&outcome);
-            }
+            ui::clear_progress();
+            render::print_switch(&outcome);
             Ok(())
         }
         Err(e) => {
-            ui::clear_progress(cli.json);
+            ui::clear_progress();
             Err(e)
         }
     }
 }
 
-fn cmd_next(sort: SortBy, order: SortOrder, cli: &Cli) -> Result<()> {
+fn cmd_next(sort: SortBy, order: SortOrder) -> Result<()> {
     let ctx = accounts::load_context()?;
     let views = accounts::cached_views(&ctx);
     let target_email = accounts::next_account_email(&views, sort, order)?;
-    cmd_switch(&target_email, cli)
+    cmd_switch(&target_email)
 }
 
-fn cmd_add(many: bool, via_cli: bool, cli: &Cli) -> Result<()> {
+fn cmd_add(many: bool) -> Result<()> {
     let ctx = accounts::load_context()?;
-    let show_ui = !cli.json;
     loop {
-        let account = if via_cli {
-            auth::add_via_cli(&ctx.config, None, show_ui)
-                .context("adding the account with the official CLI failed")?
-        } else {
-            auth::add_account(&ctx.config, None, show_ui).with_context(
-                || "native OAuth add failed; retry with `ag add --via-cli` if needed",
-            )?
-        };
+        let account = auth::add_account(&ctx.config, None, true)
+            .context("adding the Google account failed")?;
         let account_email = account.email.clone();
         let ((was_new, saved, number), _) = store::update_vault(|vault| {
             let existing = vault.find_email(&account_email).cloned();
@@ -290,15 +239,9 @@ fn cmd_add(many: bool, via_cli: bool, cli: &Cli) -> Result<()> {
             Ok((was_new, saved, number))
         })?;
 
-        ui::clear_progress(cli.json);
+        ui::clear_progress();
 
-        if cli.json {
-            print_json(&json!({
-                "added": was_new,
-                "number": number,
-                "email": saved.email,
-            }))?;
-        } else if was_new {
+        if was_new {
             ui::status(
                 ui::Level::Ok,
                 format!(
@@ -320,7 +263,7 @@ fn cmd_add(many: bool, via_cli: bool, cli: &Cli) -> Result<()> {
             ui::hint("wanted a new account? pick a different one in the browser");
         }
 
-        if !many || cli.json || !io::stdin().is_terminal() {
+        if !many || !io::stdin().is_terminal() {
             break;
         }
         let prompt = format!(
@@ -344,10 +287,10 @@ fn many_continue(answer: Option<&str>) -> bool {
     answer.is_some_and(|answer| !answer.eq_ignore_ascii_case("q"))
 }
 
-fn cmd_remove(account: &str, yes: bool, cli: &Cli) -> Result<()> {
+fn cmd_remove(account: &str, yes: bool) -> Result<()> {
     let target = accounts::find_account(account)?;
     if !yes {
-        if cli.json || !io::stdin().is_terminal() {
+        if !io::stdin().is_terminal() {
             bail!("pass --yes (-y) to remove an account in a non-interactive shell");
         }
         let answer = util::select_with_prompt(&format!("Remove {}? [y/N]: ", target.email.bold()))?;
@@ -357,27 +300,13 @@ fn cmd_remove(account: &str, yes: bool, cli: &Cli) -> Result<()> {
         }
     }
     let removed = accounts::remove_account(&target.email)?;
-    if cli.json {
-        print_json(&json!({
-            "removed": true,
-            "email": removed.email,
-        }))?;
-    } else {
-        ui::status(ui::Level::Ok, format!("Removed {}", removed.email.bold()));
-    }
+    ui::status(ui::Level::Ok, format!("Removed {}", removed.email.bold()));
     Ok(())
 }
 
-fn cmd_update(check: bool, force: bool, cli: &Cli) -> Result<()> {
-    let outcome = update::run(check, force)?;
-    if cli.json {
-        print_json(&outcome)?;
-    } else if outcome.updated && outcome.current == outcome.latest {
-        ui::status(
-            ui::Level::Ok,
-            format!("Reinstalled ag {}", outcome.latest.bold()),
-        );
-    } else if outcome.updated {
+fn cmd_update() -> Result<()> {
+    let outcome = update::run()?;
+    if outcome.updated {
         ui::status(
             ui::Level::Ok,
             format!(
@@ -386,57 +315,15 @@ fn cmd_update(check: bool, force: bool, cli: &Cli) -> Result<()> {
                 outcome.latest.bold()
             ),
         );
-    } else if outcome.update_available {
-        println!(
-            "ag {} is available (current {}). Run `ag update` to install.",
-            outcome.latest.bold(),
-            outcome.current.dimmed()
-        );
     } else {
         println!("ag {} is up to date.", outcome.current.bold());
     }
     Ok(())
 }
 
-fn view_json(view: &AccountView) -> Value {
-    let (token_status, token_level) = view.token_status();
-    json!({
-        "number": view.number,
-        "email": view.email,
-        "active": view.active,
-        "tier": view.tier,
-        "quota": view.quota,
-        "fetched_at": view.fetched_at,
-        "fetched_at_iso": view.fetched_at.and_then(|ts| chrono::DateTime::from_timestamp(ts, 0)).map(|d| d.to_rfc3339()),
-        "updated": view.updated(),
-        "error": view.error,
-        "reauth_required": view.reauth_required,
-        "token_status": token_status,
-        "token_level": match token_level {
-            model::TokenLevel::Good => "good",
-            model::TokenLevel::Warn => "warn",
-            model::TokenLevel::Bad => "bad",
-        },
-    })
-}
-
-fn accounts_json(views: &[AccountView], app_running: bool, version: String) -> Value {
-    json!({
-        "accounts": views.iter().map(view_json).collect::<Vec<_>>(),
-        "app_running": app_running,
-        "antigravity_version": version,
-        "active": views.iter().find(|v| v.active).map(|v| v.email.clone()),
-    })
-}
-
-fn print_json(value: &impl serde::Serialize) -> Result<()> {
-    println!("{}", serde_json::to_string_pretty(value)?);
-    Ok(())
-}
-
-fn progress_fn(json: bool) -> impl Fn(&str) {
+fn progress_fn() -> impl Fn(&str) {
     move |msg: &str| {
-        ui::progress_line(msg, json);
+        ui::progress_line(msg);
     }
 }
 
@@ -454,37 +341,36 @@ mod tests {
     }
 
     #[test]
-    fn json_includes_the_account_number_and_email() {
-        let view = AccountView {
-            number: 7,
-            email: "rohit@gmail.com".into(),
-            ..AccountView::default()
-        };
-        let v = view_json(&view);
-        assert_eq!(v["number"], 7);
-        assert_eq!(v["email"], "rohit@gmail.com");
-        assert!(v.get("label").is_none());
-    }
-
-    #[test]
     fn cli_parses_standard_flags_and_commands() {
-        let cli = Cli::try_parse_from(["ag", "-s", "gemini", "--asc"]).unwrap();
-        assert_eq!(cli.sort, SortBy::Gemini);
-        assert_eq!(resolve_order(cli.sort, cli.asc, cli.desc), SortOrder::Asc);
+        let cli = Cli::try_parse_from(["ag", "-s", "quota", "--asc"]).unwrap();
+        assert_eq!(cli.sort, Some(SortBy::Quota));
+        assert_eq!(
+            resolve_order(cli.sort.unwrap(), cli.asc, cli.desc),
+            SortOrder::Asc
+        );
 
-        let cli = Cli::try_parse_from(["ag", "--sort", "gemini"]).unwrap();
-        assert_eq!(cli.sort, SortBy::Gemini);
-        assert_eq!(resolve_order(cli.sort, cli.asc, cli.desc), SortOrder::Desc);
+        let cli = Cli::try_parse_from(["ag", "--sort", "quota"]).unwrap();
+        assert_eq!(cli.sort, Some(SortBy::Quota));
+        assert_eq!(
+            resolve_order(cli.sort.unwrap(), cli.asc, cli.desc),
+            SortOrder::Desc
+        );
 
         let cli = Cli::try_parse_from(["ag", "rohit"]).unwrap();
         assert_eq!(cli.account.as_deref(), Some("rohit"));
         assert!(cli.command.is_none());
 
-        let cli = Cli::try_parse_from(["ag", "next"]).unwrap();
-        assert!(matches!(cli.command, Some(Command::Next { .. })));
+        let cli = Cli::try_parse_from(["ag", "next", "-s", "quota"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Next {
+                sort: Some(SortBy::Quota),
+                ..
+            })
+        ));
 
         let cli = Cli::try_parse_from(["ag", "add", "-m"]).unwrap();
-        assert!(matches!(cli.command, Some(Command::Add { many: true, .. })));
+        assert!(matches!(cli.command, Some(Command::Add { many: true })));
 
         let cli = Cli::try_parse_from(["ag", "rm", "2", "-y"]).unwrap();
         assert!(matches!(
@@ -492,10 +378,14 @@ mod tests {
             Some(Command::Remove { yes: true, .. })
         ));
 
-        let cli = Cli::try_parse_from(["ag", "update", "-c"]).unwrap();
-        assert!(matches!(
-            cli.command,
-            Some(Command::Update { check: true, .. })
-        ));
+        let cli = Cli::try_parse_from(["ag", "update"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::Update)));
+
+        assert!(Cli::try_parse_from(["ag", "--json"]).is_err());
+        assert!(Cli::try_parse_from(["ag", "--no-color"]).is_err());
+        assert!(Cli::try_parse_from(["ag", "-s", "gemini"]).is_err());
+        assert!(Cli::try_parse_from(["ag", "add", "--via-cli"]).is_err());
+        assert!(Cli::try_parse_from(["ag", "update", "-c"]).is_err());
+        assert!(Cli::try_parse_from(["ag", "update", "-f"]).is_err());
     }
 }

@@ -29,7 +29,7 @@ curl -fsSL https://raw.githubusercontent.com/rohityadav-sas/agswitch/main/instal
 ## 📊 Sort by quota
 
 <p align="center">
-  <img src="assets/readme/ready.svg" alt="ag -s ready showing accounts with quota left first and exhausted accounts dimmed" width="100%">
+  <img src="assets/readme/ready.svg" alt="ag -s quota showing accounts sorted by highest available quota" width="100%">
 </p>
 
 
@@ -41,8 +41,7 @@ ag add -m       # add several accounts in a row (press q to finish)
 ag              # see weekly and 5-hour quota for every saved account
 ag 2            # switch by number, email, or unique email prefix
 ag next         # switch to the next account in order
-ag -s ready     # put accounts with quota left first
-ag -s gemini    # sort by Gemini remaining quota (highest first)
+ag -s quota     # sort by highest available quota (--asc for lowest)
 ag -r           # force refresh every account's quota
 ag remove 2     # remove a saved account
 ag update       # update ag to the latest release

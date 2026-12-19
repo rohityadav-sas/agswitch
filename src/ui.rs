@@ -65,9 +65,9 @@ fn draw_progress(message: &str, frame: usize, started_at: Instant) {
     let _ = io::stdout().flush();
 }
 
-/// In-place animated progress line on a terminal. `quiet` suppresses output entirely.
-pub fn progress_line(message: &str, quiet: bool) {
-    if quiet || !io::stdout().is_terminal() {
+/// In-place animated progress line on a terminal.
+pub fn progress_line(message: &str) {
+    if !io::stdout().is_terminal() {
         return;
     }
     let mut guard = spinner_slot().lock().unwrap_or_else(|e| e.into_inner());
@@ -107,8 +107,8 @@ pub fn progress_line(message: &str, quiet: bool) {
     });
 }
 
-pub fn clear_progress(quiet: bool) {
-    if quiet || !io::stdout().is_terminal() {
+pub fn clear_progress() {
+    if !io::stdout().is_terminal() {
         return;
     }
     let taken = {

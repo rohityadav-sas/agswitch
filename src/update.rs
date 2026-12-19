@@ -5,7 +5,6 @@
 //! running executable.
 
 use anyhow::{Context, Result, ensure};
-use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -15,11 +14,10 @@ use std::time::Duration;
 pub const GITHUB_REPO: &str = "rohityadav-sas/agswitch";
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct UpdateOutcome {
     pub current: String,
     pub latest: String,
-    pub update_available: bool,
     pub updated: bool,
 }
 
@@ -47,17 +45,6 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
         (version_parts(latest), version_parts(current)),
         (Some(latest), Some(current)) if latest > current
     )
-}
-
-fn same_version(latest: &str, current: &str) -> bool {
-    matches!(
-        (version_parts(latest), version_parts(current)),
-        (Some(latest), Some(current)) if latest == current
-    )
-}
-
-fn offers_update(latest: &str, current: &str, force: bool) -> bool {
-    is_newer(latest, current) || (force && same_version(latest, current))
 }
 
 fn http() -> Result<reqwest::blocking::Client> {
@@ -191,9 +178,8 @@ fn download(client: &reqwest::blocking::Client, url: &str, path: &Path) -> Resul
     Err(last.expect("download attempted at least once"))
 }
 
-/// Check for or install the latest release. `check_only` stops after reporting,
-/// `force` reinstalls even when the current version is already latest.
-pub fn run(check_only: bool, force: bool) -> Result<UpdateOutcome> {
+/// Check for and install the latest release if newer than the current version.
+pub fn run() -> Result<UpdateOutcome> {
     let asset = asset_name().context(
         "self-update is only supported on Linux x86_64. \
          Build from source for other platforms.",
@@ -201,13 +187,10 @@ pub fn run(check_only: bool, force: bool) -> Result<UpdateOutcome> {
     let client = http()?;
     let tag = latest_tag(&client)?;
     let latest = tag.trim_start_matches('v').to_string();
-    let update_available = offers_update(&latest, CURRENT, force);
-
-    if check_only || !update_available {
+    if !is_newer(&latest, CURRENT) {
         return Ok(UpdateOutcome {
             current: CURRENT.into(),
             latest,
-            update_available,
             updated: false,
         });
     }
@@ -262,7 +245,6 @@ pub fn run(check_only: bool, force: bool) -> Result<UpdateOutcome> {
     Ok(UpdateOutcome {
         current: CURRENT.into(),
         latest,
-        update_available: true,
         updated: true,
     })
 }
@@ -278,14 +260,6 @@ mod tests {
         assert!(!is_newer("1.1.0", "1.1.0"));
         assert!(!is_newer("1.0.9", "1.1.0"));
         assert!(!is_newer("main", "1.1.0"));
-    }
-
-    #[test]
-    fn force_never_downgrades() {
-        assert!(offers_update("1.1.0", "1.1.0", true));
-        assert!(!offers_update("1.0.1", "1.1.0", true));
-        assert!(offers_update("1.2.0", "1.1.0", false));
-        assert!(!offers_update("1.1.0", "1.1.0", false));
     }
 
     #[test]

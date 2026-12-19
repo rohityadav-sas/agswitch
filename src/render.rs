@@ -171,20 +171,16 @@ fn group_score(group: &GroupInfo<'_>) -> u8 {
     values.into_iter().min().unwrap_or(100)
 }
 
-fn group_rank(view: &AccountView, group_name: &str) -> Option<(u8, u8, u8)> {
-    let group = find_group(view, group_name)?;
-    let effective = group_score(&group);
-    let weekly = group.weekly.map(bucket_pct).unwrap_or(effective);
-    let five = group.five.map(bucket_pct).unwrap_or(effective);
-    Some((effective, weekly, five))
-}
-
-fn overall_score(view: &AccountView) -> Option<u8> {
-    let groups = groups_of(view);
-    if groups.is_empty() {
-        return None;
-    }
-    groups.iter().map(group_score).max()
+fn quota_rank(view: &AccountView) -> Option<(u8, u8, u8)> {
+    groups_of(view)
+        .iter()
+        .map(|group| {
+            let effective = group_score(group);
+            let weekly = group.weekly.map(bucket_pct).unwrap_or(effective);
+            let five = group.five.map(bucket_pct).unwrap_or(effective);
+            (effective, weekly, five)
+        })
+        .max()
 }
 
 fn compare_views(a: &AccountView, b: &AccountView, sort: SortBy, order: SortOrder) -> Ordering {
@@ -196,47 +192,18 @@ fn compare_views(a: &AccountView, b: &AccountView, sort: SortBy, order: SortOrde
                 SortOrder::Desc => base.reverse(),
             }
         }
-        SortBy::Email => {
-            let base = a.email.to_lowercase().cmp(&b.email.to_lowercase());
-            match order {
-                SortOrder::Asc => base,
-                SortOrder::Desc => base.reverse(),
-            }
-        }
-        SortBy::Ready => match order {
-            SortOrder::Desc => readiness(a)
-                .cmp(&readiness(b))
-                .then_with(|| overall_score(b).cmp(&overall_score(a))),
-            SortOrder::Asc => readiness(b)
-                .cmp(&readiness(a))
-                .then_with(|| overall_score(a).cmp(&overall_score(b))),
+        SortBy::Quota => match (quota_rank(a), quota_rank(b)) {
+            (Some(ra), Some(rb)) => match order {
+                SortOrder::Desc => rb.cmp(&ra),
+                SortOrder::Asc => ra.cmp(&rb),
+            },
+            // Accounts without quota data always sink to the bottom.
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
         },
-        SortBy::Gemini => compare_group_rank(a, b, "Gemini", order),
-        SortBy::Claude => compare_group_rank(a, b, "Claude/GPT", order),
     };
     ord.then_with(|| a.number.cmp(&b.number))
-}
-
-fn compare_group_rank(
-    a: &AccountView,
-    b: &AccountView,
-    group_name: &str,
-    order: SortOrder,
-) -> Ordering {
-    match (group_rank(a, group_name), group_rank(b, group_name)) {
-        (Some(ra), Some(rb)) => match order {
-            SortOrder::Desc => rb.cmp(&ra),
-            SortOrder::Asc => ra.cmp(&rb),
-        },
-        // Accounts without quota data always sink to the bottom.
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        (None, None) => Ordering::Equal,
-    }
-}
-
-pub fn sort_views(views: &mut [AccountView], sort: SortBy, order: SortOrder) {
-    views.sort_by(|a, b| compare_views(a, b, sort, order));
 }
 
 pub fn sort_view_refs(views: &mut [&AccountView], sort: SortBy, order: SortOrder) {
@@ -327,36 +294,6 @@ fn table_width(views: &[&AccountView]) -> usize {
         names.len() * (2 + TABLE_CELL) + names.len() - 1
     };
     9 + account_width(views, common_domain(views).as_deref()) + groups
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Readiness {
-    Ready,
-    Limited,
-    Unknown,
-}
-
-fn readiness(view: &AccountView) -> Readiness {
-    let Some(quota) = &view.quota else {
-        return Readiness::Unknown;
-    };
-    let mut any_bucket = false;
-    let mut any_remaining = false;
-    for group in &quota.groups {
-        for bucket in &group.buckets {
-            any_bucket = true;
-            if util::pct(bucket.remaining) > 0 {
-                any_remaining = true;
-            }
-        }
-    }
-    if any_remaining {
-        Readiness::Ready
-    } else if any_bucket {
-        Readiness::Limited
-    } else {
-        Readiness::Unknown
-    }
 }
 
 fn visible_group_names(views: &[&AccountView]) -> Vec<String> {
@@ -463,7 +400,7 @@ impl Default for ViewOptions {
     }
 }
 
-fn table_lines(shown: &[&AccountView], dim_limited: bool, spinner_frame: usize) -> Vec<String> {
+fn table_lines(shown: &[&AccountView], spinner_frame: usize) -> Vec<String> {
     let common = common_domain(shown);
     let ew = account_width(shown, common.as_deref());
     let names = visible_group_names(shown);
@@ -504,13 +441,7 @@ fn table_lines(shown: &[&AccountView], dim_limited: bool, spinner_frame: usize) 
         let num = util::pad_left_visible(&number.to_string(), 2).dimmed();
         let label = util::truncate_display(&account_text(view, common.as_deref()), ew);
         let email = util::pad_display(&label, ew);
-        let email = if view.active {
-            email.bold()
-        } else if dim_limited && readiness(view) == Readiness::Limited {
-            email.dimmed()
-        } else {
-            email
-        };
+        let email = if view.active { email.bold() } else { email };
         let status_mark = if view.error.is_some() {
             " !".red().bold()
         } else if has_status_col {
@@ -624,12 +555,7 @@ fn compact_cell(group: &GroupInfo<'_>, with_name: bool) -> String {
     cell
 }
 
-fn compact_lines(
-    shown: &[&AccountView],
-    show_header: bool,
-    dim_limited: bool,
-    spinner_frame: usize,
-) -> Vec<String> {
+fn compact_lines(shown: &[&AccountView], show_header: bool, spinner_frame: usize) -> Vec<String> {
     let common = common_domain(shown);
     let ew = account_width(shown, common.as_deref());
     let names = visible_group_names(shown);
@@ -649,17 +575,10 @@ fn compact_lines(
 
     let mut body = Vec::new();
     for view in shown {
-        let exhausted = dim_limited && readiness(view) == Readiness::Limited;
         let marker = status_marker(view.active, view.refreshing, spinner_frame);
         let label = util::truncate_display(&account_text(view, common.as_deref()), ew);
         let email = util::pad_display(&label, ew);
-        let email = if view.active {
-            email.bold()
-        } else if exhausted {
-            email.dimmed()
-        } else {
-            email
-        };
+        let email = if view.active { email.bold() } else { email };
         let num = util::pad_left_visible(&view.number.to_string(), 2).dimmed();
         let mut line = format!("{marker} {num}  {email}  ");
         if view.refreshing && view.quota.is_none() {
@@ -725,8 +644,6 @@ fn compact_lines(
 pub fn dashboard_lines(views: &[AccountView], options: ViewOptions) -> Vec<String> {
     let mut visible: Vec<&AccountView> = views.iter().collect();
     sort_view_refs(&mut visible, options.sort, options.order);
-    let dim_limited = options.sort == SortBy::Ready;
-
     let mut lines = Vec::new();
     if views.is_empty() {
         lines.push(format!("  {}", "No saved accounts.".yellow()));
@@ -735,11 +652,10 @@ pub fn dashboard_lines(views: &[AccountView], options: ViewOptions) -> Vec<Strin
         lines.extend(compact_lines(
             &visible,
             visible.len() > 1,
-            dim_limited,
             options.spinner_frame,
         ));
     } else {
-        lines.extend(table_lines(&visible, dim_limited, options.spinner_frame));
+        lines.extend(table_lines(&visible, options.spinner_frame));
     }
     lines
 }
@@ -870,8 +786,8 @@ mod tests {
     }
 
     #[test]
-    fn sort_by_gemini_desc_and_asc() {
-        let mut views = vec![
+    fn sort_by_quota_desc_and_asc() {
+        let views = [
             view(1, "mid@example.com", 0.5),
             view(2, "high@example.com", 0.95),
             view(3, "low@example.com", 0.1),
@@ -882,8 +798,9 @@ mod tests {
             },
         ];
 
-        sort_views(&mut views, SortBy::Gemini, SortOrder::Desc);
-        let desc: Vec<&str> = views.iter().map(|v| v.email.as_str()).collect();
+        let mut refs: Vec<&AccountView> = views.iter().collect();
+        sort_view_refs(&mut refs, SortBy::Quota, SortOrder::Desc);
+        let desc: Vec<&str> = refs.iter().map(|v| v.email.as_str()).collect();
         assert_eq!(
             desc,
             vec![
@@ -894,8 +811,8 @@ mod tests {
             ]
         );
 
-        sort_views(&mut views, SortBy::Gemini, SortOrder::Asc);
-        let asc: Vec<&str> = views.iter().map(|v| v.email.as_str()).collect();
+        sort_view_refs(&mut refs, SortBy::Quota, SortOrder::Asc);
+        let asc: Vec<&str> = refs.iter().map(|v| v.email.as_str()).collect();
         assert_eq!(
             asc,
             vec![
@@ -915,7 +832,7 @@ mod tests {
             view(3, "carol@other.example", 0.5),
         ];
         let visible: Vec<&AccountView> = views.iter().collect();
-        let text = table_lines(&visible, false, 0).join("\n");
+        let text = table_lines(&visible, 0).join("\n");
         assert!(text.contains("ACCOUNT (gmail.com)"));
         assert!(text.contains("alice"));
         assert!(text.contains("carol@other.example"));
@@ -942,24 +859,6 @@ mod tests {
     }
 
     #[test]
-    fn ready_sort_puts_usable_accounts_first() {
-        let views = vec![
-            view(1, "limited@b.example", 0.0),
-            view(2, "ready@a.example", 0.9),
-        ];
-        let text = dashboard_lines(
-            &views,
-            ViewOptions {
-                sort: SortBy::Ready,
-                order: SortOrder::Desc,
-                ..ViewOptions::default()
-            },
-        )
-        .join("\n");
-        assert!(text.find("ready@a.example").unwrap() < text.find("limited@b.example").unwrap());
-    }
-
-    #[test]
     fn refreshing_row_shows_optimistic_placeholder() {
         util::set_color_enabled(false);
         let views = [
@@ -972,7 +871,7 @@ mod tests {
             },
         ];
         let visible: Vec<&AccountView> = views.iter().collect();
-        let text = table_lines(&visible, false, 0).join("\n");
+        let text = table_lines(&visible, 0).join("\n");
         assert!(text.contains("cached"));
         assert!(text.contains("80%"));
         assert!(text.contains("loading"));
@@ -986,7 +885,7 @@ mod tests {
             .map(|number| view(number, &format!("user{number}@example.com"), 0.5))
             .collect();
         let visible: Vec<&AccountView> = views.iter().collect();
-        let lines = compact_lines(&visible, false, false, 0);
+        let lines = compact_lines(&visible, false, 0);
         let ninth = &lines[8];
         let tenth = &lines[9];
         assert!(ninth.contains("○  9  user9"));
@@ -1007,7 +906,7 @@ mod tests {
                 .to_rfc3339(),
         );
         let visible: Vec<&AccountView> = views.iter().collect();
-        let text = compact_lines(&visible, true, false, 0).join("\n");
+        let text = compact_lines(&visible, true, 0).join("\n");
         assert!(text.contains("ACCOUNT (gmail.com)"));
         assert!(text.contains("│ Gemini"));
         assert_eq!(text.matches("Gemini").count(), 1);
@@ -1024,7 +923,7 @@ mod tests {
                 .to_rfc3339(),
         );
         let visible: Vec<&AccountView> = views.iter().collect();
-        let text = table_lines(&visible, false, 0).join("\n");
+        let text = table_lines(&visible, 0).join("\n");
         assert!(text.contains("0% · 4d 1h"));
         assert!(!text.contains("wk in"));
         assert!(!text.contains('↻'));
@@ -1062,7 +961,7 @@ mod tests {
         };
         let pro_views = [pro_partial];
         let pro_visible: Vec<&AccountView> = pro_views.iter().collect();
-        let pro_text = table_lines(&pro_visible, false, 0).join("\n");
+        let pro_text = table_lines(&pro_visible, 0).join("\n");
         assert!(pro_text.contains("WEEKLY"));
         assert!(pro_text.contains("5H"));
         assert!(pro_text.contains("75% · 3d 2"));
@@ -1077,7 +976,7 @@ mod tests {
         let v2 = view(2, "bob@gmail.com", 0.9);
         let views = [v1, v2];
         let visible: Vec<&AccountView> = views.iter().collect();
-        let lines = table_lines(&visible, false, 0);
+        let lines = table_lines(&visible, 0);
         let hdr_col = util::visible_width(&lines[0][..lines[0].find("WEEKLY").unwrap()]);
         let row1_col = util::visible_width(&lines[2][..lines[2].find('▰').unwrap()]);
         let row2_col = util::visible_width(&lines[3][..lines[3].find('▰').unwrap()]);
