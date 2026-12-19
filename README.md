@@ -12,6 +12,8 @@
 
 **Quick install (Linux)**
 
+`ag` has no built-in TLS stack: HTTPS uses the system `libcurl` (loaded at runtime), or the `curl` command if libcurl is missing. Almost every Linux install has one of them.
+
 ```sh
 curl -fsSL https://raw.githubusercontent.com/rohityadav-sas/agswitch/main/install.sh | sh
 ```

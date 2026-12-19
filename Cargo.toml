@@ -1,6 +1,6 @@
 [package]
 name = "agswitch"
-version = "3.0.0"
+version = "3.1.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Fast account switcher and usage dashboard for the Antigravity desktop app"
@@ -18,12 +18,10 @@ path = "src/main.rs"
 anyhow = "1.0.105"
 base64 = "0.23"
 libc = "0.2.191"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.11.3"
 unicode-width = "0.2.3"
-ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
 
 [profile.release]
 strip = true

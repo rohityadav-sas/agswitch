@@ -1,6 +1,7 @@
 mod accounts;
 mod auth;
 mod cdp;
+mod http;
 mod model;
 mod onboarding;
 mod quota;
@@ -386,9 +387,6 @@ fn main() {
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
-    #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     let cli = Cli::parse();
     let color = io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
     util::set_color_enabled(color);

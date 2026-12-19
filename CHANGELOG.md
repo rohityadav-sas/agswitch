@@ -1,5 +1,21 @@
 # Changelog
 
+## 3.1.0 - 2026-12-19
+
+### Changed
+
+- Dropped the embedded TLS stack (`ureq` + `rustls`), reducing `ag-linux-x86_64`
+  from 2.0 MB to 881 KB (-56%; -81% from v2.0.0) while keeping identical live
+  refresh speed and full PIE/RELRO hardening.
+- Added runtime `dlopen` support for system `libcurl` (`libcurl.so.4`, then
+  `libcurl-gnutls.so.4`) with a cross-thread handle pool for TLS/HTTP2
+  connection reuse, falling back to the `curl` CLI (`-K -` via stdin) if
+  libcurl is unavailable.
+- Added a direct localhost `TcpStream` HTTP client for the language server and
+  DevTools endpoints with `Content-Length` and chunked early completion.
+- Tightened the CI release binary size gate from 7 MB to 1.2 MB and documented
+  the runtime `libcurl`/`curl` requirement in `README.md`.
+
 ## 3.0.0 - 2026-12-19
 
 ### Changed

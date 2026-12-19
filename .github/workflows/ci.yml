@@ -91,7 +91,7 @@ jobs:
         env:
           # The cross image's default GNU ld exports every global symbol in
           # the PIE, adding ~1.6 MiB of dynamic symbol data. Hide internal
-          # symbols so the release stays around 6 MiB.
+          # symbols. With no built-in TLS stack the release is under 1 MiB.
           RUSTFLAGS: -C link-arg=-Wl,--version-script=scripts/hide-symbols.map
         with:
           command: build
@@ -112,7 +112,7 @@ jobs:
           size=$(stat -c %s dist/ag-linux-x86_64)
           exported=$(nm -D --defined-only dist/ag-linux-x86_64 | wc -l | tr -d ' ')
           printf 'size=%s bytes, exported symbols=%s\n' "$size" "$exported"
-          if [ "$size" -gt 7000000 ]; then
+          if [ "$size" -gt 1200000 ]; then
             printf '::error::release binary is unexpectedly large (%s bytes)\n' "$size"
             exit 1
           fi

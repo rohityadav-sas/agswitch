@@ -31,25 +31,12 @@ impl std::error::Error for QuotaError {}
 
 #[derive(Clone)]
 pub struct ApiClient {
-    http: ureq::Agent,
     version: String,
 }
 
 impl ApiClient {
     pub fn new(config: &Config) -> Result<Self> {
-        let http: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(30)))
-            .http_status_as_error(false)
-            .user_agent(format!("agswitch/{}", env!("CARGO_PKG_VERSION")))
-            .tls_config(
-                ureq::tls::TlsConfig::builder()
-                    .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-                    .build(),
-            )
-            .build()
-            .into();
         Ok(Self {
-            http,
             version: config.ua_version(),
         })
     }
@@ -69,19 +56,19 @@ impl ApiClient {
         let ua = self.user_agent(cred.auth_method());
         let body_str = serde_json::to_string(&body)
             .map_err(|e| QuotaError::Other(format!("serializing {path} request: {e}")))?;
-        let mut response = self
-            .http
-            .post(format!("{BASE}:{path}"))
-            .header("Authorization", format!("Bearer {token}"))
-            .header("User-Agent", &ua)
-            .header("Content-Type", "application/json")
-            .send(body_str.as_str())
-            .map_err(|e| QuotaError::Other(format!("request to {path} failed: {e}")))?;
-        let status = response.status().as_u16();
-        let text = response
-            .body_mut()
-            .read_to_string()
-            .map_err(|e| QuotaError::Other(format!("reading {path} response: {e}")))?;
+        let r = crate::http::request(
+            "POST",
+            &format!("{BASE}:{path}"),
+            &[
+                ("Authorization", &format!("Bearer {token}")),
+                ("User-Agent", &ua),
+                ("Content-Type", "application/json"),
+            ],
+            Some(body_str.as_str()),
+            30,
+        )
+        .map_err(|e| QuotaError::Other(format!("request to {path} failed: {e}")))?;
+        let (status, text) = (r.status, r.body);
         if status == 401 {
             return Err(QuotaError::Unauthorized);
         }
@@ -118,7 +105,7 @@ impl ApiClient {
 }
 
 pub struct LsClient {
-    http: ureq::Agent,
+    timeout_s: u64,
     base: String,
     csrf: String,
 }
@@ -129,18 +116,8 @@ impl LsClient {
     }
 
     pub fn with_timeout(daemon: &DaemonInfo, timeout: Duration) -> Result<Self> {
-        let http: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_global(Some(timeout))
-            .http_status_as_error(false)
-            .tls_config(
-                ureq::tls::TlsConfig::builder()
-                    .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-                    .build(),
-            )
-            .build()
-            .into();
         Ok(Self {
-            http,
+            timeout_s: timeout.as_secs().max(1),
             base: format!("http://127.0.0.1:{}", daemon.http_port),
             csrf: daemon.csrf_token.clone(),
         })
@@ -152,15 +129,18 @@ impl LsClient {
             self.base
         );
         let body_str = serde_json::to_string(&body)?;
-        let mut response = self
-            .http
-            .post(&url)
-            .header("x-antigravity-csrf-token", &self.csrf)
-            .header("Content-Type", "application/json")
-            .send(body_str.as_str())
-            .with_context(|| format!("calling language server {method}"))?;
-        let status = response.status().as_u16();
-        let text = response.body_mut().read_to_string().unwrap_or_default();
+        let r = crate::http::request(
+            "POST",
+            &url,
+            &[
+                ("x-antigravity-csrf-token", &self.csrf),
+                ("Content-Type", "application/json"),
+            ],
+            Some(body_str.as_str()),
+            self.timeout_s,
+        )
+        .with_context(|| format!("calling language server {method}"))?;
+        let (status, text) = (r.status, r.body);
         if !(200..300).contains(&status) {
             bail!(
                 "language server {method} returned HTTP {status}: {}",

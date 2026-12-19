@@ -19,6 +19,7 @@ const CLIENT_SECRET_PREFIX: &str = "GOCSPX-";
 const CONSUMER_CLIENT_PROJECT: &str = "1071006060591-";
 static CLIENT_ID_CACHE: OnceLock<Option<String>> = OnceLock::new();
 static CLIENT_SECRET_CACHE: OnceLock<Option<String>> = OnceLock::new();
+const UA: &str = concat!("agswitch/", env!("CARGO_PKG_VERSION"));
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const USERINFO_URL: &str = "https://www.googleapis.com/oauth2/v2/userinfo";
@@ -207,20 +208,6 @@ struct UserInfo {
     name: Option<String>,
 }
 
-fn http() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(30)))
-        .http_status_as_error(false)
-        .user_agent(format!("agswitch/{}", env!("CARGO_PKG_VERSION")))
-        .tls_config(
-            ureq::tls::TlsConfig::builder()
-                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-                .build(),
-        )
-        .build()
-        .into()
-}
-
 fn percent_encode(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for byte in input.bytes() {
@@ -294,7 +281,6 @@ fn open_browser(url: &str) -> bool {
 }
 
 pub fn refresh_token(config: &crate::model::Config, refresh_token: &str) -> RefreshOutcome {
-    let client = http();
     let id = config.oauth_client_id();
     let secret = config.oauth_client_secret();
     if id.is_empty() || secret.is_empty() {
@@ -310,18 +296,18 @@ pub fn refresh_token(config: &crate::model::Config, refresh_token: &str) -> Refr
         ("refresh_token", refresh_token),
         ("grant_type", "refresh_token"),
     ]);
-    let mut response = match client
-        .post(TOKEN_URL)
-        .header("Content-Type", "application/x-www-form-urlencoded")
-        .send(body.as_str())
-    {
-        Ok(r) => r,
+    let (status, text) = match crate::http::request(
+        "POST",
+        TOKEN_URL,
+        &[
+            ("Content-Type", "application/x-www-form-urlencoded"),
+            ("User-Agent", UA),
+        ],
+        Some(body.as_str()),
+        30,
+    ) {
+        Ok(r) => (r.status, r.body),
         Err(e) => return RefreshOutcome::Error(format!("token refresh failed: {e}")),
-    };
-    let status = response.status().as_u16();
-    let text = match response.body_mut().read_to_string() {
-        Ok(t) => t,
-        Err(e) => return RefreshOutcome::Error(format!("reading token response: {e}")),
     };
     if !(200..300).contains(&status) {
         let (reauth, msg) = parse_error(&text);
@@ -633,7 +619,6 @@ fn exchange_code(
     verifier: &str,
     redirect_uri: &str,
 ) -> Result<TokenData> {
-    let client = http();
     let id = config.oauth_client_id();
     let secret = config.oauth_client_secret();
     if id.is_empty() || secret.is_empty() {
@@ -647,16 +632,18 @@ fn exchange_code(
         ("redirect_uri", redirect_uri),
         ("grant_type", "authorization_code"),
     ]);
-    let mut response = client
-        .post(TOKEN_URL)
-        .header("Content-Type", "application/x-www-form-urlencoded")
-        .send(body.as_str())
-        .context("exchanging authorization code")?;
-    let status = response.status().as_u16();
-    let text = response
-        .body_mut()
-        .read_to_string()
-        .context("reading token response")?;
+    let r = crate::http::request(
+        "POST",
+        TOKEN_URL,
+        &[
+            ("Content-Type", "application/x-www-form-urlencoded"),
+            ("User-Agent", UA),
+        ],
+        Some(body.as_str()),
+        30,
+    )
+    .context("exchanging authorization code")?;
+    let (status, text) = (r.status, r.body);
     if !(200..300).contains(&status) {
         let (_, msg) = parse_error(&text);
         bail!("token exchange failed: {msg}");
@@ -677,17 +664,18 @@ fn exchange_code(
 }
 
 fn fetch_userinfo(access_token: &str) -> Result<UserInfo> {
-    let client = http();
-    let mut response = client
-        .get(USERINFO_URL)
-        .header("Authorization", format!("Bearer {access_token}"))
-        .call()
-        .context("fetching Google user info")?;
-    let status = response.status().as_u16();
-    let text = response
-        .body_mut()
-        .read_to_string()
-        .context("reading user info")?;
+    let r = crate::http::request(
+        "GET",
+        USERINFO_URL,
+        &[
+            ("Authorization", &format!("Bearer {access_token}")),
+            ("User-Agent", UA),
+        ],
+        None,
+        30,
+    )
+    .context("fetching Google user info")?;
+    let (status, text) = (r.status, r.body);
     if !(200..300).contains(&status) {
         bail!(
             "user info request failed: {}",

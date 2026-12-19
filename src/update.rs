@@ -7,10 +7,9 @@
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::Path;
 use std::time::Duration;
-use ureq::ResponseExt;
 
 pub const GITHUB_REPO: &str = "rohityadav-sas/agswitch";
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
@@ -48,66 +47,20 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
     )
 }
 
-fn http() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .user_agent(format!("ag/{CURRENT}"))
-        .timeout_connect(Some(Duration::from_secs(15)))
-        .timeout_global(Some(Duration::from_secs(60)))
-        .tls_config(
-            ureq::tls::TlsConfig::builder()
-                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-                .build(),
-        )
-        .build()
-        .into()
-}
-
-fn download_http() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .user_agent(format!("ag/{CURRENT}"))
-        .timeout_connect(Some(Duration::from_secs(15)))
-        // Some connections are slow but healthy; `download` retries a stalled
-        // attempt.
-        .timeout_global(Some(Duration::from_secs(900)))
-        .tls_config(
-            ureq::tls::TlsConfig::builder()
-                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-                .build(),
-        )
-        .build()
-        .into()
+fn ua() -> String {
+    format!("ag/{CURRENT}")
 }
 
 fn latest_tag() -> Result<String> {
-    let client: ureq::Agent = ureq::Agent::config_builder()
-        .user_agent(format!("ag/{CURRENT}"))
-        .timeout_connect(Some(Duration::from_secs(15)))
-        .timeout_global(Some(Duration::from_secs(60)))
-        .max_redirects(0)
-        .http_status_as_error(false)
-        .tls_config(
-            ureq::tls::TlsConfig::builder()
-                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-                .build(),
-        )
-        .build()
-        .into();
     let url = format!("https://github.com/{GITHUB_REPO}/releases/latest");
-    let response = client
-        .head(&url)
-        .call()
+    let response = crate::http::request("HEAD", &url, &[("User-Agent", &ua())], None, 60)
         .context("checking GitHub for the latest release")?;
-    let status = response.status().as_u16();
+    let status = response.status;
     ensure!(
         (200..400).contains(&status),
         "GitHub did not return the latest release (HTTP {status})"
     );
-    let target = response
-        .headers()
-        .get("location")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string)
-        .unwrap_or_else(|| response.get_uri().to_string());
+    let target = response.location.clone().unwrap_or_else(|| url.clone());
     let path = target
         .split('?')
         .next()
@@ -176,22 +129,14 @@ fn ensure_writable(exe: &Path) -> Result<()> {
     Ok(())
 }
 
-fn download_once(client: &ureq::Agent, url: &str, path: &Path) -> Result<()> {
-    let mut response = client
-        .get(url)
-        .call()
-        .with_context(|| format!("downloading {url}"))?;
-    let mut reader = response.body_mut().as_reader();
-    let mut file = File::create(path).with_context(|| format!("creating {}", path.display()))?;
-    std::io::copy(&mut reader, &mut file).with_context(|| format!("writing {}", path.display()))?;
-    file.flush()?;
-    Ok(())
+fn download_once(url: &str, path: &Path) -> Result<()> {
+    crate::http::download(url, path, &[("User-Agent", &ua())], 900)
 }
 
-fn download(client: &ureq::Agent, url: &str, path: &Path) -> Result<()> {
+fn download(url: &str, path: &Path) -> Result<()> {
     let mut last = None;
     for attempt in 0..3 {
-        match download_once(client, url, path) {
+        match download_once(url, path) {
             Ok(()) => return Ok(()),
             Err(error) => {
                 last = Some(error);
@@ -211,7 +156,6 @@ pub fn run() -> Result<UpdateOutcome> {
         "self-update is only supported on Linux x86_64. \
          Build from source for other platforms.",
     )?;
-    let client = http();
     let tag = latest_tag()?;
     let latest = tag.trim_start_matches('v').to_string();
     if !is_newer(&latest, CURRENT) {
@@ -233,16 +177,22 @@ pub fn run() -> Result<UpdateOutcome> {
     let result = (|| -> Result<()> {
         let base = format!("https://github.com/{GITHUB_REPO}/releases/download/{tag}");
         eprintln!("Downloading ag v{latest}...");
-        let download_client = download_http();
-        download(&download_client, &format!("{base}/{asset}"), &temp)?;
+        download(&format!("{base}/{asset}"), &temp)?;
 
-        let sums = client
-            .get(format!("{base}/SHA256SUMS"))
-            .call()
-            .context("downloading SHA256SUMS")?
-            .body_mut()
-            .read_to_string()
-            .context("reading SHA256SUMS")?;
+        let sums_resp = crate::http::request(
+            "GET",
+            &format!("{base}/SHA256SUMS"),
+            &[("User-Agent", &ua())],
+            None,
+            60,
+        )
+        .context("downloading SHA256SUMS")?;
+        ensure!(
+            (200..300).contains(&sums_resp.status),
+            "downloading SHA256SUMS failed (HTTP {})",
+            sums_resp.status
+        );
+        let sums = sums_resp.body;
         let expected = expected_sha(&sums, asset)
             .with_context(|| format!("SHA256SUMS has no entry for {asset}"))?;
         let actual = sha256_of(&temp)?;

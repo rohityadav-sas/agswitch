@@ -37,17 +37,15 @@ pub fn app_port() -> Option<u16> {
 /// Ask the Antigravity window to reload its renderer, leaving the app and its
 /// language server running.
 pub fn reload_renderer(port: u16) -> Result<()> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_millis(900)))
-        .build()
-        .into();
-    let text = agent
-        .get(format!("http://127.0.0.1:{port}/json/list"))
-        .call()
-        .context("connecting to Antigravity's DevTools port")?
-        .body_mut()
-        .read_to_string()
-        .context("reading Antigravity's DevTools targets")?;
+    let text = crate::http::request(
+        "GET",
+        &format!("http://127.0.0.1:{port}/json/list"),
+        &[],
+        None,
+        1,
+    )
+    .context("connecting to Antigravity's DevTools port")?
+    .body;
     let targets: Vec<Value> =
         serde_json::from_str(&text).context("parsing Antigravity's DevTools targets")?;
 
