@@ -580,7 +580,7 @@ fn exchange_code(
     if t.refresh_token.is_none() {
         bail!(
             "Google did not return a refresh token. Remove ag's access at \
-             myaccount.google.com/permissions and try again, or use `ag add --via-cli`."
+             myaccount.google.com/permissions and try again."
         );
     }
     Ok(TokenData {

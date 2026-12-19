@@ -28,7 +28,7 @@ fn paint(text: &str, code: &str) -> String {
     format!("\x1b[{code}m{text}\x1b[0m")
 }
 
-/// Minimal ANSI styling that honors `--no-color`, `NO_COLOR`, and pipes.
+/// Minimal ANSI styling that honors `NO_COLOR` and pipes.
 pub trait Styled {
     fn bold(&self) -> String;
     fn dimmed(&self) -> String;
