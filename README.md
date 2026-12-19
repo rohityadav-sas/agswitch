@@ -10,15 +10,11 @@
 
 ## 🚀 Installation
 
-**Linux x86_64** — paste this in your terminal:
+**Quick install (Linux)**
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/rohityadav-sas/agswitch/main/install.sh | sh
 ```
-
-Then run `ag` to see your accounts. You’ll need the **Antigravity desktop app** (the Hub app, not the IDE) and a running **system keyring** such as GNOME Keyring.
-
-Update anytime with `ag update`.
 
 <p align="center">
   <img src="assets/readme/usage.svg" alt="ag table showing weekly and 5-hour quota for five accounts" width="100%">
