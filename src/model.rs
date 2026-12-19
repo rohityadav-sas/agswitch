@@ -1,6 +1,5 @@
 use anyhow::{Result, bail};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -67,7 +66,7 @@ impl Credential {
             .unwrap_or(true)
     }
 
-    pub fn expires_at(&self) -> Option<DateTime<Utc>> {
+    pub fn expires_at(&self) -> Option<i64> {
         self.token()
             .and_then(|t| t.get("expiry"))
             .and_then(Value::as_str)
@@ -76,7 +75,7 @@ impl Credential {
 
     pub fn is_expiring(&self, within: Duration) -> bool {
         match self.expires_at() {
-            Some(exp) => exp <= Utc::now() + chrono::Duration::seconds(within.as_secs() as i64),
+            Some(exp) => exp <= util::now_ts() + within.as_secs() as i64,
             None => true,
         }
     }
@@ -96,12 +95,11 @@ impl Credential {
         {
             self.value["token"] = json!({});
         }
-        let expiry = Utc::now()
-            + chrono::Duration::seconds(expires_in.max(1)).max(chrono::Duration::seconds(1));
+        let expiry = util::now_ts() + expires_in.max(1);
         self.value["token"]["access_token"] = json!(access_token);
         self.value["token"]["token_type"] = json!("Bearer");
         self.value["token"]["expires_in"] = json!(expires_in.max(1));
-        self.value["token"]["expiry"] = json!(expiry.to_rfc3339_opts(SecondsFormat::Nanos, true));
+        self.value["token"]["expiry"] = json!(util::format_rfc3339(expiry, 0));
         if let Some(rt) = refresh_token {
             self.value["token"]["refresh_token"] = json!(rt);
         }
@@ -280,11 +278,10 @@ pub fn resolve_index(accounts: &[SavedAccount], query: &str) -> Result<usize> {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SortBy {
     /// Saved account order
     #[default]
-    #[value(skip)]
     Default,
     /// Remaining quota (highest first by default)
     Quota,

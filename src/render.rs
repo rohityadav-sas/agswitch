@@ -79,8 +79,8 @@ fn bucket_pct(bucket: &QuotaBucket) -> u8 {
 }
 
 fn reset_secs(bucket: &QuotaBucket) -> Option<i64> {
-    let dt = util::parse_rfc3339(bucket.reset_time.as_deref()?)?;
-    Some((dt - chrono::Utc::now()).num_seconds().max(0))
+    let ts = util::parse_rfc3339(bucket.reset_time.as_deref()?)?;
+    Some((ts - util::now_ts()).max(0))
 }
 
 fn fmt_dur(secs: i64) -> String {
@@ -902,8 +902,7 @@ mod tests {
         ];
         set_reset(
             &mut views,
-            (chrono::Utc::now() + chrono::Duration::days(4) + chrono::Duration::hours(1))
-                .to_rfc3339(),
+            util::format_rfc3339(util::now_ts() + 4 * 86_400 + 3_600, 0),
         );
         let visible: Vec<&AccountView> = views.iter().collect();
         let text = compact_lines(&visible, true, 0).join("\n");
@@ -919,8 +918,7 @@ mod tests {
         let mut views = vec![view(1, "alice@gmail.com", 0.0)];
         set_reset(
             &mut views,
-            (chrono::Utc::now() + chrono::Duration::days(4) + chrono::Duration::hours(2))
-                .to_rfc3339(),
+            util::format_rfc3339(util::now_ts() + 4 * 86_400 + 3_600 + 1_800, 0),
         );
         let visible: Vec<&AccountView> = views.iter().collect();
         let text = table_lines(&visible, 0).join("\n");
@@ -928,10 +926,8 @@ mod tests {
         assert!(!text.contains("wk in"));
         assert!(!text.contains('↻'));
 
-        let wk_reset =
-            (chrono::Utc::now() + chrono::Duration::days(3) + chrono::Duration::hours(23))
-                .to_rfc3339();
-        let five_reset = (chrono::Utc::now() + chrono::Duration::minutes(13)).to_rfc3339();
+        let wk_reset = util::format_rfc3339(util::now_ts() + 3 * 86_400 + 23 * 3_600, 0);
+        let five_reset = util::format_rfc3339(util::now_ts() + 12 * 60 + 30, 0);
         let pro_partial = AccountView {
             number: 2,
             email: "bob@gmail.com".into(),

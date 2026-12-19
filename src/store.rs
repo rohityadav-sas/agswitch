@@ -19,34 +19,316 @@ const ACCOUNT_USER_PREFIX: &str = "account:";
 const INDEX_USER: &str = "index";
 const INDEX_VERSION: u32 = 2;
 
-fn entry(service: &str, user: &str) -> Result<keyring::Entry> {
-    keyring::Entry::new(service, user)
-        .with_context(|| format!("opening keyring entry {service}/{user}"))
+/// Lightweight Linux Secret Service backend using `libsecret-1.so.0` via
+/// `dlopen` (zero build-time C linkage) with `secret-tool` CLI fallback.
+///
+/// Uses the exact same attributes (`service`, `username`), default collection,
+/// and `keyring:{user}@{service}` label as `keyring = "4"` so existing entries
+/// remain 100% readable and writable without migration.
+mod secret_store {
+    use anyhow::{Context, Result, anyhow, bail};
+    use std::ffi::{CStr, CString, c_char, c_int, c_void};
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    use std::ptr;
+    use std::sync::OnceLock;
+
+    const SECRET_SCHEMA_DONT_MATCH_NAME: c_int = 1 << 1;
+    const SECRET_SCHEMA_ATTRIBUTE_STRING: c_int = 0;
+
+    #[repr(C)]
+    struct GError {
+        domain: u32,
+        code: c_int,
+        message: *const c_char,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SecretSchemaAttribute {
+        name: *const c_char,
+        attr_type: c_int,
+    }
+
+    #[repr(C)]
+    struct SecretSchema {
+        name: *const c_char,
+        flags: c_int,
+        attributes: [SecretSchemaAttribute; 32],
+        reserved: c_int,
+        reserved1: *mut c_void,
+        reserved2: *mut c_void,
+        reserved3: *mut c_void,
+        reserved4: *mut c_void,
+        reserved5: *mut c_void,
+        reserved6: *mut c_void,
+        reserved7: *mut c_void,
+    }
+
+    // SAFETY: The pointers inside `SCHEMA` point exclusively to `'static`
+    // C string literals or null and are never mutated.
+    unsafe impl Send for SecretSchema {}
+    unsafe impl Sync for SecretSchema {}
+
+    type LookupFn = unsafe extern "C" fn(
+        *const SecretSchema,
+        *mut c_void,
+        *mut *mut GError,
+        ...
+    ) -> *mut c_char;
+    type StoreFn = unsafe extern "C" fn(
+        *const SecretSchema,
+        *const c_char,
+        *const c_char,
+        *const c_char,
+        *mut c_void,
+        *mut *mut GError,
+        ...
+    ) -> c_int;
+    type ClearFn =
+        unsafe extern "C" fn(*const SecretSchema, *mut c_void, *mut *mut GError, ...) -> c_int;
+    type FreePasswordFn = unsafe extern "C" fn(*mut c_char);
+    type FreeErrorFn = unsafe extern "C" fn(*mut GError);
+
+    struct LibSecret {
+        lookup: LookupFn,
+        store: StoreFn,
+        clear: ClearFn,
+        free_password: FreePasswordFn,
+        free_error: FreeErrorFn,
+    }
+
+    fn schema() -> &'static SecretSchema {
+        static SCHEMA: OnceLock<SecretSchema> = OnceLock::new();
+        SCHEMA.get_or_init(|| {
+            let mut attributes = [SecretSchemaAttribute {
+                name: ptr::null(),
+                attr_type: 0,
+            }; 32];
+            attributes[0] = SecretSchemaAttribute {
+                name: c"service".as_ptr(),
+                attr_type: SECRET_SCHEMA_ATTRIBUTE_STRING,
+            };
+            attributes[1] = SecretSchemaAttribute {
+                name: c"username".as_ptr(),
+                attr_type: SECRET_SCHEMA_ATTRIBUTE_STRING,
+            };
+            SecretSchema {
+                name: c"org.freedesktop.Secret.Generic".as_ptr(),
+                flags: SECRET_SCHEMA_DONT_MATCH_NAME,
+                attributes,
+                reserved: 0,
+                reserved1: ptr::null_mut(),
+                reserved2: ptr::null_mut(),
+                reserved3: ptr::null_mut(),
+                reserved4: ptr::null_mut(),
+                reserved5: ptr::null_mut(),
+                reserved6: ptr::null_mut(),
+                reserved7: ptr::null_mut(),
+            }
+        })
+    }
+
+    fn libsecret() -> Option<&'static LibSecret> {
+        static LIB: OnceLock<Option<LibSecret>> = OnceLock::new();
+        LIB.get_or_init(|| unsafe {
+            let handle = libc::dlopen(
+                c"libsecret-1.so.0".as_ptr(),
+                libc::RTLD_LAZY | libc::RTLD_LOCAL,
+            );
+            if handle.is_null() {
+                return None;
+            }
+            let lookup = libc::dlsym(handle, c"secret_password_lookup_sync".as_ptr());
+            let store = libc::dlsym(handle, c"secret_password_store_sync".as_ptr());
+            let clear = libc::dlsym(handle, c"secret_password_clear_sync".as_ptr());
+            let free_password = libc::dlsym(handle, c"secret_password_free".as_ptr());
+            let free_error = libc::dlsym(handle, c"g_error_free".as_ptr());
+            if lookup.is_null()
+                || store.is_null()
+                || clear.is_null()
+                || free_password.is_null()
+                || free_error.is_null()
+            {
+                return None;
+            }
+            Some(LibSecret {
+                lookup: std::mem::transmute::<*mut c_void, LookupFn>(lookup),
+                store: std::mem::transmute::<*mut c_void, StoreFn>(store),
+                clear: std::mem::transmute::<*mut c_void, ClearFn>(clear),
+                free_password: std::mem::transmute::<*mut c_void, FreePasswordFn>(free_password),
+                free_error: std::mem::transmute::<*mut c_void, FreeErrorFn>(free_error),
+            })
+        })
+        .as_ref()
+    }
+
+    unsafe fn take_gerror(lib: &LibSecret, err: *mut GError) -> anyhow::Error {
+        let msg = unsafe {
+            if !err.is_null() && !(*err).message.is_null() {
+                CStr::from_ptr((*err).message)
+                    .to_string_lossy()
+                    .into_owned()
+            } else {
+                "unknown Secret Service error".into()
+            }
+        };
+        if !err.is_null() {
+            unsafe { (lib.free_error)(err) };
+        }
+        anyhow!("{msg}")
+    }
+
+    pub fn get(service: &str, user: &str) -> Result<Option<String>> {
+        if let Some(lib) = libsecret() {
+            let c_service = CString::new(service)?;
+            let c_user = CString::new(user)?;
+            let mut err: *mut GError = ptr::null_mut();
+            let secret = unsafe {
+                (lib.lookup)(
+                    schema(),
+                    ptr::null_mut(),
+                    &mut err,
+                    c"service".as_ptr(),
+                    c_service.as_ptr(),
+                    c"username".as_ptr(),
+                    c_user.as_ptr(),
+                    ptr::null::<c_char>(),
+                )
+            };
+            if !err.is_null() {
+                return Err(unsafe { take_gerror(lib, err) });
+            }
+            if secret.is_null() {
+                return Ok(None);
+            }
+            let text = unsafe { CStr::from_ptr(secret).to_string_lossy().into_owned() };
+            unsafe { (lib.free_password)(secret) };
+            return Ok(Some(text));
+        }
+
+        let output = Command::new("secret-tool")
+            .args(["lookup", "service", service, "username", user])
+            .output()
+            .context("neither libsecret-1.so.0 nor secret-tool is available")?;
+        if output.status.success() {
+            return Ok(Some(String::from_utf8_lossy(&output.stdout).into_owned()));
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.trim().is_empty() {
+            Ok(None)
+        } else {
+            bail!("{}", stderr.trim())
+        }
+    }
+
+    pub fn set(service: &str, user: &str, password: &str) -> Result<()> {
+        let label = format!("keyring:{user}@{service}");
+        if let Some(lib) = libsecret() {
+            let c_service = CString::new(service)?;
+            let c_user = CString::new(user)?;
+            let c_label = CString::new(label)?;
+            let c_password = CString::new(password)?;
+            let mut err: *mut GError = ptr::null_mut();
+            let ok = unsafe {
+                (lib.store)(
+                    schema(),
+                    c"default".as_ptr(),
+                    c_label.as_ptr(),
+                    c_password.as_ptr(),
+                    ptr::null_mut(),
+                    &mut err,
+                    c"service".as_ptr(),
+                    c_service.as_ptr(),
+                    c"username".as_ptr(),
+                    c_user.as_ptr(),
+                    ptr::null::<c_char>(),
+                )
+            };
+            if !err.is_null() {
+                return Err(unsafe { take_gerror(lib, err) });
+            }
+            if ok == 0 {
+                bail!("Secret Service refused to store the keyring item");
+            }
+            return Ok(());
+        }
+
+        let mut child = Command::new("secret-tool")
+            .args([
+                "store", "--label", &label, "service", service, "username", user,
+            ])
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("neither libsecret-1.so.0 nor secret-tool is available")?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(password.as_bytes())?;
+        }
+        let output = child.wait_with_output()?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            bail!("secret-tool store failed: {}", stderr.trim());
+        }
+        Ok(())
+    }
+
+    pub fn delete(service: &str, user: &str) -> Result<()> {
+        if let Some(lib) = libsecret() {
+            let c_service = CString::new(service)?;
+            let c_user = CString::new(user)?;
+            let mut err: *mut GError = ptr::null_mut();
+            unsafe {
+                (lib.clear)(
+                    schema(),
+                    ptr::null_mut(),
+                    &mut err,
+                    c"service".as_ptr(),
+                    c_service.as_ptr(),
+                    c"username".as_ptr(),
+                    c_user.as_ptr(),
+                    ptr::null::<c_char>(),
+                );
+            }
+            if !err.is_null() {
+                return Err(unsafe { take_gerror(lib, err) });
+            }
+            return Ok(());
+        }
+
+        let output = Command::new("secret-tool")
+            .args(["clear", "service", service, "username", user])
+            .output()
+            .context("neither libsecret-1.so.0 nor secret-tool is available")?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if !stderr.trim().is_empty() {
+                bail!("secret-tool clear failed: {}", stderr.trim());
+            }
+        }
+        Ok(())
+    }
 }
 
 pub fn read_active_credential() -> Result<Option<Credential>> {
-    let e = entry(ACTIVE_SERVICE, ACTIVE_USER)?;
-    match e.get_password() {
-        Ok(text) => Ok(Some(Credential::parse(&text).with_context(
+    match secret_store::get(ACTIVE_SERVICE, ACTIVE_USER)
+        .context("reading the Antigravity keyring item")?
+    {
+        Some(text) => Ok(Some(Credential::parse(&text).with_context(
             || "the Antigravity keyring item contains unexpected JSON",
         )?)),
-        Err(keyring::Error::NoEntry) => Ok(None),
-        Err(e) => Err(e).context("reading the Antigravity keyring item"),
+        None => Ok(None),
     }
 }
 
 pub fn write_active_credential(cred: &Credential) -> Result<()> {
-    let e = entry(ACTIVE_SERVICE, ACTIVE_USER)?;
-    e.set_password(&cred.to_text())
+    secret_store::set(ACTIVE_SERVICE, ACTIVE_USER, &cred.to_text())
         .context("writing the Antigravity keyring item")
 }
 
 pub fn delete_active_credential() -> Result<()> {
-    let e = entry(ACTIVE_SERVICE, ACTIVE_USER)?;
-    match e.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-        Err(e) => Err(e).context("deleting the Antigravity keyring item"),
-    }
+    secret_store::delete(ACTIVE_SERVICE, ACTIVE_USER)
+        .context("deleting the Antigravity keyring item")
 }
 
 /// Metadata for one saved account. The credential itself lives in its own
@@ -131,46 +413,42 @@ fn read_index() -> Result<Option<VaultIndex>> {
 }
 
 fn read_index_backup() -> Result<Option<VaultIndex>> {
-    let e = entry(VAULT_SERVICE, INDEX_USER)?;
-    match e.get_password() {
-        Ok(text) => Ok(Some(serde_json::from_str(&text).context(
+    match secret_store::get(VAULT_SERVICE, INDEX_USER)
+        .context("reading the saved-account index backup from the keyring")?
+    {
+        Some(text) => Ok(Some(serde_json::from_str(&text).context(
             "the saved-account index backup in the keyring is not valid JSON",
         )?)),
-        Err(keyring::Error::NoEntry) => Ok(None),
-        Err(e) => Err(e).context("reading the saved-account index backup from the keyring"),
+        None => Ok(None),
     }
 }
 
 fn write_index_backup(index: &VaultIndex) -> Result<()> {
-    let e = entry(VAULT_SERVICE, INDEX_USER)?;
-    e.set_password(&serde_json::to_string(index)?)
+    secret_store::set(VAULT_SERVICE, INDEX_USER, &serde_json::to_string(index)?)
         .context("writing the saved-account index backup to the keyring")
 }
 
 fn read_account_credential(email: &str) -> Result<Option<Value>> {
-    let e = entry(VAULT_SERVICE, &account_user(email))?;
-    match e.get_password() {
-        Ok(text) => match serde_json::from_str::<Value>(&text) {
+    match secret_store::get(VAULT_SERVICE, &account_user(email))
+        .with_context(|| format!("reading the saved credential for {email}"))?
+    {
+        Some(text) => match serde_json::from_str::<Value>(&text) {
             Ok(value) if value.get("token").map(Value::is_object).unwrap_or(false) => {
                 Ok(Some(value))
             }
             _ => Ok(None),
         },
-        Err(keyring::Error::NoEntry) => Ok(None),
-        Err(e) => Err(e).with_context(|| format!("reading the saved credential for {email}")),
+        None => Ok(None),
     }
 }
 
 fn write_account_credential(email: &str, credential: &Credential) -> Result<()> {
-    let e = entry(VAULT_SERVICE, &account_user(email))?;
-    e.set_password(&credential.to_text())
+    secret_store::set(VAULT_SERVICE, &account_user(email), &credential.to_text())
         .with_context(|| format!("saving the credential for {email}"))
 }
 
 fn delete_account_credential(email: &str) {
-    if let Ok(e) = entry(VAULT_SERVICE, &account_user(email)) {
-        let _ = e.delete_credential();
-    }
+    let _ = secret_store::delete(VAULT_SERVICE, &account_user(email));
 }
 
 fn vault_from_index(index: VaultIndex) -> Result<Vault> {
@@ -200,16 +478,16 @@ fn vault_from_index(index: VaultIndex) -> Result<Vault> {
 }
 
 fn read_legacy_vault() -> Result<Option<Vault>> {
-    let e = entry(VAULT_SERVICE, LEGACY_VAULT_USER)?;
-    match e.get_password() {
-        Ok(text) => {
+    match secret_store::get(VAULT_SERVICE, LEGACY_VAULT_USER)
+        .context("reading the legacy agswitch vault from the keyring")?
+    {
+        Some(text) => {
             let mut vault: Vault = serde_json::from_str(&text)
                 .context("the legacy agswitch vault in the keyring is not valid JSON")?;
             vault.sort();
             Ok(Some(vault))
         }
-        Err(keyring::Error::NoEntry) => Ok(None),
-        Err(e) => Err(e).context("reading the legacy agswitch vault from the keyring"),
+        None => Ok(None),
     }
 }
 

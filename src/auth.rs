@@ -1,16 +1,14 @@
 use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use rand::RngCore;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
-use url::Url;
 
 use crate::model::{Credential, SavedAccount};
 use crate::ui;
@@ -209,19 +207,94 @@ struct UserInfo {
     name: Option<String>,
 }
 
-fn http() -> Result<reqwest::blocking::Client> {
-    reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(30))
+fn http() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(30)))
+        .http_status_as_error(false)
         .user_agent(format!("agswitch/{}", env!("CARGO_PKG_VERSION")))
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                .build(),
+        )
         .build()
-        .context("creating HTTP client")
+        .into()
+}
+
+fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            _ => {
+                const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                out.push('%');
+                out.push(HEX[(byte >> 4) as usize] as char);
+                out.push(HEX[(byte & 0x0f) as usize] as char);
+            }
+        }
+    }
+    out
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn encode_form(pairs: &[(&str, &str)]) -> String {
+    let mut out = String::new();
+    for (i, (k, v)) in pairs.iter().enumerate() {
+        if i > 0 {
+            out.push('&');
+        }
+        out.push_str(&percent_encode(k));
+        out.push('=');
+        out.push_str(&percent_encode(v));
+    }
+    out
+}
+
+fn open_browser(url: &str) -> bool {
+    Command::new("xdg-open")
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .is_ok()
 }
 
 pub fn refresh_token(config: &crate::model::Config, refresh_token: &str) -> RefreshOutcome {
-    let client = match http() {
-        Ok(c) => c,
-        Err(e) => return RefreshOutcome::Error(e.to_string()),
-    };
+    let client = http();
     let id = config.oauth_client_id();
     let secret = config.oauth_client_secret();
     if id.is_empty() || secret.is_empty() {
@@ -231,21 +304,26 @@ pub fn refresh_token(config: &crate::model::Config, refresh_token: &str) -> Refr
                 .into(),
         );
     }
-    let mut form = HashMap::new();
-    form.insert("client_id", id.as_str());
-    form.insert("client_secret", secret.as_str());
-    form.insert("refresh_token", refresh_token);
-    form.insert("grant_type", "refresh_token");
-    let response = match client.post(TOKEN_URL).form(&form).send() {
+    let body = encode_form(&[
+        ("client_id", id.as_str()),
+        ("client_secret", secret.as_str()),
+        ("refresh_token", refresh_token),
+        ("grant_type", "refresh_token"),
+    ]);
+    let mut response = match client
+        .post(TOKEN_URL)
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .send(body.as_str())
+    {
         Ok(r) => r,
         Err(e) => return RefreshOutcome::Error(format!("token refresh failed: {e}")),
     };
-    let status = response.status();
-    let text = match response.text() {
+    let status = response.status().as_u16();
+    let text = match response.body_mut().read_to_string() {
         Ok(t) => t,
         Err(e) => return RefreshOutcome::Error(format!("reading token response: {e}")),
     };
-    if !status.is_success() {
+    if !(200..300).contains(&status) {
         let (reauth, msg) = parse_error(&text);
         return if reauth {
             RefreshOutcome::ReauthRequired(msg)
@@ -323,26 +401,26 @@ pub fn add_account(
     let verifier = random_urlsafe(48);
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
     let state = random_urlsafe(24);
+    let scopes = SCOPES.join(" ");
 
-    let mut url = Url::parse(AUTH_URL)?;
-    {
-        let mut q = url.query_pairs_mut();
-        q.append_pair("client_id", &client_id);
-        q.append_pair("redirect_uri", &redirect_uri);
-        q.append_pair("response_type", "code");
-        q.append_pair("scope", &SCOPES.join(" "));
-        q.append_pair("access_type", "offline");
-        q.append_pair("prompt", "select_account consent");
-        q.append_pair("include_granted_scopes", "true");
-        q.append_pair("code_challenge", &challenge);
-        q.append_pair("code_challenge_method", "S256");
-        q.append_pair("state", &state);
-        if let Some(email) = email_hint.filter(|e| !e.trim().is_empty()) {
-            q.append_pair("login_hint", email.trim());
-        }
+    let mut params = vec![
+        ("client_id", client_id.as_str()),
+        ("redirect_uri", redirect_uri.as_str()),
+        ("response_type", "code"),
+        ("scope", scopes.as_str()),
+        ("access_type", "offline"),
+        ("prompt", "select_account consent"),
+        ("include_granted_scopes", "true"),
+        ("code_challenge", challenge.as_str()),
+        ("code_challenge_method", "S256"),
+        ("state", state.as_str()),
+    ];
+    if let Some(email) = email_hint.map(str::trim).filter(|e| !e.is_empty()) {
+        params.push(("login_hint", email));
     }
+    let url = format!("{AUTH_URL}?{}", encode_form(&params));
 
-    let opened = open::that(url.as_str()).is_ok();
+    let opened = open_browser(&url);
     if !opened {
         if show_ui {
             ui::status(
@@ -395,7 +473,7 @@ pub fn add_account(
 
 fn random_urlsafe(len: usize) -> String {
     let mut buf = vec![0u8; len];
-    rand::rng().fill_bytes(&mut buf);
+    util::fill_random(&mut buf);
     URL_SAFE_NO_PAD.encode(buf)
 }
 
@@ -479,12 +557,12 @@ fn handle_callback_connection(
     }
     let request = String::from_utf8_lossy(&buf[..n]);
     let first = request.lines().next().unwrap_or("");
-    let path = first.split_whitespace().nth(1).unwrap_or("/");
-    let Ok(url) = Url::parse(&format!("http://127.0.0.1{path}")) else {
-        let _ = respond(&mut stream, 400, "Bad request");
-        return None;
+    let raw_target = first.split_whitespace().nth(1).unwrap_or("/");
+    let (path, query) = match raw_target.split_once('?') {
+        Some((p, q)) => (p, q),
+        None => (raw_target, ""),
     };
-    if url.path() != CALLBACK_PATH {
+    if path != CALLBACK_PATH {
         let _ = respond(&mut stream, 404, "Not found");
         return None;
     }
@@ -492,12 +570,15 @@ fn handle_callback_connection(
     let mut state = None;
     let mut error = None;
     let mut error_desc = None;
-    for (k, v) in url.query_pairs() {
-        match k.as_ref() {
-            "code" => code = Some(v.to_string()),
-            "state" => state = Some(v.to_string()),
-            "error" => error = Some(v.to_string()),
-            "error_description" => error_desc = Some(v.to_string()),
+    for pair in query.split('&').filter(|s| !s.is_empty()) {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = percent_decode(k);
+        let val = percent_decode(v);
+        match key.as_str() {
+            "code" => code = Some(val),
+            "state" => state = Some(val),
+            "error" => error = Some(val),
+            "error_description" => error_desc = Some(val),
             _ => {}
         }
     }
@@ -552,27 +633,31 @@ fn exchange_code(
     verifier: &str,
     redirect_uri: &str,
 ) -> Result<TokenData> {
-    let client = http()?;
+    let client = http();
     let id = config.oauth_client_id();
     let secret = config.oauth_client_secret();
     if id.is_empty() || secret.is_empty() {
         bail!("could not detect Antigravity's OAuth client");
     }
-    let mut form = HashMap::new();
-    form.insert("client_id", id.as_str());
-    form.insert("client_secret", secret.as_str());
-    form.insert("code", code);
-    form.insert("code_verifier", verifier);
-    form.insert("redirect_uri", redirect_uri);
-    form.insert("grant_type", "authorization_code");
-    let response = client
+    let body = encode_form(&[
+        ("client_id", id.as_str()),
+        ("client_secret", secret.as_str()),
+        ("code", code),
+        ("code_verifier", verifier),
+        ("redirect_uri", redirect_uri),
+        ("grant_type", "authorization_code"),
+    ]);
+    let mut response = client
         .post(TOKEN_URL)
-        .form(&form)
-        .send()
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .send(body.as_str())
         .context("exchanging authorization code")?;
-    let status = response.status();
-    let text = response.text().context("reading token response")?;
-    if !status.is_success() {
+    let status = response.status().as_u16();
+    let text = response
+        .body_mut()
+        .read_to_string()
+        .context("reading token response")?;
+    if !(200..300).contains(&status) {
         let (_, msg) = parse_error(&text);
         bail!("token exchange failed: {msg}");
     }
@@ -592,15 +677,18 @@ fn exchange_code(
 }
 
 fn fetch_userinfo(access_token: &str) -> Result<UserInfo> {
-    let client = http()?;
-    let response = client
+    let client = http();
+    let mut response = client
         .get(USERINFO_URL)
-        .bearer_auth(access_token)
-        .send()
+        .header("Authorization", format!("Bearer {access_token}"))
+        .call()
         .context("fetching Google user info")?;
-    let status = response.status();
-    let text = response.text().context("reading user info")?;
-    if !status.is_success() {
+    let status = response.status().as_u16();
+    let text = response
+        .body_mut()
+        .read_to_string()
+        .context("reading user info")?;
+    if !(200..300).contains(&status) {
         bail!(
             "user info request failed: {}",
             util::truncate_display(&text, 240)

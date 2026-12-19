@@ -46,9 +46,9 @@ fn storage_path() -> Result<PathBuf> {
     if let Some(dir) = user_data_dir() {
         return Ok(dir.join("app_storage.json"));
     }
-    let config = directories::BaseDirs::new()
-        .map(|b| b.config_dir().to_path_buf())
-        .or_else(|| std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from))
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
         .context("could not locate the user configuration directory")?;
     Ok(config.join("Antigravity").join("app_storage.json"))

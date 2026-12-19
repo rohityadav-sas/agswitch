@@ -1,5 +1,23 @@
 # Changelog
 
+## 3.0.0 - 2026-12-19
+
+### Changed
+
+- Rebuilt the runtime stack for an ultra-minimal release binary, reducing
+  `ag-linux-x86_64` from 4.7 MB to 2.0 MB (-57%) with zero feature loss.
+- Replaced `reqwest` (and `tokio`/`hyper`/`tower`) with `ureq` v3 using
+  `rustls` + `ring` + `platform-verifier`.
+- Replaced `keyring` (and `zbus`/`async-io`) with a direct `libsecret-1.so.0`
+  `dlopen` backend (plus `secret-tool` fallback) using the exact same Secret
+  Service attributes and labels for full backward compatibility.
+- Replaced `clap` with a lightweight hand-written CLI parser, `tungstenite`
+  with a minimal RFC 6455 localhost WebSocket client, and `chrono`, `url`,
+  `open`, `directories`, `fs2`, `rand`, `thiserror`, and `self-replace` with
+  minimal `std`/`libc` helpers.
+- Enabled fat LTO (`lto = true`) in the release profile and deduplicated
+  `base64` to v0.23.
+
 ## 2.0.0 - 2026-12-19
 
 ### Changed

@@ -188,12 +188,7 @@ fn views_from(
         let token_expires_at = credential
             .as_ref()
             .and_then(|c| c.expires_at())
-            .map(|d| d.timestamp())
-            .or_else(|| {
-                active_cred
-                    .and_then(|c| c.expires_at())
-                    .map(|d| d.timestamp())
-            })
+            .or_else(|| active_cred.and_then(|c| c.expires_at()))
             .or_else(|| cache.and_then(|c| c.token_expires_at));
         let refresh_token_present = credential
             .as_ref()
@@ -289,7 +284,7 @@ fn refresh_one(job: Job, config: &Config, api: &ApiClient) -> AccountFetch {
         ));
         name = None;
     }
-    let mut token_expires_at = cred.expires_at().map(|d| d.timestamp());
+    let mut token_expires_at = cred.expires_at();
 
     let mut tier = job.cached_tier.clone();
     let mut tier_fetched_at = job.tier_fetched_at;
@@ -329,7 +324,7 @@ fn refresh_one(job: Job, config: &Config, api: &ApiClient) -> AccountFetch {
                                 t.refresh_token.as_deref(),
                                 t.id_token.as_deref(),
                             );
-                            token_expires_at = cred.expires_at().map(|d| d.timestamp());
+                            token_expires_at = cred.expires_at();
                             credential_valid = cred.belongs_to(&job.email);
                             if !credential_valid {
                                 error = Some(format!(
@@ -691,7 +686,7 @@ where
                 .as_ref()
                 .and_then(|credential| credential.expires_at())
             {
-                cache.token_expires_at = Some(expiry.timestamp());
+                cache.token_expires_at = Some(expiry);
             }
             if let Some(quota) = quota {
                 let cache = state.cache_for(&reported);

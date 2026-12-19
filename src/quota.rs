@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
+use std::fmt;
 use std::time::Duration;
 
 use crate::model::{Config, Credential, QuotaData};
@@ -9,29 +10,44 @@ use crate::util::{DaemonInfo, arch_name, os_name};
 pub const DEFAULT_PROJECT: &str = "aicode-consumers";
 const BASE: &str = "https://daily-cloudcode-pa.googleapis.com/v1internal";
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug)]
 pub enum QuotaError {
-    #[error("access token expired or invalid")]
     Unauthorized,
-    #[error("quota API rejected the request: {0}")]
     Forbidden(String),
-    #[error("{0}")]
     Other(String),
 }
 
+impl fmt::Display for QuotaError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unauthorized => write!(f, "access token expired or invalid"),
+            Self::Forbidden(msg) => write!(f, "quota API rejected the request: {msg}"),
+            Self::Other(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+impl std::error::Error for QuotaError {}
+
 #[derive(Clone)]
 pub struct ApiClient {
-    http: reqwest::blocking::Client,
+    http: ureq::Agent,
     version: String,
 }
 
 impl ApiClient {
     pub fn new(config: &Config) -> Result<Self> {
-        let http = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(30))
+        let http: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(30)))
+            .http_status_as_error(false)
             .user_agent(format!("agswitch/{}", env!("CARGO_PKG_VERSION")))
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                    .build(),
+            )
             .build()
-            .context("creating quota HTTP client")?;
+            .into();
         Ok(Self {
             http,
             version: config.ua_version(),
@@ -51,29 +67,30 @@ impl ApiClient {
     fn call(&self, path: &str, cred: &Credential, body: Value) -> Result<Value, QuotaError> {
         let token = cred.access_token().ok_or(QuotaError::Unauthorized)?;
         let ua = self.user_agent(cred.auth_method());
-        let response = self
+        let body_str = serde_json::to_string(&body)
+            .map_err(|e| QuotaError::Other(format!("serializing {path} request: {e}")))?;
+        let mut response = self
             .http
             .post(format!("{BASE}:{path}"))
-            .bearer_auth(token)
-            .header(reqwest::header::USER_AGENT, ua)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .json(&body)
-            .send()
+            .header("Authorization", format!("Bearer {token}"))
+            .header("User-Agent", &ua)
+            .header("Content-Type", "application/json")
+            .send(body_str.as_str())
             .map_err(|e| QuotaError::Other(format!("request to {path} failed: {e}")))?;
-        let status = response.status();
+        let status = response.status().as_u16();
         let text = response
-            .text()
+            .body_mut()
+            .read_to_string()
             .map_err(|e| QuotaError::Other(format!("reading {path} response: {e}")))?;
-        if status == reqwest::StatusCode::UNAUTHORIZED {
+        if status == 401 {
             return Err(QuotaError::Unauthorized);
         }
-        if status == reqwest::StatusCode::FORBIDDEN {
+        if status == 403 {
             return Err(QuotaError::Forbidden(util::truncate_display(&text, 400)));
         }
-        if !status.is_success() {
+        if !(200..300).contains(&status) {
             return Err(QuotaError::Other(format!(
-                "HTTP {} from {path}: {}",
-                status.as_u16(),
+                "HTTP {status} from {path}: {}",
                 util::truncate_display(&text, 400)
             )));
         }
@@ -101,7 +118,7 @@ impl ApiClient {
 }
 
 pub struct LsClient {
-    http: reqwest::blocking::Client,
+    http: ureq::Agent,
     base: String,
     csrf: String,
 }
@@ -112,10 +129,16 @@ impl LsClient {
     }
 
     pub fn with_timeout(daemon: &DaemonInfo, timeout: Duration) -> Result<Self> {
-        let http = reqwest::blocking::Client::builder()
-            .timeout(timeout)
+        let http: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(timeout))
+            .http_status_as_error(false)
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                    .build(),
+            )
             .build()
-            .context("creating language server HTTP client")?;
+            .into();
         Ok(Self {
             http,
             base: format!("http://127.0.0.1:{}", daemon.http_port),
@@ -128,20 +151,19 @@ impl LsClient {
             "{}/exa.language_server_pb.LanguageServerService/{method}",
             self.base
         );
-        let response = self
+        let body_str = serde_json::to_string(&body)?;
+        let mut response = self
             .http
             .post(&url)
             .header("x-antigravity-csrf-token", &self.csrf)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .json(&body)
-            .send()
+            .header("Content-Type", "application/json")
+            .send(body_str.as_str())
             .with_context(|| format!("calling language server {method}"))?;
-        let status = response.status();
-        let text = response.text().unwrap_or_default();
-        if !status.is_success() {
+        let status = response.status().as_u16();
+        let text = response.body_mut().read_to_string().unwrap_or_default();
+        if !(200..300).contains(&status) {
             bail!(
-                "language server {method} returned HTTP {}: {}",
-                status.as_u16(),
+                "language server {method} returned HTTP {status}: {}",
                 util::truncate_display(&text, 300)
             );
         }

@@ -1,5 +1,4 @@
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::fs::{self, File, OpenOptions};
@@ -97,28 +96,30 @@ pub fn pad_left_visible(s: &str, width: usize) -> String {
 pub const APP_FALLBACK_BINARY: &str = "/opt/antigravity-app/antigravity";
 pub const DAEMON_DIR_REL: &str = ".gemini/antigravity/daemon";
 
+fn xdg_dir(var: &str, fallback_rel: &str) -> PathBuf {
+    std::env::var_os(var)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_dir().join(fallback_rel))
+}
+
 pub fn home_dir() -> PathBuf {
-    directories::BaseDirs::new()
-        .map(|b| b.home_dir().to_path_buf())
-        .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())))
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 pub fn config_dir() -> PathBuf {
-    directories::BaseDirs::new()
-        .map(|b| b.config_dir().join("agswitch"))
-        .unwrap_or_else(|| home_dir().join(".config/agswitch"))
+    xdg_dir("XDG_CONFIG_HOME", ".config").join("agswitch")
 }
 
 pub fn cache_dir() -> PathBuf {
-    directories::BaseDirs::new()
-        .map(|b| b.cache_dir().join("agswitch"))
-        .unwrap_or_else(|| home_dir().join(".cache/agswitch"))
+    xdg_dir("XDG_CACHE_HOME", ".cache").join("agswitch")
 }
 
 pub fn data_dir() -> PathBuf {
-    directories::BaseDirs::new()
-        .map(|b| b.data_dir().join("agswitch"))
-        .unwrap_or_else(|| home_dir().join(".local/share/agswitch"))
+    xdg_dir("XDG_DATA_HOME", ".local/share").join("agswitch")
 }
 
 pub fn state_path() -> PathBuf {
@@ -164,8 +165,67 @@ pub fn now_ts() -> i64 {
         .as_secs() as i64
 }
 
+/// Howard Hinnant's civil-from-days algorithm (days since 1970-01-01).
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (y + i64::from(m <= 2), m as u32, d as u32)
+}
+
+/// Howard Hinnant's days-from-civil algorithm (days since 1970-01-01).
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = y - i64::from(m <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = m as u64;
+    let d = d as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+pub fn format_rfc3339(secs: i64, nanos: u32) -> String {
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    let hour = rem / 3_600;
+    let min = (rem % 3_600) / 60;
+    let sec = rem % 60;
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}.{nanos:09}Z")
+}
+
 pub fn now_rfc3339() -> String {
-    Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true)
+    let dur = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    format_rfc3339(dur.as_secs() as i64, dur.subsec_nanos())
+}
+
+pub fn fill_random(buf: &mut [u8]) {
+    if let Ok(mut file) = File::open("/dev/urandom")
+        && file.read_exact(buf).is_ok()
+    {
+        return;
+    }
+    let mut seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64
+        ^ (std::process::id() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    for chunk in buf.chunks_mut(8) {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        let bytes = seed.to_le_bytes();
+        chunk.copy_from_slice(&bytes[..chunk.len()]);
+    }
 }
 
 pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
@@ -215,10 +275,52 @@ pub fn write_atomic(path: &Path, data: &[u8], mode: u32) -> Result<()> {
     Ok(())
 }
 
-pub fn parse_rfc3339(s: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(s)
-        .ok()
-        .map(|d| d.with_timezone(&Utc))
+pub fn parse_rfc3339(s: &str) -> Option<i64> {
+    let b = s.trim().as_bytes();
+    if b.len() < 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || !matches!(b[10], b'T' | b't' | b' ')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return None;
+    }
+    let year: i64 = std::str::from_utf8(&b[0..4]).ok()?.parse().ok()?;
+    let month: u32 = std::str::from_utf8(&b[5..7]).ok()?.parse().ok()?;
+    let day: u32 = std::str::from_utf8(&b[8..10]).ok()?.parse().ok()?;
+    let hour: i64 = std::str::from_utf8(&b[11..13]).ok()?.parse().ok()?;
+    let min: i64 = std::str::from_utf8(&b[14..16]).ok()?.parse().ok()?;
+    let sec: i64 = std::str::from_utf8(&b[17..19]).ok()?.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    let mut i = 19;
+    if i < b.len() && b[i] == b'.' {
+        i += 1;
+        let start = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == start {
+            return None;
+        }
+    }
+    let offset_secs: i64 = if i < b.len() && matches!(b[i], b'Z' | b'z') && i + 1 == b.len() {
+        0
+    } else if i + 6 == b.len() && matches!(b[i], b'+' | b'-') && b[i + 3] == b':' {
+        let sign = if b[i] == b'+' { 1 } else { -1 };
+        let oh: i64 = std::str::from_utf8(&b[i + 1..i + 3]).ok()?.parse().ok()?;
+        let om: i64 = std::str::from_utf8(&b[i + 4..i + 6]).ok()?.parse().ok()?;
+        if oh > 23 || om > 59 {
+            return None;
+        }
+        sign * (oh * 3_600 + om * 60)
+    } else {
+        return None;
+    };
+    let days = days_from_civil(year, month, day);
+    Some(days * 86_400 + hour * 3_600 + min * 60 + sec - offset_secs)
 }
 
 pub fn pct(fraction: f64) -> u8 {
@@ -938,7 +1040,20 @@ pub fn lock_exclusive() -> Result<File> {
         options.mode(0o600);
     }
     let file = options.open(lock_path())?;
-    fs2::FileExt::lock_exclusive(&file)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        loop {
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+            if rc == 0 {
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::Interrupted {
+                return Err(err.into());
+            }
+        }
+    }
     Ok(file)
 }
 
@@ -991,5 +1106,25 @@ mod tests {
         fs::write(&path, [4u8, 0, 0, 0, 8, 0, 0, 0]).unwrap();
         assert_eq!(asar_package_version(&path), None);
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn parses_and_formats_rfc3339_timestamps() {
+        assert_eq!(parse_rfc3339("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(
+            parse_rfc3339("2024-02-29T12:34:56.789Z"),
+            Some(1_709_210_096)
+        );
+        assert_eq!(
+            parse_rfc3339("2024-02-29T18:19:56+05:45"),
+            Some(1_709_210_096)
+        );
+        assert_eq!(
+            format_rfc3339(1_709_210_096, 123_000_000),
+            "2024-02-29T12:34:56.123000000Z"
+        );
+        let now = now_ts();
+        assert_eq!(parse_rfc3339(&format_rfc3339(now, 0)), Some(now));
+        assert_eq!(parse_rfc3339("not-a-timestamp"), None);
     }
 }

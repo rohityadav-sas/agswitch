@@ -10,6 +10,7 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::time::Duration;
+use ureq::ResponseExt;
 
 pub const GITHUB_REPO: &str = "rohityadav-sas/agswitch";
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
@@ -47,47 +48,75 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
     )
 }
 
-fn http() -> Result<reqwest::blocking::Client> {
-    reqwest::blocking::Client::builder()
+fn http() -> ureq::Agent {
+    ureq::Agent::config_builder()
         .user_agent(format!("ag/{CURRENT}"))
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(60))
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_global(Some(Duration::from_secs(60)))
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                .build(),
+        )
         .build()
-        .context("building the update HTTP client")
+        .into()
 }
 
-fn download_http() -> Result<reqwest::blocking::Client> {
-    reqwest::blocking::Client::builder()
+fn download_http() -> ureq::Agent {
+    ureq::Agent::config_builder()
         .user_agent(format!("ag/{CURRENT}"))
-        .connect_timeout(Duration::from_secs(15))
-        // A release is ~12 MB and some connections are slow but healthy; a
-        // five-minute cap failed real updates. `download` retries a stalled
+        .timeout_connect(Some(Duration::from_secs(15)))
+        // Some connections are slow but healthy; `download` retries a stalled
         // attempt.
-        .timeout(Duration::from_secs(900))
+        .timeout_global(Some(Duration::from_secs(900)))
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                .build(),
+        )
         .build()
-        .context("building the download HTTP client")
+        .into()
 }
 
-fn latest_tag(client: &reqwest::blocking::Client) -> Result<String> {
+fn latest_tag() -> Result<String> {
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .user_agent(format!("ag/{CURRENT}"))
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_global(Some(Duration::from_secs(60)))
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                .build(),
+        )
+        .build()
+        .into();
     let url = format!("https://github.com/{GITHUB_REPO}/releases/latest");
     let response = client
-        .head(url)
-        .send()
-        .context("checking GitHub for the latest release")?
-        .error_for_status()
-        .context("GitHub did not return the latest release")?;
-    let tag = response
-        .url()
-        .path()
-        .trim_end_matches('/')
-        .rsplit('/')
+        .head(&url)
+        .call()
+        .context("checking GitHub for the latest release")?;
+    let status = response.status().as_u16();
+    ensure!(
+        (200..400).contains(&status),
+        "GitHub did not return the latest release (HTTP {status})"
+    );
+    let target = response
+        .headers()
+        .get("location")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+        .unwrap_or_else(|| response.get_uri().to_string());
+    let path = target
+        .split('?')
         .next()
-        .unwrap_or_default()
-        .to_string();
+        .unwrap_or(&target)
+        .trim_end_matches('/');
+    let tag = path.rsplit('/').next().unwrap_or_default().to_string();
     ensure!(
         tag.starts_with('v') && tag.len() > 1,
-        "GitHub returned an unexpected latest-release URL: {}",
-        response.url()
+        "GitHub returned an unexpected latest-release URL: {target}"
     );
     Ok(tag)
 }
@@ -147,21 +176,19 @@ fn ensure_writable(exe: &Path) -> Result<()> {
     Ok(())
 }
 
-fn download_once(client: &reqwest::blocking::Client, url: &str, path: &Path) -> Result<()> {
+fn download_once(client: &ureq::Agent, url: &str, path: &Path) -> Result<()> {
     let mut response = client
         .get(url)
-        .send()
-        .with_context(|| format!("downloading {url}"))?
-        .error_for_status()
+        .call()
         .with_context(|| format!("downloading {url}"))?;
+    let mut reader = response.body_mut().as_reader();
     let mut file = File::create(path).with_context(|| format!("creating {}", path.display()))?;
-    std::io::copy(&mut response, &mut file)
-        .with_context(|| format!("writing {}", path.display()))?;
+    std::io::copy(&mut reader, &mut file).with_context(|| format!("writing {}", path.display()))?;
     file.flush()?;
     Ok(())
 }
 
-fn download(client: &reqwest::blocking::Client, url: &str, path: &Path) -> Result<()> {
+fn download(client: &ureq::Agent, url: &str, path: &Path) -> Result<()> {
     let mut last = None;
     for attempt in 0..3 {
         match download_once(client, url, path) {
@@ -184,8 +211,8 @@ pub fn run() -> Result<UpdateOutcome> {
         "self-update is only supported on Linux x86_64. \
          Build from source for other platforms.",
     )?;
-    let client = http()?;
-    let tag = latest_tag(&client)?;
+    let client = http();
+    let tag = latest_tag()?;
     let latest = tag.trim_start_matches('v').to_string();
     if !is_newer(&latest, CURRENT) {
         return Ok(UpdateOutcome {
@@ -206,16 +233,15 @@ pub fn run() -> Result<UpdateOutcome> {
     let result = (|| -> Result<()> {
         let base = format!("https://github.com/{GITHUB_REPO}/releases/download/{tag}");
         eprintln!("Downloading ag v{latest}...");
-        let download_client = download_http()?;
+        let download_client = download_http();
         download(&download_client, &format!("{base}/{asset}"), &temp)?;
 
         let sums = client
             .get(format!("{base}/SHA256SUMS"))
-            .send()
+            .call()
             .context("downloading SHA256SUMS")?
-            .error_for_status()
-            .context("downloading SHA256SUMS")?
-            .text()
+            .body_mut()
+            .read_to_string()
             .context("reading SHA256SUMS")?;
         let expected = expected_sha(&sums, asset)
             .with_context(|| format!("SHA256SUMS has no entry for {asset}"))?;
@@ -232,8 +258,9 @@ pub fn run() -> Result<UpdateOutcome> {
                 .context("making the update executable")?;
         }
 
-        self_replace::self_replace(&temp).context("replacing the running executable")?;
-        let _ = fs::remove_file(&temp);
+        // `temp` lives in the same directory as `exe`, so rename(2) atomically
+        // replaces the running binary on Unix.
+        fs::rename(&temp, &exe).context("replacing the running executable")?;
         Ok(())
     })();
 
