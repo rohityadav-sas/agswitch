@@ -1,5 +1,34 @@
 # Changelog
 
+## 2.0.0 - 2026-12-19
+
+### Changed
+
+- Streamlined the CLI to six core actions: `ag`, `ag <ACCOUNT>`, `ag next`,
+  `ag add [-m]`, `ag remove <ACCOUNT> [-y]` (`rm`), and `ag update`.
+- Simplified `-s`/`--sort` to `quota` (defaulting to highest available quota
+  when `-s` is passed without a value, with `--asc`/`--desc`).
+- Redesigned the dashboard into a clean 3-column table (`#`, `ACCOUNT`,
+  `WEEKLY`, `5H`) with optimistic streaming updates, live spinners, and
+  viewport-capped redraws.
+- Prioritized the active account on its own dedicated connection when
+  refreshing quotas, while keeping full parallel refresh for all other accounts.
+- Added an animated spinner with elapsed seconds during account switching and a
+  dimmed `·` separator between email and duration.
+
+### Fixed
+
+- Fixed Proto3 JSON `0.0` `remainingFraction` omission so exhausted accounts
+  display `0%` instead of `100%`.
+- Prevented stale local Language Server quota data from overwriting freshly
+  fetched cloud quotas for the active account.
+
+### Removed
+
+- Removed legacy commands, custom account names/labels, `--json`, `--no-color`,
+  `--via-cli`, `update --check`/`--force`, and unused dependencies (`rusqlite`,
+  `humantime`).
+
 ## 1.5.0 - 2026-12-16
 
 ### Added
