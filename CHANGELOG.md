@@ -1,5 +1,12 @@
 # Changelog
 
+## 3.2.1 - 2026-12-19
+
+### Fixed
+
+- Compute the `WEEKLY` column width dynamically so the `5H` column stays
+  aligned when weekly reset times span 7+ characters (e.g. `20h 41m`).
+
 ## 3.2.0 - 2026-12-19
 
 ### Added

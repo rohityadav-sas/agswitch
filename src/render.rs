@@ -280,16 +280,26 @@ fn has_five_bucket(views: &[&AccountView], group_name: &str) -> bool {
         .any(|v| find_group(v, group_name).is_some_and(|g| g.weekly.is_some() && g.five.is_some()))
 }
 
+fn weekly_width(views: &[&AccountView], group_name: &str) -> usize {
+    views
+        .iter()
+        .map(|v| util::visible_width(&primary_cell(find_group(v, group_name).as_ref())))
+        .max()
+        .unwrap_or(0)
+        .max(6)
+}
+
 fn table_width(views: &[&AccountView]) -> usize {
     let names = visible_group_names(views);
     let groups = if names.is_empty() {
         0
     } else if names.len() == 1 {
-        24 + if has_five_bucket(views, &names[0]) {
-            15
-        } else {
-            0
-        }
+        weekly_width(views, &names[0])
+            + if has_five_bucket(views, &names[0]) {
+                16
+            } else {
+                0
+            }
     } else {
         names.len() * (2 + TABLE_CELL) + names.len() - 1
     };
@@ -414,16 +424,21 @@ fn table_lines(shown: &[&AccountView], spinner_frame: usize) -> Vec<String> {
         util::pad_display(&header_label, ew)
     )
     .dimmed();
+    let ww = if names.len() == 1 {
+        weekly_width(shown, &names[0])
+    } else {
+        0
+    };
     let show_five = names.len() == 1 && has_five_bucket(shown, &names[0]);
     if names.len() == 1 {
         if show_five {
             header.push_str(&format!(
                 "{}    {}",
-                util::pad_display("WEEKLY", 24).bold(),
+                util::pad_display("WEEKLY", ww).bold(),
                 "5H".bold()
             ));
         } else {
-            header.push_str(&util::pad_display("WEEKLY", 24).bold());
+            header.push_str(&util::pad_display("WEEKLY", ww).bold());
         }
     } else {
         for (index, name) in names.iter().enumerate() {
@@ -477,7 +492,7 @@ fn table_lines(shown: &[&AccountView], spinner_frame: usize) -> Vec<String> {
             if five.is_empty() {
                 row.push_str(&weekly);
             } else {
-                row.push_str(&format!("{}    {five}", util::pad_visible(&weekly, 24)));
+                row.push_str(&format!("{}    {five}", util::pad_visible(&weekly, ww)));
             }
         } else {
             for (group_index, name) in names.iter().enumerate() {
@@ -989,5 +1004,57 @@ mod tests {
         assert_eq!(fitted[0], "line 0");
         assert_eq!(fitted[18], "line 18");
         assert!(fitted[19].contains("+13 more accounts"));
+    }
+
+    #[test]
+    fn five_column_aligns_across_different_weekly_reset_widths() {
+        util::set_color_enabled(false);
+        let now = util::now_ts();
+        let make =
+            |number: usize, email: &str, weekly_pct: f64, weekly_secs: i64, five_pct: f64| {
+                AccountView {
+                    number,
+                    email: email.into(),
+                    quota: Some(QuotaData {
+                        groups: vec![QuotaGroup {
+                            name: "Gemini".into(),
+                            description: None,
+                            buckets: vec![
+                                QuotaBucket {
+                                    id: "weekly".into(),
+                                    name: "Weekly".into(),
+                                    window: Some("weekly".into()),
+                                    remaining: weekly_pct,
+                                    reset_time: Some(util::format_rfc3339(now + weekly_secs, 0)),
+                                },
+                                QuotaBucket {
+                                    id: "5h".into(),
+                                    name: "5H".into(),
+                                    window: Some("5h".into()),
+                                    remaining: five_pct,
+                                    reset_time: Some(util::format_rfc3339(
+                                        now + 4 * 3_600 + 14 * 60,
+                                        0,
+                                    )),
+                                },
+                            ],
+                        }],
+                    }),
+                    ..AccountView::default()
+                }
+            };
+        let views = [
+            make(1, "alice@gmail.com", 0.05, 20 * 3_600 + 41 * 60, 0.98),
+            make(2, "bob@gmail.com", 0.30, 5 * 86_400, 0.87),
+        ];
+        let visible: Vec<&AccountView> = views.iter().collect();
+        let lines = table_lines(&visible, 0);
+        let col =
+            |line: &str, needle: &str| util::visible_width(&line[..line.find(needle).unwrap()]);
+        let col_header = col(&lines[0], "5H");
+        let col_row1 = col(&lines[2], "98%");
+        let col_row2 = col(&lines[3], "87%");
+        assert_eq!(col_header, col_row1);
+        assert_eq!(col_header, col_row2);
     }
 }
