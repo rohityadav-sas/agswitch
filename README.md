@@ -19,22 +19,18 @@ curl -fsSL https://raw.githubusercontent.com/rohityadav-sas/agswitch/main/instal
 <p align="center">
   <img src="assets/readme/usage.svg" alt="ag table showing weekly and 5-hour quota for five accounts" width="100%">
 </p>
-<p align="center"><sub>Every account. Every quota. One table.</sub></p>
 
 ## 🔁 Switch in seconds
 
 <p align="center">
   <img src="assets/readme/switch.svg" alt="Switching accounts with ag work in 2.4 seconds" width="100%">
 </p>
-<p align="center"><sub>No logout. No browser. Antigravity stays open.</sub></p>
 
 ## 📊 Sort by what's left
 
 <p align="center">
   <img src="assets/readme/ready.svg" alt="ag -s ready showing accounts with quota left first and exhausted accounts dimmed" width="100%">
 </p>
-<p align="center"><sub><code>ag -s ready</code> puts accounts with quota left first and dims exhausted ones.</sub></p>
-
 
 
 ## ⚡ Usage
