@@ -579,7 +579,19 @@ fn delete_account_credential(email: &str) {
     let _ = secret_store::delete(VAULT_SERVICE, &account_user(email));
 }
 
+pub fn read_metadata() -> Result<Vault> {
+    metadata_from_index(read_index()?.unwrap_or_default())
+}
+
 fn vault_from_index(index: VaultIndex) -> Result<Vault> {
+    let mut vault = metadata_from_index(index)?;
+    for account in &mut vault.accounts {
+        account.credential = read_account_credential(&account.email)?.unwrap_or_else(|| json!({}));
+    }
+    Ok(vault)
+}
+
+fn metadata_from_index(index: VaultIndex) -> Result<Vault> {
     if index.version > INDEX_VERSION {
         bail!(
             "the saved-account index was created by a newer ag (version {}); upgrade ag",
@@ -591,11 +603,10 @@ fn vault_from_index(index: VaultIndex) -> Result<Vault> {
         accounts: Vec::with_capacity(index.accounts.len()),
     };
     for meta in index.accounts {
-        let credential = read_account_credential(&meta.email)?.unwrap_or_else(|| json!({}));
         vault.accounts.push(crate::model::SavedAccount {
             email: meta.email,
             name: meta.name,
-            credential,
+            credential: Value::Null,
             added_at: meta.added_at,
             last_used_at: meta.last_used_at,
             order: meta.order,

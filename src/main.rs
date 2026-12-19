@@ -14,6 +14,7 @@ mod util;
 use anyhow::{Context, Result, bail};
 use std::io::{self, IsTerminal, Write};
 
+use accounts::SwitchTarget;
 use model::{SortBy, SortOrder};
 use util::Styled;
 
@@ -33,6 +34,8 @@ Arguments:
   [ACCOUNT]  Account to switch to: number, email, or unique email prefix
 
 Options:
+      --cached       Read only local account metadata and cached quotas
+      --json         Print the account list as JSON
   -r, --refresh      Force refresh quotas even if cache is less than 1 minute old
   -s, --sort [<BY>]  Sort order for listing (defaults to quota descending) [possible values: quota]
       --asc          Sort ascending
@@ -43,6 +46,8 @@ Options:
 Examples:
   ag                    list accounts (auto-refreshes after 1m)
   ag -r                 force refresh all quotas
+  ag --cached --json    read the last saved quota snapshot as JSON
+  ag next --ready       switch to another account with available quota
   ag -s                 sort by highest available quota
   ag -s --asc           sort by lowest available quota
   ag 1                  switch to account 1
@@ -60,6 +65,7 @@ Switch to the next account in order
 Usage: ag next [OPTIONS]
 
 Options:
+      --ready        Skip accounts without usable cached quota or needing sign-in
   -s, --sort [<BY>]  Order to cycle accounts in (defaults to quota descending) [possible values: quota]
       --asc          Sort ascending
       --desc         Sort descending
@@ -94,7 +100,10 @@ Usage: ag update
 Options:
   -h, --help  Print help";
 
+#[derive(Default)]
 struct Cli {
+    cached: bool,
+    json: bool,
     account: Option<String>,
     command: Option<Command>,
     refresh: bool,
@@ -104,18 +113,9 @@ struct Cli {
 }
 
 enum Command {
-    Next {
-        sort: Option<SortBy>,
-        asc: bool,
-        desc: bool,
-    },
-    Add {
-        many: bool,
-    },
-    Remove {
-        account: String,
-        yes: bool,
-    },
+    Next { ready: bool },
+    Add { many: bool },
+    Remove { account: String, yes: bool },
     Update,
 }
 
@@ -143,7 +143,7 @@ impl Cli {
         let args: Vec<String> = iter.into_iter().map(Into::into).skip(1).collect();
         if let Some(first) = args.first().map(String::as_str) {
             match first {
-                "next" => return parse_next(&args[1..]),
+                "next" => return Self::parse_listing(&args[1..], true),
                 "add" => return parse_add(&args[1..]),
                 "remove" | "rm" => return parse_remove(&args[1..]),
                 "update" => return parse_update(&args[1..]),
@@ -161,55 +161,61 @@ impl Cli {
             }
         }
 
-        let mut account = None;
-        let mut refresh = false;
-        let mut sort = None;
-        let mut asc = false;
-        let mut desc = false;
+        Self::parse_listing(&args, false)
+    }
+
+    fn parse_listing(args: &[String], next: bool) -> std::result::Result<Self, ParseExit> {
+        let mut cli = Self::default();
+        let mut ready = false;
         let mut i = 0;
         while i < args.len() {
             let arg = args[i].as_str();
             if let Some(val) = arg.strip_prefix("--sort=") {
-                sort = Some(parse_sort_value(val)?);
+                cli.sort = Some(parse_sort_value(val)?);
                 i += 1;
                 continue;
             }
             match arg {
-                "-h" | "--help" => return Err(ParseExit::Help(HELP_MAIN)),
-                "-V" | "--version" => return Err(ParseExit::Version),
-                "-r" | "--refresh" => refresh = true,
+                "-h" | "--help" => {
+                    return Err(ParseExit::Help(if next { HELP_NEXT } else { HELP_MAIN }));
+                }
+                "-V" | "--version" if !next => return Err(ParseExit::Version),
+                "-r" | "--refresh" if !next => cli.refresh = true,
+                "--cached" if !next => cli.cached = true,
+                "--json" if !next => cli.json = true,
+                "--ready" if next => ready = true,
                 "--asc" => {
-                    if desc {
+                    if cli.desc {
                         return Err(ParseExit::Error(
                             "the argument '--asc' cannot be used with '--desc'".into(),
                         ));
                     }
-                    asc = true;
+                    cli.asc = true;
                 }
                 "--desc" => {
-                    if asc {
+                    if cli.asc {
                         return Err(ParseExit::Error(
                             "the argument '--desc' cannot be used with '--asc'".into(),
                         ));
                     }
-                    desc = true;
+                    cli.desc = true;
                 }
                 "-s" | "--sort" => {
                     if let Some(next) = args.get(i + 1)
                         && !next.starts_with('-')
                     {
-                        sort = Some(parse_sort_value(next)?);
+                        cli.sort = Some(parse_sort_value(next)?);
                         i += 1;
                     } else {
-                        sort = Some(SortBy::Quota);
+                        cli.sort = Some(SortBy::Quota);
                     }
                 }
-                "--" => {
+                "--" if !next => {
                     if let Some(next) = args.get(i + 1) {
-                        if account.is_some() {
+                        if cli.account.is_some() {
                             return Err(ParseExit::Error(format!("unexpected argument '{next}'")));
                         }
-                        account = Some(next.clone());
+                        cli.account = Some(next.clone());
                         if args.len() > i + 2 {
                             return Err(ParseExit::Error(format!(
                                 "unexpected argument '{}'",
@@ -219,26 +225,32 @@ impl Cli {
                     }
                     break;
                 }
-                other if other.starts_with('-') => {
+                other if next || other.starts_with('-') => {
                     return Err(ParseExit::Error(format!("unexpected argument '{other}'")));
                 }
                 other => {
-                    if account.is_some() {
+                    if cli.account.is_some() {
                         return Err(ParseExit::Error(format!("unexpected argument '{other}'")));
                     }
-                    account = Some(other.to_string());
+                    cli.account = Some(other.to_string());
                 }
             }
             i += 1;
         }
-        Ok(Self {
-            account,
-            command: None,
-            refresh,
-            sort,
-            asc,
-            desc,
-        })
+        if cli.cached && cli.refresh {
+            return Err(ParseExit::Error(
+                "--cached cannot be used with --refresh".into(),
+            ));
+        }
+        if cli.account.is_some() && (cli.cached || cli.json) {
+            return Err(ParseExit::Error(
+                "--cached and --json are listing options only".into(),
+            ));
+        }
+        if next {
+            cli.command = Some(Command::Next { ready });
+        }
+        Ok(cli)
     }
 
     fn parse() -> Self {
@@ -260,59 +272,6 @@ impl Cli {
     }
 }
 
-fn parse_next(args: &[String]) -> std::result::Result<Cli, ParseExit> {
-    let mut sort = None;
-    let mut asc = false;
-    let mut desc = false;
-    let mut i = 0;
-    while i < args.len() {
-        if let Some(val) = args[i].strip_prefix("--sort=") {
-            sort = Some(parse_sort_value(val)?);
-            i += 1;
-            continue;
-        }
-        match args[i].as_str() {
-            "-h" | "--help" => return Err(ParseExit::Help(HELP_NEXT)),
-            "--asc" => {
-                if desc {
-                    return Err(ParseExit::Error(
-                        "the argument '--asc' cannot be used with '--desc'".into(),
-                    ));
-                }
-                asc = true;
-            }
-            "--desc" => {
-                if asc {
-                    return Err(ParseExit::Error(
-                        "the argument '--desc' cannot be used with '--asc'".into(),
-                    ));
-                }
-                desc = true;
-            }
-            "-s" | "--sort" => {
-                if let Some(next) = args.get(i + 1)
-                    && !next.starts_with('-')
-                {
-                    sort = Some(parse_sort_value(next)?);
-                    i += 1;
-                } else {
-                    sort = Some(SortBy::Quota);
-                }
-            }
-            other => return Err(ParseExit::Error(format!("unexpected argument '{other}'"))),
-        }
-        i += 1;
-    }
-    Ok(Cli {
-        account: None,
-        command: Some(Command::Next { sort, asc, desc }),
-        refresh: false,
-        sort: None,
-        asc: false,
-        desc: false,
-    })
-}
-
 fn parse_add(args: &[String]) -> std::result::Result<Cli, ParseExit> {
     let mut many = false;
     for arg in args {
@@ -323,12 +282,8 @@ fn parse_add(args: &[String]) -> std::result::Result<Cli, ParseExit> {
         }
     }
     Ok(Cli {
-        account: None,
         command: Some(Command::Add { many }),
-        refresh: false,
-        sort: None,
-        asc: false,
-        desc: false,
+        ..Cli::default()
     })
 }
 
@@ -356,12 +311,8 @@ fn parse_remove(args: &[String]) -> std::result::Result<Cli, ParseExit> {
         ));
     };
     Ok(Cli {
-        account: None,
         command: Some(Command::Remove { account, yes }),
-        refresh: false,
-        sort: None,
-        asc: false,
-        desc: false,
+        ..Cli::default()
     })
 }
 
@@ -373,12 +324,8 @@ fn parse_update(args: &[String]) -> std::result::Result<Cli, ParseExit> {
         }
     }
     Ok(Cli {
-        account: None,
         command: Some(Command::Update),
-        refresh: false,
-        sort: None,
-        asc: false,
-        desc: false,
+        ..Cli::default()
     })
 }
 
@@ -410,9 +357,9 @@ fn resolve_order(sort: SortBy, asc: bool, desc: bool) -> SortOrder {
 fn run(mut cli: Cli) -> Result<()> {
     if let Some(command) = cli.command.take() {
         return match command {
-            Command::Next { sort, asc, desc } => {
-                let sort = sort.unwrap_or(SortBy::Default);
-                cmd_next(sort, resolve_order(sort, asc, desc))
+            Command::Next { ready } => {
+                let sort = cli.sort.unwrap_or(SortBy::Default);
+                cmd_next(sort, resolve_order(sort, cli.asc, cli.desc), ready)
             }
             Command::Add { many } => cmd_add(many),
             Command::Remove { account, yes } => cmd_remove(&account, yes),
@@ -420,22 +367,37 @@ fn run(mut cli: Cli) -> Result<()> {
         };
     }
 
-    if let Some(account) = cli.account.clone() {
-        return cmd_switch(&account);
+    if let Some(account) = cli.account.as_deref() {
+        return cmd_switch(SwitchTarget::Query(account));
     }
 
     cmd_list(&cli)
 }
 
 fn cmd_list(cli: &Cli) -> Result<()> {
-    let ctx = accounts::load_context()?;
     let sort = cli.sort.unwrap_or(SortBy::Default);
     let options = render::ViewOptions {
         sort,
         order: resolve_order(sort, cli.asc, cli.desc),
         spinner_frame: 0,
     };
-    let interactive = io::stdout().is_terminal();
+    let output = |views: &[model::AccountView]| -> Result<()> {
+        if cli.json {
+            let mut ordered: Vec<_> = views.iter().collect();
+            render::sort_view_refs(&mut ordered, sort, options.order);
+            let mut stdout = io::stdout().lock();
+            serde_json::to_writer(&mut stdout, &ordered)?;
+            writeln!(stdout)?;
+        } else {
+            render::print_dashboard(views, options);
+        }
+        Ok(())
+    };
+    if cli.cached {
+        return output(&accounts::offline_views()?);
+    }
+    let ctx = accounts::load_context()?;
+    let interactive = !cli.json && io::stdout().is_terminal();
     let mut rendered_lines: usize = 0;
     let mut spinner_frame: usize = 0;
 
@@ -458,7 +420,7 @@ fn cmd_list(cli: &Cli) -> Result<()> {
     })?;
 
     if !interactive {
-        render::print_dashboard(&out.views, options);
+        output(&out.views)?;
     }
 
     Ok(())
@@ -480,10 +442,10 @@ fn redraw_in_place(lines: &[String], prev_count: &mut usize) {
     *prev_count = lines.len();
 }
 
-fn cmd_switch(account: &str) -> Result<()> {
+fn cmd_switch(account: SwitchTarget<'_>) -> Result<()> {
     let config = store::load_config()?;
     let progress = progress_fn();
-    match accounts::switch_to(account, &config, false, false, &progress) {
+    match accounts::switch_to(account, &config, &progress) {
         Ok(outcome) => {
             ui::clear_progress();
             render::print_switch(&outcome);
@@ -496,11 +458,11 @@ fn cmd_switch(account: &str) -> Result<()> {
     }
 }
 
-fn cmd_next(sort: SortBy, order: SortOrder) -> Result<()> {
+fn cmd_next(sort: SortBy, order: SortOrder, ready: bool) -> Result<()> {
     let ctx = accounts::load_context()?;
     let views = accounts::cached_views(&ctx);
-    let target_email = accounts::next_account_email(&views, sort, order)?;
-    cmd_switch(&target_email)
+    let target_email = accounts::next_account_email(&views, sort, order, ready)?;
+    cmd_switch(SwitchTarget::SelectedEmail(&target_email))
 }
 
 fn cmd_add(many: bool) -> Result<()> {
@@ -669,13 +631,8 @@ mod tests {
         );
 
         let cli = Cli::try_parse_from(["ag", "next", "-s"]).ok().unwrap();
-        assert!(matches!(
-            cli.command,
-            Some(Command::Next {
-                sort: Some(SortBy::Quota),
-                ..
-            })
-        ));
+        assert_eq!(cli.sort, Some(SortBy::Quota));
+        assert!(matches!(cli.command, Some(Command::Next { ready: false })));
 
         let cli = Cli::try_parse_from(["ag", "rohit"]).ok().unwrap();
         assert_eq!(cli.account.as_deref(), Some("rohit"));
@@ -684,13 +641,8 @@ mod tests {
         let cli = Cli::try_parse_from(["ag", "next", "-s", "quota"])
             .ok()
             .unwrap();
-        assert!(matches!(
-            cli.command,
-            Some(Command::Next {
-                sort: Some(SortBy::Quota),
-                ..
-            })
-        ));
+        assert_eq!(cli.sort, Some(SortBy::Quota));
+        assert!(matches!(cli.command, Some(Command::Next { ready: false })));
 
         let cli = Cli::try_parse_from(["ag", "add", "-m"]).ok().unwrap();
         assert!(matches!(cli.command, Some(Command::Add { many: true })));
@@ -704,7 +656,24 @@ mod tests {
         let cli = Cli::try_parse_from(["ag", "update"]).ok().unwrap();
         assert!(matches!(cli.command, Some(Command::Update)));
 
-        assert!(Cli::try_parse_from(["ag", "--json"]).is_err());
+        let cli = Cli::try_parse_from(["ag", "--json", "--cached", "-s"])
+            .ok()
+            .unwrap();
+        assert!(cli.cached && cli.json);
+        let cli = Cli::try_parse_from(["ag", "next", "--ready", "--sort=quota", "--asc"])
+            .ok()
+            .unwrap();
+        assert!(matches!(cli.command, Some(Command::Next { ready: true })) && cli.asc);
+        for args in [
+            ["--cached", "-r"],
+            ["--json", "1"],
+            ["--cached", "1"],
+            ["next", "--json"],
+            ["--asc", "--desc"],
+        ] {
+            assert!(Cli::try_parse_from(["ag", args[0], args[1]]).is_err());
+        }
+        assert!(Cli::try_parse_from(["ag", "next", "--asc", "--desc"]).is_err());
         assert!(Cli::try_parse_from(["ag", "--no-color"]).is_err());
         assert!(Cli::try_parse_from(["ag", "-s", "gemini"]).is_err());
         assert!(Cli::try_parse_from(["ag", "add", "--via-cli"]).is_err());

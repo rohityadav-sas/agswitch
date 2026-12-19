@@ -1,5 +1,31 @@
 # Changelog
 
+## 3.3.0 - 2026-12-20
+
+### Added
+
+- Use `ag --cached` to read local account metadata and quotas offline, or
+  `ag --json` for scriptable output. Both flags work together.
+- Use `ag next --ready` to skip accounts that need sign-in or lack usable
+  cached quota.
+- Show cache age after a failed refresh and seconds for resets under a minute.
+
+### Changed
+
+- Limit quota refreshes to eight workers and queue the active account first.
+- Reuse refresh snapshots, compute each quota sort key once per sort, and
+  share sort option parsing between the dashboard and `ag next`.
+
+### Fixed
+
+- Match previously selected accounts by exact email during removal and
+  switching. Clear cached data when an account is removed.
+- Attempt to restore the previous keyring state if startup, verification,
+  or saving fails after applying a new credential.
+- Discard refresh results when credentials or cached data changed concurrently.
+- Rank accounts by visible quota groups and show all groups when filtering
+  would otherwise hide every quota column.
+
 ## 3.2.1 - 2026-12-19
 
 ### Fixed

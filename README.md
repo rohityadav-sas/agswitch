@@ -43,6 +43,9 @@ ag add -m       # add several accounts in a row (press q to finish)
 ag              # see weekly and 5-hour quota for every saved account
 ag 2            # switch by number, email, or unique email prefix
 ag next         # switch to the next account in order
+ag next --ready # skip exhausted accounts and those needing sign-in
+ag --cached     # show the last local snapshot offline
+ag --json       # output the account list as JSON
 ag -s           # sort by highest available quota (--asc for lowest)
 ag -r           # force refresh every account's quota
 ag remove 2     # remove a saved account

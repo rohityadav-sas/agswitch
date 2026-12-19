@@ -417,7 +417,7 @@ pub struct State {
     pub onboarding_warning_shown: bool,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct AccountCache {
     #[serde(default)]
     pub fetched_at: Option<i64>,
@@ -453,13 +453,13 @@ impl State {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct QuotaData {
     #[serde(default)]
     pub groups: Vec<QuotaGroup>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct QuotaGroup {
     pub name: String,
     #[serde(default)]
@@ -468,7 +468,7 @@ pub struct QuotaGroup {
     pub buckets: Vec<QuotaBucket>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct QuotaBucket {
     pub id: String,
     pub name: String,
@@ -479,7 +479,7 @@ pub struct QuotaBucket {
     pub reset_time: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TierData {
     pub id: String,
     pub name: String,
@@ -493,7 +493,7 @@ pub struct TierData {
     pub upgrade_url: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Credits {
     #[serde(default)]
     pub prompt: Option<i64>,
@@ -505,7 +505,7 @@ pub struct Credits {
     pub monthly_flow: Option<i64>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ModelInfo {
     pub id: String,
     pub name: String,
@@ -523,7 +523,6 @@ pub struct ModelInfo {
 pub struct AccountView {
     /// 1-based position in the full saved-account list. Filtering preserves
     /// this so `ag <n>` still refers to the original account.
-    #[serde(skip)]
     pub number: usize,
     pub email: String,
     pub name: Option<String>,
@@ -537,7 +536,6 @@ pub struct AccountView {
     pub error: Option<String>,
     pub reauth_required: bool,
     pub token_expires_at: Option<i64>,
-    pub refresh_token_present: bool,
     pub plan_name: Option<String>,
     #[serde(skip)]
     pub refreshing: bool,

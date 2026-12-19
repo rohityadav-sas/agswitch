@@ -1,4 +1,4 @@
-use std::cmp::Ordering;
+use std::cmp::Reverse;
 
 use crate::accounts::SwitchOutcome;
 use crate::model::{AccountView, QuotaBucket, QuotaGroup, SortBy, SortOrder};
@@ -88,7 +88,9 @@ fn fmt_dur(secs: i64) -> String {
     let days = secs / 86_400;
     let hours = (secs % 86_400) / 3_600;
     let minutes = (secs % 3_600) / 60;
-    if days > 0 {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if days > 0 {
         format!("{days}d {hours}h")
     } else if hours > 0 {
         format!("{hours}h {minutes}m")
@@ -142,38 +144,21 @@ fn find_group<'a>(view: &'a AccountView, name: &str) -> Option<GroupInfo<'a>> {
         .find(|group| group.name.eq_ignore_ascii_case(name))
 }
 
-fn group_names(views: &[&AccountView]) -> Vec<String> {
-    let mut names = Vec::new();
-    for view in views {
-        for group in groups_of(view) {
-            if !names
-                .iter()
-                .any(|name: &String| name.eq_ignore_ascii_case(&group.name))
-            {
-                names.push(group.name);
-            }
-        }
-    }
-    names
-}
-
 fn group_score(group: &GroupInfo<'_>) -> u8 {
-    let mut values: Vec<u8> = Vec::new();
-    if let Some(bucket) = group.weekly {
-        values.push(bucket_pct(bucket));
-    }
-    if let Some(bucket) = group.five {
-        values.push(bucket_pct(bucket));
-    }
-    for bucket in &group.extras {
-        values.push(bucket_pct(bucket));
-    }
-    values.into_iter().min().unwrap_or(100)
+    group
+        .weekly
+        .into_iter()
+        .chain(group.five)
+        .chain(group.extras.iter().copied())
+        .map(bucket_pct)
+        .min()
+        .unwrap_or(100)
 }
 
-fn quota_rank(view: &AccountView) -> Option<(u8, u8, u8)> {
+pub fn quota_rank(view: &AccountView, names: &[String]) -> Option<(u8, u8, u8)> {
     groups_of(view)
         .iter()
+        .filter(|group| names.iter().any(|n| n.eq_ignore_ascii_case(&group.name)))
         .map(|group| {
             let effective = group_score(group);
             let weekly = group.weekly.map(bucket_pct).unwrap_or(effective);
@@ -183,31 +168,25 @@ fn quota_rank(view: &AccountView) -> Option<(u8, u8, u8)> {
         .max()
 }
 
-fn compare_views(a: &AccountView, b: &AccountView, sort: SortBy, order: SortOrder) -> Ordering {
-    let ord = match sort {
-        SortBy::Default => {
-            let base = a.number.cmp(&b.number);
-            match order {
-                SortOrder::Asc => base,
-                SortOrder::Desc => base.reverse(),
-            }
-        }
-        SortBy::Quota => match (quota_rank(a), quota_rank(b)) {
-            (Some(ra), Some(rb)) => match order {
-                SortOrder::Desc => rb.cmp(&ra),
-                SortOrder::Asc => ra.cmp(&rb),
-            },
-            // Accounts without quota data always sink to the bottom.
-            (Some(_), None) => Ordering::Less,
-            (None, Some(_)) => Ordering::Greater,
-            (None, None) => Ordering::Equal,
-        },
-    };
-    ord.then_with(|| a.number.cmp(&b.number))
-}
-
 pub fn sort_view_refs(views: &mut [&AccountView], sort: SortBy, order: SortOrder) {
-    views.sort_by(|a, b| compare_views(a, b, sort, order));
+    match sort {
+        SortBy::Default => match order {
+            SortOrder::Asc => views.sort_unstable_by_key(|v| v.number),
+            SortOrder::Desc => views.sort_unstable_by_key(|v| Reverse(v.number)),
+        },
+        SortBy::Quota => {
+            let names = visible_group_names(views);
+            // Missing quotas sort last in either direction. Break ties by saved number.
+            views.sort_by_cached_key(|v| {
+                let rank = quota_rank(v, &names);
+                let key = rank.map(|(a, b, c)| match order {
+                    SortOrder::Asc => (a, b, c),
+                    SortOrder::Desc => (100 - a, 100 - b, 100 - c),
+                });
+                (key.is_none(), key, v.number)
+            });
+        }
+    }
 }
 
 fn bar(pct: u8, width: usize) -> String {
@@ -303,27 +282,55 @@ fn table_width(views: &[&AccountView]) -> usize {
     } else {
         names.len() * (2 + TABLE_CELL) + names.len() - 1
     };
-    9 + account_width(views, common_domain(views).as_deref()) + groups
+    let age_width = views
+        .iter()
+        .map(|v| util::visible_width(&cache_age(v)))
+        .max()
+        .unwrap_or(0);
+    age_width + 9 + account_width(views, common_domain(views).as_deref()) + groups
 }
 
-fn visible_group_names(views: &[&AccountView]) -> Vec<String> {
-    let total = views.len();
-    let with_quota = views.iter().filter(|v| v.quota.is_some()).count().max(1);
-    let threshold_total = if with_quota < total {
-        with_quota
-    } else {
-        total
-    };
-    group_names(views)
+pub fn visible_group_names(views: &[&AccountView]) -> Vec<String> {
+    let mut counts: Vec<(String, usize, usize)> = Vec::new();
+    let mut total = 0;
+    for quota in views.iter().filter_map(|v| v.quota.as_ref()) {
+        total += 1;
+        for group in quota.groups.iter().filter(|g| !g.buckets.is_empty()) {
+            let name = group_short(&group.name);
+            if let Some((_, count, last)) = counts
+                .iter_mut()
+                .find(|(n, _, _)| n.eq_ignore_ascii_case(&name))
+            {
+                if *last != total {
+                    *count += 1;
+                    *last = total;
+                }
+            } else {
+                counts.push((name, 1, total));
+            }
+        }
+    }
+    let show_all = counts.iter().all(|(_, count, _)| count * 2 < total);
+    counts
         .into_iter()
-        .filter(|name| {
-            let count = views
-                .iter()
-                .filter(|view| find_group(view, name).is_some())
-                .count();
-            count * 2 >= threshold_total
-        })
+        .filter(|(_, count, _)| show_all || count * 2 >= total)
+        .map(|(name, _, _)| name)
         .collect()
+}
+
+fn cache_age(view: &AccountView) -> String {
+    if !view.refreshing
+        && view.error.is_some()
+        && view.quota.is_some()
+        && let Some(ts) = view.fetched_at
+    {
+        return format!(
+            "  (cached {} ago)",
+            fmt_dur(util::now_ts().saturating_sub(ts))
+        )
+        .dimmed();
+    }
+    String::new()
 }
 
 fn format_reset_dot(bucket: &QuotaBucket) -> String {
@@ -503,6 +510,7 @@ fn table_lines(shown: &[&AccountView], spinner_frame: usize) -> Vec<String> {
                 row.push_str(&table_cell(group.as_ref()));
             }
         }
+        row.push_str(&cache_age(view));
         body.push(row);
     }
 
@@ -530,7 +538,7 @@ fn reset_compact(bucket: &QuotaBucket) -> String {
     } else if secs >= 3_600 {
         format!("{}h", secs / 3_600)
     } else {
-        format!("{}m", secs.max(60) / 60)
+        fmt_dur(secs)
     }
 }
 
@@ -635,6 +643,7 @@ fn compact_lines(shown: &[&AccountView], show_header: bool, spinner_frame: usize
                 line.push_str(&cells.join(&format!(" {} ", "│".dimmed())));
             }
         }
+        line.push_str(&cache_age(view));
         body.push(line);
     }
 
@@ -1056,5 +1065,59 @@ mod tests {
         let col_row2 = col(&lines[3], "87%");
         assert_eq!(col_header, col_row1);
         assert_eq!(col_header, col_row2);
+    }
+
+    #[test]
+    fn hidden_quota_does_not_change_sort_order() {
+        let views = [
+            view_groups(1, "a@example.com", &[("Gemini", 0.01), ("Claude", 1.0)]),
+            view(2, "b@example.com", 0.95),
+            view(3, "c@example.com", 0.5),
+        ];
+        let mut refs: Vec<_> = views.iter().collect();
+        sort_view_refs(&mut refs, SortBy::Quota, SortOrder::Desc);
+        assert_eq!(refs.iter().map(|v| v.number).collect::<Vec<_>>(), [2, 3, 1]);
+        sort_view_refs(&mut refs, SortBy::Quota, SortOrder::Asc);
+        assert_eq!(refs[0].number, 1);
+    }
+
+    #[test]
+    fn disjoint_groups_still_display_quota() {
+        let views = [
+            view_groups(1, "a@example.com", &[("Gemini", 0.01)]),
+            view_groups(2, "b@example.com", &[("Other", 0.95)]),
+            view_groups(3, "c@example.com", &[("Third", 0.5)]),
+        ];
+        let refs: Vec<_> = views.iter().collect();
+        assert_eq!(visible_group_names(&refs).len(), 3);
+        for lines in [table_lines(&refs, 0), compact_lines(&refs, true, 0)] {
+            let text = lines.join(
+                "
+",
+            );
+            for pct in ["1%", "95%", "50%"] {
+                assert!(text.contains(pct), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn failed_refresh_shows_age_and_short_durations_use_seconds() {
+        assert_eq!(fmt_dur(42), "42s");
+        assert_eq!(fmt_dur(60), "1m");
+        let mut v = view(1, "a@example.com", 0.4);
+        v.fetched_at = Some(util::now_ts() - 125);
+        assert!(cache_age(&v).is_empty());
+        v.error = Some("offline".into());
+        for lines in [table_lines(&[&v], 0), compact_lines(&[&v], false, 0)] {
+            assert!(
+                lines
+                    .join(
+                        "
+"
+                    )
+                    .contains("cached 2m ago")
+            );
+        }
     }
 }

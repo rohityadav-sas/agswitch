@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
-use std::sync::mpsc;
+use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use crate::auth::{self, RefreshOutcome};
@@ -161,12 +161,25 @@ pub fn load_context() -> Result<AppContext> {
     })
 }
 
+pub fn offline_views() -> Result<Vec<AccountView>> {
+    let vault = store::read_metadata()?;
+    let state = store::load_state()?;
+    Ok(views_from(
+        &vault,
+        &state,
+        state.last_active.as_deref(),
+        None,
+        false,
+    ))
+}
+
 pub fn cached_views(ctx: &AppContext) -> Vec<AccountView> {
     views_from(
         &ctx.vault,
         &ctx.state,
         ctx.active_email.as_deref(),
         ctx.active.as_ref(),
+        true,
     )
 }
 
@@ -175,6 +188,7 @@ fn views_from(
     state: &State,
     active_email: Option<&str>,
     active: Option<&Credential>,
+    check_credentials: bool,
 ) -> Vec<AccountView> {
     let mut out = Vec::new();
     for account in &vault.accounts {
@@ -183,17 +197,15 @@ fn views_from(
             .map(|e| e.eq_ignore_ascii_case(&account.email))
             .unwrap_or(false);
         let active_cred = if is_active { active } else { None };
-        let credential = account.credential().ok();
-        let credential_invalid = credential.is_none();
+        let credential = check_credentials
+            .then(|| account.credential().ok())
+            .flatten();
+        let credential_invalid = check_credentials && credential.is_none();
         let token_expires_at = credential
             .as_ref()
             .and_then(|c| c.expires_at())
             .or_else(|| active_cred.and_then(|c| c.expires_at()))
             .or_else(|| cache.and_then(|c| c.token_expires_at));
-        let refresh_token_present = credential
-            .as_ref()
-            .and_then(|c| c.refresh_token().map(str::to_string))
-            .is_some();
         out.push(AccountView {
             number: out.len() + 1,
             email: account.email.clone(),
@@ -216,7 +228,6 @@ fn views_from(
             reauth_required: credential_invalid
                 || cache.map(|c| c.reauth_required).unwrap_or(false),
             token_expires_at,
-            refresh_token_present,
             plan_name: cache.and_then(|c| c.plan_name.clone()),
             refreshing: false,
         });
@@ -415,6 +426,13 @@ fn apply_fetch_to_view(view: &mut AccountView, fetch: &AccountFetch) {
     view.error = fetch.error.clone();
 }
 
+fn refresh_still_current(ctx: &AppContext, account: &SavedAccount, state: &State) -> bool {
+    ctx.vault
+        .find_email(&account.email)
+        .is_some_and(|old| old.credential == account.credential)
+        && ctx.state.get_cache(&account.email) == state.get_cache(&account.email)
+}
+
 /// Optimistically show cached views and stream quota updates as each account
 /// finishes fetching in parallel. Accounts refreshed within the 1-minute TTL
 /// are served directly from cache unless `force` is true.
@@ -426,15 +444,15 @@ pub fn refresh_views_streaming<F>(
 where
     F: FnMut(&[AccountView], usize),
 {
-    let config = ctx.config.clone();
+    let config = &ctx.config;
     let now = util::now_ts();
     let ttl = config.cache_ttl().as_secs() as i64;
 
-    let snapshot_vault = ctx.vault.clone();
-    let snapshot_state = ctx.state.clone();
-    let snapshot_active_email = ctx.active_email.clone();
+    let snapshot_vault = &ctx.vault;
+    let snapshot_state = &ctx.state;
+    let snapshot_active_email = &ctx.active_email;
 
-    let jobs: Vec<Job> = snapshot_vault
+    let mut jobs: Vec<Job> = snapshot_vault
         .accounts
         .iter()
         .filter_map(|account| {
@@ -475,53 +493,33 @@ where
     let mut pending = jobs.len();
     on_update(&live_views, pending);
 
-    let api = ApiClient::new(&config)?;
-    let mut results: Vec<(String, AccountFetch)> = Vec::with_capacity(jobs.len());
-
-    let mut active_job: Option<Job> = None;
-    let mut other_jobs: Vec<Job> = Vec::with_capacity(jobs.len());
-    for job in jobs {
-        if active_job.is_none()
-            && snapshot_active_email
-                .as_deref()
-                .is_some_and(|e| e.eq_ignore_ascii_case(&job.email))
-        {
-            active_job = Some(job);
-        } else {
-            other_jobs.push(job);
-        }
+    let api = ApiClient::new(config)?;
+    let mut results = Vec::with_capacity(jobs.len());
+    if let Some(i) = jobs.iter().position(|job| {
+        snapshot_active_email
+            .as_deref()
+            .is_some_and(|e| e.eq_ignore_ascii_case(&job.email))
+    }) {
+        jobs.swap(0, i);
     }
-
-    let active_api = if active_job.is_some() {
-        Some(ApiClient::new(&config)?)
-    } else {
-        None
-    };
-
+    let workers = jobs.len().min(8);
+    let queue = Mutex::new(jobs.into_iter());
     std::thread::scope(|scope| {
         let (tx, rx) = mpsc::channel::<(String, AccountFetch)>();
-
-        if let (Some(job), Some(active_api)) = (active_job, active_api) {
-            let cfg = config.clone();
+        for _ in 0..workers {
             let tx = tx.clone();
+            let queue = &queue;
+            let api = &api;
             scope.spawn(move || {
-                let email = job.email.clone();
-                let fetch = refresh_one(job, &cfg, &active_api);
-                let _ = tx.send((email, fetch));
-            });
-            if !other_jobs.is_empty() {
-                std::thread::sleep(Duration::from_millis(30));
-            }
-        }
-
-        for job in other_jobs {
-            let cfg = config.clone();
-            let api = api.clone();
-            let tx = tx.clone();
-            scope.spawn(move || {
-                let email = job.email.clone();
-                let fetch = refresh_one(job, &cfg, &api);
-                let _ = tx.send((email, fetch));
+                loop {
+                    let job = queue.lock().expect("refresh queue poisoned").next();
+                    let Some(job) = job else { break };
+                    let email = job.email.clone();
+                    let fetch = refresh_one(job, config, api);
+                    if tx.send((email, fetch)).is_err() {
+                        break;
+                    }
+                }
             });
         }
         drop(tx);
@@ -553,7 +551,7 @@ where
 
     // Optional language-server sync for the active account.
     let mut ls_sync: Option<(String, Value, Option<QuotaData>)> = None;
-    if let (Some(daemon), Some(active_email)) = (&ctx.daemon, &snapshot_active_email)
+    if let (Some(daemon), Some(active_email)) = (&ctx.daemon, snapshot_active_email)
         && let Ok(ls) = LsClient::new(daemon)
         && let Ok(status) = ls.get_user_status()
         && let Some(reported) = ls_email(&status)
@@ -583,8 +581,22 @@ where
     let active_email = active
         .as_ref()
         .and_then(|c| c.email())
-        .or_else(|| ctx.active_email.clone());
+        .or_else(|| {
+            if state.last_active != ctx.state.last_active {
+                state.last_active.clone()
+            } else {
+                ctx.active_email.clone()
+            }
+        })
+        .filter(|email| vault.find_email(email).is_some());
 
+    // Check the daemon snapshot before applying our own cloud updates.
+    let ls_sync = ls_sync.filter(|(email, _, _)| {
+        vault
+            .find_email(email)
+            .is_some_and(|account| refresh_still_current(ctx, account, &state))
+    });
+    state.last_active.clone_from(&active_email);
     for (email, fetch) in results {
         let Some(index) = vault
             .accounts
@@ -593,13 +605,10 @@ where
         else {
             continue;
         };
-        let current_credential = vault.accounts[index].credential.clone();
-        let snapshot_credential = snapshot_vault
-            .find_email(&email)
-            .map(|account| account.credential.clone());
-        let credential_unchanged = snapshot_credential.as_ref() == Some(&current_credential);
-
-        if fetch.credential_valid && credential_unchanged {
+        if !refresh_still_current(ctx, &vault.accounts[index], &state) {
+            continue;
+        }
+        if fetch.credential_valid {
             if vault.accounts[index].credential != fetch.credential.value {
                 vault.accounts[index].set_credential(&fetch.credential);
             }
@@ -636,13 +645,11 @@ where
         if fetch.plan_name.is_some() {
             cache.plan_name = fetch.plan_name;
         }
-        if credential_unchanged {
-            if fetch.credential_valid {
-                cache.token_expires_at = fetch.token_expires_at;
-            }
-            cache.reauth_required = fetch.reauth;
-            cache.last_error = fetch.error;
+        if fetch.credential_valid {
+            cache.token_expires_at = fetch.token_expires_at;
         }
+        cache.reauth_required = fetch.reauth;
+        cache.last_error = fetch.error;
     }
 
     if let Some((reported, status, quota)) = ls_sync {
@@ -702,13 +709,24 @@ where
     store::save_state(&state)?;
     drop(_lock);
 
-    let views = views_from(&vault, &state, active_email.as_deref(), active.as_ref());
+    let views = views_from(
+        &vault,
+        &state,
+        active_email.as_deref(),
+        active.as_ref(),
+        true,
+    );
     on_update(&views, 0);
     Ok(RefreshOutput { views })
 }
 
 /// Pick the next account email in order (wrapping around from last to first).
-pub fn next_account_email(views: &[AccountView], sort: SortBy, order: SortOrder) -> Result<String> {
+pub fn next_account_email(
+    views: &[AccountView],
+    sort: SortBy,
+    order: SortOrder,
+    ready: bool,
+) -> Result<String> {
     if views.is_empty() {
         bail!("no saved accounts; run `ag add` first");
     }
@@ -718,7 +736,20 @@ pub fn next_account_email(views: &[AccountView], sort: SortBy, order: SortOrder)
         Some(idx) => (idx + 1) % ordered.len(),
         None => 0,
     };
-    Ok(ordered[next_idx].email.clone())
+    if !ready {
+        return Ok(ordered[next_idx].email.clone());
+    }
+    let names = render::visible_group_names(&ordered);
+    ordered.rotate_left(next_idx);
+    ordered
+        .into_iter()
+        .find(|v| {
+            !v.active
+                && !v.reauth_required
+                && render::quota_rank(v, &names).is_some_and(|rank| rank.0 > 0)
+        })
+        .map(|v| v.email.clone())
+        .context("no other account has usable cached quota; run `ag -r` to refresh")
 }
 
 fn warn_onboarding_failure(state: &mut State, email: &str, error: &anyhow::Error) {
@@ -747,11 +778,23 @@ fn mark_onboarding(state: &mut State, email: &str) {
     let _ = handle_onboarding_write(crate::onboarding::mark_accepted(email), state, email);
 }
 
+pub enum SwitchTarget<'a> {
+    Query(&'a str),
+    SelectedEmail(&'a str),
+}
+
+// Once selected, never reinterpret a disappeared email as a prefix.
+fn exact_index(vault: &Vault, email: &str) -> Result<usize> {
+    vault
+        .accounts
+        .iter()
+        .position(|a| a.email.eq_ignore_ascii_case(email))
+        .with_context(|| format!("{email} is no longer saved"))
+}
+
 pub fn switch_to(
-    query: &str,
+    selection: SwitchTarget<'_>,
     config: &Config,
-    force: bool,
-    force_restart: bool,
     progress: &dyn Fn(&str),
 ) -> Result<SwitchOutcome> {
     let started = Instant::now();
@@ -770,7 +813,10 @@ pub fn switch_to(
     let app_pid = util::find_app_pid();
     stamp("loaded state");
 
-    let idx = resolve_index(&vault.accounts, query)?;
+    let idx = match selection {
+        SwitchTarget::Query(query) => resolve_index(&vault.accounts, query)?,
+        SwitchTarget::SelectedEmail(email) => exact_index(&vault, email)?,
+    };
     let target_email = vault.accounts[idx].email.clone();
     let active_email = active.as_ref().and_then(|c| c.email());
     let already_active = active_email
@@ -778,7 +824,7 @@ pub fn switch_to(
         .map(|e| e.eq_ignore_ascii_case(&target_email))
         .unwrap_or(false);
 
-    if already_active && !force {
+    if already_active {
         return Ok(SwitchOutcome {
             email: target_email,
             restarted: false,
@@ -798,16 +844,6 @@ pub fn switch_to(
         bail!(
             "the saved credential for {target_email} belongs to {saved_email}; refusing to switch. Run `ag add` to sign in again."
         );
-    }
-    if already_active && let Some(active_cred) = &active {
-        let active_newer = match (active_cred.expires_at(), target.expires_at()) {
-            (Some(active_exp), Some(target_exp)) => active_exp > target_exp,
-            (Some(_), None) => true,
-            _ => false,
-        };
-        if active_newer {
-            target = active_cred.clone();
-        }
     }
     match auth::ensure_fresh(&mut target, config) {
         RefreshOutcome::StillValid | RefreshOutcome::Refreshed(_) => {}
@@ -845,147 +881,170 @@ pub fn switch_to(
     store::write_vault(&vault)?;
     stamp("vault saved");
 
-    if app_pid.is_none() {
-        mark_onboarding(&mut state, &target_email);
-        store::write_active_credential(&target)?;
-        finish_switch(&mut vault, &mut state, &target_email)?;
-        return Ok(SwitchOutcome {
-            email: target_email,
-            restarted: false,
-            hot_swap: false,
-            ui_reloaded: false,
-            app_was_running: false,
-            already_active: false,
-            duration_ms: started.elapsed().as_millis(),
-        });
-    }
-
-    if config.fast_switch
-        && !force_restart
-        && let Some(d) = &daemon
-    {
-        progress(&format!("Switching to {target_email}..."));
-        match fast_swap(d, active.as_ref(), &target, &target_email) {
-            Ok(()) => {
-                stamp("hot swap verified");
+    with_switch_rollback(
+        || store::write_active_credential(&target),
+        || restore_previous(active.as_ref(), app_pid.is_some()),
+        |apply| {
+            if app_pid.is_none() {
                 mark_onboarding(&mut state, &target_email);
+                apply()?;
                 finish_switch(&mut vault, &mut state, &target_email)?;
-                let ui_reloaded = if config.ui_reload {
-                    match cdp::app_port() {
-                        Some(port) => {
-                            progress("Refreshing the Antigravity window...");
-                            match cdp::reload_renderer(port) {
-                                Ok(()) => {
-                                    stamp("window reload requested");
-                                    true
-                                }
-                                Err(e) => {
-                                    stamp(&format!("window reload failed ({e:#})"));
-                                    false
-                                }
-                            }
-                        }
-                        None => false,
-                    }
-                } else {
-                    false
-                };
-                stamp("finished");
                 return Ok(SwitchOutcome {
                     email: target_email,
                     restarted: false,
-                    hot_swap: true,
-                    ui_reloaded,
-                    app_was_running: true,
+                    hot_swap: false,
+                    ui_reloaded: false,
+                    app_was_running: false,
                     already_active: false,
                     duration_ms: started.elapsed().as_millis(),
                 });
             }
-            Err(e) => {
-                stamp(&format!(
-                    "hot swap failed ({e:#}); falling back to a restart"
-                ));
-                progress("The in-place switch did not take; restarting the language server...");
+
+            if config.fast_switch
+                && let Some(d) = &daemon
+            {
+                progress(&format!("Switching to {target_email}..."));
+                match fast_swap(d, active.as_ref(), apply, &target_email) {
+                    Ok(()) => {
+                        stamp("hot swap verified");
+                        mark_onboarding(&mut state, &target_email);
+                        finish_switch(&mut vault, &mut state, &target_email)?;
+                        let ui_reloaded = if config.ui_reload {
+                            match cdp::app_port() {
+                                Some(port) => {
+                                    progress("Refreshing the Antigravity window...");
+                                    match cdp::reload_renderer(port) {
+                                        Ok(()) => {
+                                            stamp("window reload requested");
+                                            true
+                                        }
+                                        Err(e) => {
+                                            stamp(&format!("window reload failed ({e:#})"));
+                                            false
+                                        }
+                                    }
+                                }
+                                None => false,
+                            }
+                        } else {
+                            false
+                        };
+                        stamp("finished");
+                        return Ok(SwitchOutcome {
+                            email: target_email,
+                            restarted: false,
+                            hot_swap: true,
+                            ui_reloaded,
+                            app_was_running: true,
+                            already_active: false,
+                            duration_ms: started.elapsed().as_millis(),
+                        });
+                    }
+                    Err(e) => {
+                        stamp(&format!(
+                            "hot swap failed ({e:#}); falling back to a restart"
+                        ));
+                        progress(
+                            "The in-place switch did not take; restarting the language server...",
+                        );
+                    }
+                }
             }
-        }
-    }
 
-    mark_onboarding(&mut state, &target_email);
-    let restart_log = store::load_restarts();
-    let recent = store::recent_kills(&restart_log);
-    let old_ls = daemon.as_ref().map(|d| d.pid).or_else(util::find_ls_pid);
+            mark_onboarding(&mut state, &target_email);
+            let restart_log = store::load_restarts();
+            let recent = store::recent_kills(&restart_log);
+            let old_ls = daemon.as_ref().map(|d| d.pid).or_else(util::find_ls_pid);
 
-    let new_daemon: DaemonInfo = if recent.len() >= 2 || old_ls.is_none() {
-        progress("Restarting Antigravity...");
-        let d = full_restart(&target, app_pid.unwrap_or(0), progress)?;
-        let _ = store::save_restarts(&store::RestartLog::default());
-        d
-    } else {
-        let Some(old_pid) = old_ls else {
-            unreachable!("the full-restart branch handles a missing language server")
-        };
-        progress("Restarting Antigravity's language server...");
-        util::send_signal(old_pid, util::SIGTERM);
-        let exited = util::wait_pid_gone(old_pid, Duration::from_secs(6));
-        stamp(if exited {
-            "language server exited"
-        } else {
-            "language server did not exit"
-        });
-        if !exited {
-            util::send_signal(old_pid, util::SIGKILL);
-            let _ = util::wait_pid_gone(old_pid, Duration::from_secs(2));
-        }
-        progress("Applying the account...");
-        store::write_active_credential(&target)?;
-        stamp("active credential written");
-        let mut log = store::load_restarts();
-        log.kills.push(util::now_ts());
-        log.kills.retain(|ts| *ts >= util::now_ts() - 120);
-        let _ = store::save_restarts(&log);
-        progress("Waiting for Antigravity to come back...");
-        match util::wait_for_new_daemon(old_pid, Duration::from_secs(10)) {
-            Ok(d) => {
-                stamp("new language server is up");
+            let new_daemon: DaemonInfo = if recent.len() >= 2 || old_ls.is_none() {
+                progress("Restarting Antigravity...");
+                let d = full_restart(apply, app_pid.unwrap_or(0), progress)?;
+                let _ = store::save_restarts(&store::RestartLog::default());
                 d
-            }
-            Err(_) => {
-                progress("The language server did not return; restarting Antigravity...");
-                full_restart(&target, app_pid.unwrap_or(0), progress)?
-            }
-        }
-    };
+            } else {
+                let Some(old_pid) = old_ls else {
+                    unreachable!("the full-restart branch handles a missing language server")
+                };
+                progress("Restarting Antigravity's language server...");
+                util::send_signal(old_pid, util::SIGTERM);
+                let exited = util::wait_pid_gone(old_pid, Duration::from_secs(6));
+                stamp(if exited {
+                    "language server exited"
+                } else {
+                    "language server did not exit"
+                });
+                if !exited {
+                    util::send_signal(old_pid, util::SIGKILL);
+                    let _ = util::wait_pid_gone(old_pid, Duration::from_secs(2));
+                }
+                progress("Applying the account...");
+                apply()?;
+                stamp("active credential written");
+                let mut log = store::load_restarts();
+                log.kills.push(util::now_ts());
+                log.kills.retain(|ts| *ts >= util::now_ts() - 120);
+                let _ = store::save_restarts(&log);
+                progress("Waiting for Antigravity to come back...");
+                match util::wait_for_new_daemon(old_pid, Duration::from_secs(10)) {
+                    Ok(d) => {
+                        stamp("new language server is up");
+                        d
+                    }
+                    Err(_) => {
+                        progress("The language server did not return; restarting Antigravity...");
+                        full_restart(apply, app_pid.unwrap_or(0), progress)?
+                    }
+                }
+            };
 
-    progress("Verifying the active account...");
-    if let Err(e) = verify_active(&new_daemon, &target_email) {
-        return match restore_previous(active.as_ref(), app_pid.is_some()) {
-            Ok(()) => Err(
-                e.context("the switch could not be verified; the previous account was restored"),
-            ),
-            Err(restore_error) => Err(e.context(format!(
-                "the switch could not be verified, and restoring the previous account failed: {restore_error:#}"
+            progress("Verifying the active account...");
+            verify_active(&new_daemon, &target_email)
+                .context("the switch could not be verified")?;
+            stamp("account verified");
+
+            finish_switch(&mut vault, &mut state, &target_email)?;
+            stamp("finished");
+            Ok(SwitchOutcome {
+                email: target_email,
+                restarted: true,
+                hot_swap: false,
+                ui_reloaded: true,
+                app_was_running: true,
+                already_active: false,
+                duration_ms: started.elapsed().as_millis(),
+            })
+        },
+    )
+}
+
+// All paths that can install the target use this writer, including the fallback
+// from a language-server restart to a full app restart.
+fn with_switch_rollback<T>(
+    mut write: impl FnMut() -> Result<()>,
+    restore: impl FnOnce() -> Result<()>,
+    switch: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<T>,
+) -> Result<T> {
+    let mut applied = false;
+    let result = switch(&mut || {
+        write()?;
+        applied = true;
+        Ok(())
+    });
+    match result {
+        Err(error) if applied => match restore() {
+            Ok(()) => Err(error.context("switch failed; restored the previous keyring state")),
+            Err(rollback) => Err(error.context(format!(
+                "switch failed; restoring the previous account also failed: {rollback:#}"
             ))),
-        };
+        },
+        other => other,
     }
-    stamp("account verified");
-
-    finish_switch(&mut vault, &mut state, &target_email)?;
-    stamp("finished");
-    Ok(SwitchOutcome {
-        email: target_email,
-        restarted: true,
-        hot_swap: false,
-        ui_reloaded: true,
-        app_was_running: true,
-        already_active: false,
-        duration_ms: started.elapsed().as_millis(),
-    })
 }
 
 fn fast_swap(
     daemon: &DaemonInfo,
     previous: Option<&Credential>,
-    target: &Credential,
+    apply: &mut dyn FnMut() -> Result<()>,
     expected_email: &str,
 ) -> Result<()> {
     let timing = std::env::var_os("AGSWITCH_TIMING").is_some();
@@ -1005,7 +1064,7 @@ fn fast_swap(
         .context("the language server refused to sign out the current account")?;
     stamp("signed out the old session".into());
 
-    if let Err(e) = store::write_active_credential(target) {
+    if let Err(e) = apply() {
         rollback_keyring(previous, &control);
         return Err(e).context("writing the new account to the keyring");
     }
@@ -1069,7 +1128,7 @@ fn finish_switch(vault: &mut Vault, state: &mut State, email: &str) -> Result<()
 }
 
 fn full_restart(
-    target: &Credential,
+    apply: &mut dyn FnMut() -> Result<()>,
     old_app_pid: u32,
     progress: &dyn Fn(&str),
 ) -> Result<DaemonInfo> {
@@ -1093,7 +1152,7 @@ fn full_restart(
         }
     }
     std::thread::sleep(Duration::from_millis(300));
-    store::write_active_credential(target)?;
+    apply()?;
     progress("Launching Antigravity...");
     let mut excluded = vec![old_app_pid];
     if let Some(pid) = old_ls_pid {
@@ -1149,24 +1208,17 @@ fn verify_active(daemon: &DaemonInfo, expected_email: &str) -> Result<()> {
 }
 
 fn restore_previous(previous: Option<&Credential>, app_was_running: bool) -> Result<()> {
-    let daemon = util::current_daemon();
-    if app_was_running {
-        if let Some(d) = &daemon {
-            util::send_signal(d.pid, util::SIGTERM);
-            let _ = util::wait_pid_gone(d.pid, Duration::from_secs(6));
-        }
-        match previous {
-            Some(cred) => store::write_active_credential(cred)?,
-            None => store::delete_active_credential()?,
-        }
-        if let Some(d) = &daemon {
-            let _ = util::wait_for_new_daemon(d.pid, Duration::from_secs(10));
-        }
-    } else {
-        match previous {
-            Some(cred) => store::write_active_credential(cred)?,
-            None => store::delete_active_credential()?,
-        }
+    let daemon = app_was_running.then(util::current_daemon).flatten();
+    if let Some(d) = &daemon {
+        util::send_signal(d.pid, util::SIGTERM);
+        let _ = util::wait_pid_gone(d.pid, Duration::from_secs(6));
+    }
+    match previous {
+        Some(cred) => store::write_active_credential(cred)?,
+        None => store::delete_active_credential()?,
+    }
+    if let Some(d) = &daemon {
+        let _ = util::wait_for_new_daemon(d.pid, Duration::from_secs(10));
     }
     Ok(())
 }
@@ -1177,22 +1229,43 @@ pub fn find_account(query: &str) -> Result<SavedAccount> {
     Ok(vault.accounts[idx].clone())
 }
 
-pub fn remove_account(query: &str) -> Result<SavedAccount> {
+pub fn remove_account(confirmed_email: &str) -> Result<SavedAccount> {
     let _lock = util::lock_exclusive()?;
     let mut vault = store::read_vault_locked()?;
+    let mut state = store::load_state()?;
     let active_email = store::read_active_credential()?.and_then(|c| c.email());
-    let idx = resolve_index(&vault.accounts, query)?;
-    let target_email = vault.accounts[idx].email.clone();
-    if active_email
-        .as_ref()
-        .map(|e| e.eq_ignore_ascii_case(&target_email))
-        .unwrap_or(false)
-    {
-        bail!("{target_email} is the active account. Switch to another account first.");
-    }
-    let removed = vault.accounts.remove(idx);
+    let removed = remove_confirmed(
+        &mut vault,
+        &mut state,
+        confirmed_email,
+        active_email.as_deref(),
+    )?;
+    // Evict first so a failed cache write cannot leave stale data for a re-add.
+    store::save_state(&state)?;
     store::write_vault(&vault)?;
     Ok(removed)
+}
+
+fn remove_confirmed(
+    vault: &mut Vault,
+    state: &mut State,
+    email: &str,
+    active: Option<&str>,
+) -> Result<SavedAccount> {
+    let idx = exact_index(vault, email)?;
+    if active.is_some_and(|e| e.eq_ignore_ascii_case(email)) {
+        bail!("{email} is the active account. Switch to another account first.");
+    }
+    state.accounts.remove(&email.to_lowercase());
+    if state
+        .last_active
+        .as_deref()
+        .is_some_and(|e| e.eq_ignore_ascii_case(email))
+    {
+        state.last_active = None;
+        state.last_switch_ts = None;
+    }
+    Ok(vault.accounts.remove(idx))
 }
 
 #[cfg(test)]
@@ -1266,7 +1339,7 @@ mod tests {
                 order: 0,
             }],
         };
-        let views = views_from(&vault, &State::default(), None, None);
+        let views = views_from(&vault, &State::default(), None, None, true);
         assert_eq!(views.len(), 1);
         assert!(
             views[0]
@@ -1303,7 +1376,7 @@ mod tests {
             },
         ];
         assert_eq!(
-            next_account_email(&views, SortBy::Default, SortOrder::Asc).unwrap(),
+            next_account_email(&views, SortBy::Default, SortOrder::Asc, false).unwrap(),
             "three@example.com"
         );
 
@@ -1322,8 +1395,153 @@ mod tests {
             },
         ];
         assert_eq!(
-            next_account_email(&last_active, SortBy::Default, SortOrder::Asc).unwrap(),
+            next_account_email(&last_active, SortBy::Default, SortOrder::Asc, false).unwrap(),
             "one@example.com"
         );
+    }
+
+    fn saved(email: &str) -> SavedAccount {
+        serde_json::from_value(serde_json::json!({
+            "email":email,"credential":{"token":{"access_token":"original"}}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn confirmed_removal_never_falls_back_to_a_prefix() {
+        let mut vault = Vault::default();
+        vault.upsert(saved("a@example.com"));
+        vault.upsert(saved("a@example.com.au"));
+        let email = vault.accounts[resolve_index(&vault.accounts, "1").unwrap()]
+            .email
+            .clone();
+        vault.accounts.remove(0);
+        let mut state = State::default();
+        assert!(remove_confirmed(&mut vault, &mut state, &email, None).is_err());
+        assert_eq!(vault.accounts[0].email, "a@example.com.au");
+    }
+
+    #[test]
+    fn removal_evicts_only_the_selected_cache_and_protects_active_account() {
+        let mut vault = Vault::default();
+        let email = "Alice@example.com";
+        vault.upsert(saved(email));
+        let mut state = State {
+            last_active: Some(email.to_lowercase()),
+            last_switch_ts: Some(123),
+            ..State::default()
+        };
+        state.cache_for(email).last_error = Some("old".into());
+        state.cache_for("other@example.com").fetched_at = Some(88);
+        assert!(
+            remove_confirmed(&mut vault, &mut state, email, Some("alice@example.com")).is_err()
+        );
+        assert!(state.get_cache(email).is_some());
+        remove_confirmed(&mut vault, &mut state, email, None).unwrap();
+        vault.upsert(saved(email));
+        assert!(state.get_cache(email).is_none());
+        assert_eq!(
+            state.get_cache("other@example.com").unwrap().fetched_at,
+            Some(88)
+        );
+        assert!(state.last_active.is_none() && state.last_switch_ts.is_none());
+    }
+
+    #[test]
+    fn refresh_rejects_changed_credentials_and_concurrent_cache_updates() {
+        let mut vault = Vault::default();
+        vault.upsert(saved("a@example.com"));
+        let ctx = AppContext {
+            vault,
+            config: Config::default(),
+            state: State::default(),
+            active: None,
+            active_email: None,
+            daemon: None,
+        };
+        let mut current = ctx.vault.accounts[0].clone();
+        assert!(refresh_still_current(&ctx, &current, &ctx.state));
+        current.credential["token"]["access_token"] = Value::from("replacement");
+        assert!(!refresh_still_current(&ctx, &current, &ctx.state));
+        let mut state = ctx.state.clone();
+        state.cache_for(&current.email).fetched_at = Some(500);
+        assert!(!refresh_still_current(&ctx, &ctx.vault.accounts[0], &state));
+    }
+
+    #[test]
+    fn restart_failure_after_applying_target_restores_previous() {
+        use std::cell::Cell;
+        let keyring = Cell::new("previous");
+        let result: Result<()> = with_switch_rollback(
+            || {
+                keyring.set("target");
+                Ok(())
+            },
+            || {
+                keyring.set("previous");
+                Ok(())
+            },
+            |apply| {
+                apply()?;
+                assert_eq!(keyring.get(), "target");
+                bail!("daemon startup timeout")
+            },
+        );
+        assert!(format!("{:#}", result.unwrap_err()).contains("daemon startup timeout"));
+        assert_eq!(keyring.get(), "previous");
+    }
+
+    #[test]
+    fn rollback_runs_only_after_a_write_and_reports_both_failures() {
+        let unexpected = || -> Result<()> { panic!("unexpected rollback") };
+        assert!(with_switch_rollback(|| Ok(()), unexpected, |apply| apply()).is_ok());
+        assert!(
+            with_switch_rollback(
+                || Ok(()),
+                unexpected,
+                |_| Err::<(), _>(anyhow::anyhow!("before write"))
+            )
+            .is_err()
+        );
+        let err = with_switch_rollback(
+            || Ok(()),
+            || bail!("restore failed"),
+            |apply| {
+                apply()?;
+                Err::<(), _>(anyhow::anyhow!("launch failed"))
+            },
+        )
+        .unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("restore failed") && text.contains("launch failed"));
+    }
+
+    #[test]
+    fn next_ready_wraps_and_skips_missing_exhausted_and_reauth_accounts() {
+        let mut views: Vec<_> = (1..=5)
+            .map(|number| AccountView {
+                number,
+                email: format!("{number}@example.com"),
+                active: number == 2,
+                reauth_required: number == 4,
+                quota: Some(
+                    serde_json::from_value(
+                        serde_json::json!({"groups":[{"name":"Gemini","buckets":[
+                            {"id":"wk","name":"Weekly","remaining":1.0},
+                            {"id":"5h","name":"5-hour","remaining":if number==3 {0.0} else {0.5}}
+                        ]}]}),
+                    )
+                    .unwrap(),
+                ),
+                ..AccountView::default()
+            })
+            .collect();
+        views[4].quota = None;
+        assert_eq!(
+            next_account_email(&views, SortBy::Default, SortOrder::Asc, true).unwrap(),
+            "1@example.com"
+        );
+        views[0].reauth_required = true;
+        assert!(next_account_email(&views, SortBy::Quota, SortOrder::Desc, true).is_err());
     }
 }

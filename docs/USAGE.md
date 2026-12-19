@@ -8,6 +8,9 @@
 ```bash
 ag                  # quota table (refreshes quotas older than 1 minute)
 ag -r               # force refresh every quota now
+ag --cached         # read the last local snapshot offline
+ag --json -s        # print a quota-sorted JSON array
+ag next --ready     # switch to another account with usable cached quota
 ag work             # switch by email, local part, or unique prefix
 ag 2                # switch by saved-list number
 ag next             # switch to the next account in order
@@ -46,13 +49,14 @@ Numbers stay tied to the saved account list, shown in the `#` column.
   accounts show only their local part; accounts on other domains keep the full
   address.
 - Quota groups that appear on fewer than half of accounts with quota data are
-  hidden to keep the table compact.
+  hidden to keep the table compact. If this would hide every group, all groups appear.
 - When the table is wider than the terminal, `ag` switches to compact rows
   automatically: a 6-cell bar and percentage, the group named once in the
   header, and short reset hints such as `0% 3d` for exhausted accounts.
 - In the table, accounts with errors get a red `!` after the address. When
   quota is unavailable, the error replaces the quota cells; compact rows mark
-  it with `✗`.
+  it with `✗`. When a refresh fails and cached quota is available, the row
+  shows its age, such as `(cached 5m ago)`. Reset times under a minute use seconds.
 
 ## Sorting and next
 
@@ -64,19 +68,36 @@ ag --desc           # reverse saved-account order
 ag next -s quota    # switch to the next account in quota order
 ```
 
-`-s` / `--sort` defaults to `quota` (highest available quota first). Accounts without quota data always sort last, regardless of direction.
+`-s` / `--sort` defaults to `quota` (highest available quota first). Sorting uses the best visible group for each account, limited by its lowest remaining window. Accounts without visible quota data always sort last, regardless of direction.
 `--asc` and `--desc` override the sort direction.
 
 `ag next` switches to the account after the active one in the selected order,
 wrapping from the last account back to the first. It sorts the cached quota
 table, so run `ag` or `ag -r` first if you want it ordered by fresh quota data.
 
+`ag next --ready` skips the active account, accounts that need sign-in, and
+accounts without a visible quota group showing positive headroom in every
+window. It follows the same order and wraps around. If no other account
+qualifies, it exits with an error and leaves the active account unchanged.
+
+## Offline and JSON output
+
+`ag --cached` reads only the local account index and quota cache. It skips
+the keyring, language server and network. The active marker and sign-in
+status reflect the last saved snapshot. An absent index produces an empty
+list. This option conflicts with `--refresh`.
+
+`ag --json` prints one JSON array after refresh, without a spinner or styling.
+Each row includes its saved `number`, `email`, `active`, `quota`, `fetched_at`
+(Unix seconds or null), `error` and `reauth_required`. Rows include all quota
+groups, even those hidden in the table. Sorting preserves saved numbers.
+Use `ag --cached --json` for offline scripts or `ag -r --json` to force a refresh.
+
 ## Refreshing quotas
 
 `ag` shows cached rows immediately and refreshes any account whose quota is
 older than one minute (`cache_ttl_secs` in the config, default `60`). The
-currently active account is prioritized first so its quota updates fastest,
-while the remaining accounts stream in concurrently. `ag -r` (or `--refresh`)
+active account goes first in the queue, with up to eight refreshes running concurrently. `ag -r` (or `--refresh`)
 forces every account to refresh even when the cache is fresh.
 
 When output is piped, `ag` waits for the refresh to finish and prints the final
@@ -110,7 +131,7 @@ ag remove work --yes   # skip the confirmation prompt
 
 `ag remove` resolves the account the same way as switching and asks for
 confirmation unless `-y`/`--yes` is passed. Non-interactive shells require
-`-y`. The active account cannot be removed; switch to another account first.
+`-y`. Switch away from the active account before removing it. Removal clears the account’s cached data.
 Removing an account deletes its saved credential from the keyring and its entry
 from the local account list.
 
@@ -135,8 +156,8 @@ When Antigravity is not running, `ag` updates the active credential and prints
 
 If the in-place swap cannot be verified, `ag` falls back to restarting the
 language server (or the app after repeated fallbacks) and verifies the active
-account again. If verification still fails, it restores the previous credential
-when possible.
+account again. If startup, verification or saving fails after the keyring changes,
+`ag` attempts to restore the previous keyring state and reports any rollback failure.
 
 A completed switch prints `✓ <email> · <seconds>` with a note such as
 `window refreshed`, `switched in place`, `LS restarted`, or `keyring updated`.
@@ -165,10 +186,12 @@ writable.
 
 | Flag / command | Meaning |
 | --- | --- |
+| `--cached` | Read local account metadata and quota cache offline |
+| `--json` | Print the account list as a JSON array |
 | `-r`, `--refresh` | Force quota refresh instead of using cache up to 1 minute old |
 | `-s`, `--sort [quota]` | Sort by remaining quota (highest first by default) |
 | `--asc` / `--desc` | Override the default sort direction |
-| `next [-s [quota]] [--asc\|--desc]` | Switch to the next account in order |
+| `next [--ready] [-s [quota]] [--asc\|--desc]` | Switch to the next account in order |
 | `add [-m]` | Add one account, or several in a row |
 | `remove <ACCOUNT> [-y]` | Remove a saved account (alias `rm`) |
 | `update` | Install the latest release |
