@@ -49,13 +49,3 @@ ag update       # update ag to the latest release
 ```
 
 See the [usage guide](docs/USAGE.md) for every command and troubleshooting.
-
-<div align="center">
-  <sub>Official releases are Linux x86_64 only. Made for the Antigravity desktop app.</sub>
-  <br><br>
-  <a href="docs/USAGE.md">Usage guide</a> ·
-  <a href="CHANGELOG.md">Changelog</a> ·
-  <a href="https://github.com/rohityadav-sas/agswitch/releases">Releases</a> ·
-  <a href="https://github.com/rohityadav-sas/agswitch/issues">Issues</a> ·
-  <a href="LICENSE">MIT License</a>
-</div>
