@@ -1,5 +1,19 @@
 # Changelog
 
+## 3.2.0 - 2026-12-19
+
+### Added
+
+- Windows x86_64 support (`ag-windows-x86_64.exe`) with zero additional Rust
+  dependencies and zero impact on the Linux binary size:
+  - HTTPS via built-in `curl.exe` (`-K -` over stdin with `CREATE_NO_WINDOW`).
+  - Native Windows Credential Manager FFI (`advapi32.dll`, compatible with
+    `keyring = "4"` entries).
+  - Browser launch via `ShellExecuteW` (`shell32.dll`) and cryptographic
+    randomness via `BCryptGenRandom` (`bcrypt.dll`).
+  - Self-update (`ag update`) with Windows rename-aside executable replacement.
+  - Windows CI (`clippy`, `test`, release build) and release asset publishing.
+
 ## 3.1.0 - 2026-12-19
 
 ### Changed
