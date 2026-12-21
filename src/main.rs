@@ -396,12 +396,11 @@ fn cmd_list(cli: &Cli) -> Result<()> {
     if cli.cached {
         return output(&accounts::offline_views()?);
     }
-    let ctx = accounts::load_context()?;
     let interactive = !cli.json && io::stdout().is_terminal();
     let mut rendered_lines: usize = 0;
     let mut spinner_frame: usize = 0;
 
-    let out = accounts::refresh_views_streaming(&ctx, cli.refresh, |views, pending| {
+    let mut render_frame = |views: &[model::AccountView], pending: usize| {
         if !interactive {
             return;
         }
@@ -417,7 +416,18 @@ fn cmd_list(cli: &Cli) -> Result<()> {
             lines = render::fit_live_frame(lines, rows.saturating_sub(1));
         }
         redraw_in_place(&lines, &mut rendered_lines);
-    })?;
+    };
+
+    // Only the interactive dashboard can replace this provisional frame.
+    // Normal initialization below still reports any index or cache errors.
+    if interactive
+        && let Ok(views) = accounts::offline_views()
+        && views.iter().any(|view| view.quota.is_some())
+    {
+        render_frame(&views, views.len());
+    }
+    let ctx = accounts::load_context()?;
+    let out = accounts::refresh_views_streaming(&ctx, cli.refresh, render_frame)?;
 
     if !interactive {
         output(&out.views)?;

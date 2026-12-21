@@ -1,5 +1,24 @@
 # Changelog
 
+## 3.3.1 - 2026-12-21
+
+### Changed
+
+- Show cached quotas in the interactive dashboard before opening the keyring
+  or contacting Antigravity. Piped and JSON output still print once.
+- Fetch active-account quota from Antigravity’s language server when the
+  account matches. Fall back to the cloud if the local lookup fails or has
+  no usable quota. Other accounts continue refreshing in parallel.
+- Allow normal reads to reuse the language server’s cache. `ag -r` requests
+  fresh quota from the server and bypasses the CLI cache.
+- Fetch account status once during dashboard startup while loading saved
+  accounts. Discard local results if the active session changes mid-refresh.
+
+### Added
+
+- Add regression coverage for local quota requests and an opt-in benchmark
+  comparing direct cloud requests with cached and forced local requests.
+
 ## 3.3.0 - 2026-12-20
 
 ### Added

@@ -20,7 +20,33 @@ pub struct AppContext {
     pub state: State,
     pub active: Option<Credential>,
     pub active_email: Option<String>,
-    pub daemon: Option<DaemonInfo>,
+    session: Option<LocalSession>,
+}
+
+struct LocalSession {
+    client: LsClient,
+    status: Value,
+    email: String,
+}
+
+impl LocalSession {
+    fn load(daemon: &DaemonInfo) -> Option<Self> {
+        let client = LsClient::new(daemon).ok()?;
+        let status = client.get_user_status().ok()?;
+        let email = ls_email(&status)?;
+        Some(Self {
+            client,
+            status,
+            email,
+        })
+    }
+
+    fn quota_for(&self, job: &Job, force: bool) -> Option<QuotaData> {
+        if !self.email.eq_ignore_ascii_case(&job.email) || !job.credential.belongs_to(&job.email) {
+            return None;
+        }
+        self.client.quota(force).ok()
+    }
 }
 
 #[derive(Debug)]
@@ -62,21 +88,21 @@ fn active_identity(
 pub fn load_context() -> Result<AppContext> {
     util::ensure_layout()?;
     let config = store::load_config()?;
-    let mut vault = store::read_vault()?;
-    let mut state = store::load_state()?;
     let active = store::read_active_credential()?;
-    let daemon = util::current_daemon();
     let credential_email = active.as_ref().and_then(|c| c.email());
-    let mut ls_status: Option<Value> = None;
-
-    if active.is_some()
-        && let Some(d) = &daemon
-        && let Ok(client) = LsClient::new(d)
-        && let Ok(status) = client.get_user_status()
-    {
-        ls_status = Some(status);
-    }
-    let reported_email = ls_status.as_ref().and_then(ls_email);
+    // Overlap the single status RPC with loading the saved keyring entries.
+    let (mut vault, session) =
+        if let Some(daemon) = active.as_ref().and_then(|_| util::current_daemon()) {
+            std::thread::scope(|scope| -> Result<_> {
+                let session = scope.spawn(|| LocalSession::load(&daemon));
+                let vault = store::read_vault()?;
+                Ok((vault, session.join().expect("status worker panicked")))
+            })?
+        } else {
+            (store::read_vault()?, None)
+        };
+    let mut state = store::load_state()?;
+    let reported_email = session.as_ref().map(|ls| ls.email.clone());
     let (active_email, identity_mismatch) = active_identity(
         credential_email.clone(),
         reported_email,
@@ -86,7 +112,7 @@ pub fn load_context() -> Result<AppContext> {
     if let (Some(cred), Some(email)) = (&active, &credential_email)
         && !identity_mismatch
     {
-        let ls_name = ls_status.as_ref().and_then(ls_name);
+        let ls_name = session.as_ref().and_then(|ls| ls_name(&ls.status));
         let existing = vault.find_email(email);
         let vault_expiry = existing
             .and_then(|a| a.credential().ok())
@@ -157,7 +183,7 @@ pub fn load_context() -> Result<AppContext> {
         state,
         active,
         active_email,
-        daemon,
+        session: session.filter(|_| !identity_mismatch),
     })
 }
 
@@ -256,6 +282,20 @@ struct AccountFetch {
     reauth: bool,
     token_expires_at: Option<i64>,
     fetched_at: Option<i64>,
+}
+
+enum RefreshResult {
+    Local(QuotaData, i64),
+    Cloud(Box<AccountFetch>),
+}
+
+fn refresh_job(job: Job, ctx: &AppContext, force: bool, api: &ApiClient) -> RefreshResult {
+    if let Some(ls) = &ctx.session
+        && let Some(quota) = ls.quota_for(&job, force)
+    {
+        return RefreshResult::Local(quota, util::now_ts());
+    }
+    RefreshResult::Cloud(Box::new(refresh_one(job, &ctx.config, api)))
 }
 
 fn refresh_one(job: Job, config: &Config, api: &ApiClient) -> AccountFetch {
@@ -505,7 +545,7 @@ where
     let workers = jobs.len().min(8);
     let queue = Mutex::new(jobs.into_iter());
     std::thread::scope(|scope| {
-        let (tx, rx) = mpsc::channel::<(String, AccountFetch)>();
+        let (tx, rx) = mpsc::channel::<(String, RefreshResult)>();
         for _ in 0..workers {
             let tx = tx.clone();
             let queue = &queue;
@@ -515,7 +555,7 @@ where
                     let job = queue.lock().expect("refresh queue poisoned").next();
                     let Some(job) = job else { break };
                     let email = job.email.clone();
-                    let fetch = refresh_one(job, config, api);
+                    let fetch = refresh_job(job, ctx, force, api);
                     if tx.send((email, fetch)).is_err() {
                         break;
                     }
@@ -531,7 +571,16 @@ where
                         .iter_mut()
                         .find(|v| v.email.eq_ignore_ascii_case(&email))
                     {
-                        apply_fetch_to_view(view, &fetch);
+                        match &fetch {
+                            RefreshResult::Cloud(result) => apply_fetch_to_view(view, result),
+                            RefreshResult::Local(quota, ts) => {
+                                view.refreshing = false;
+                                view.quota = Some(quota.clone());
+                                view.fetched_at = Some(*ts);
+                                view.error = None;
+                                view.reauth_required = false;
+                            }
+                        }
                     }
                     pending = pending.saturating_sub(1);
                     results.push((email, fetch));
@@ -549,31 +598,6 @@ where
         }
     });
 
-    // Optional language-server sync for the active account.
-    let mut ls_sync: Option<(String, Value, Option<QuotaData>)> = None;
-    if let (Some(daemon), Some(active_email)) = (&ctx.daemon, snapshot_active_email)
-        && let Ok(ls) = LsClient::new(daemon)
-        && let Ok(status) = ls.get_user_status()
-        && let Some(reported) = ls_email(&status)
-        && reported.eq_ignore_ascii_case(active_email)
-    {
-        let cloud_got_quota = results.iter().any(|(email, fetch)| {
-            email.eq_ignore_ascii_case(active_email) && fetch.quota.is_some()
-        });
-        let quota_is_stale = force
-            || snapshot_state
-                .get_cache(active_email)
-                .and_then(|c| c.fetched_at)
-                .map(|ts| now - ts >= ttl)
-                .unwrap_or(true);
-        let quota = if !cloud_got_quota && quota_is_stale {
-            ls.quota().ok()
-        } else {
-            None
-        };
-        ls_sync = Some((reported, status, quota));
-    }
-
     let _lock = util::lock_exclusive()?;
     let mut vault = store::read_vault_locked()?;
     let mut state = store::load_state()?;
@@ -590,11 +614,17 @@ where
         })
         .filter(|email| vault.find_email(email).is_some());
 
-    // Check the daemon snapshot before applying our own cloud updates.
-    let ls_sync = ls_sync.filter(|(email, _, _)| {
-        vault
-            .find_email(email)
-            .is_some_and(|account| refresh_still_current(ctx, account, &state))
+    // A switch may have finished while local or cloud requests were in flight.
+    // Verify the session before applying any of this refresh's changes.
+    let ls_sync = ctx.session.as_ref().filter(|ls| {
+        active_email
+            .as_deref()
+            .is_some_and(|e| e.eq_ignore_ascii_case(&ls.email))
+            && active.as_ref().map(|c| &c.value) == ctx.active.as_ref().map(|c| &c.value)
+            && state.last_switch_ts == ctx.state.last_switch_ts
+            && vault
+                .find_email(&ls.email)
+                .is_some_and(|a| refresh_still_current(ctx, a, &state))
     });
     state.last_active.clone_from(&active_email);
     for (email, fetch) in results {
@@ -608,6 +638,19 @@ where
         if !refresh_still_current(ctx, &vault.accounts[index], &state) {
             continue;
         }
+        let fetch = match fetch {
+            RefreshResult::Cloud(fetch) => fetch,
+            RefreshResult::Local(quota, ts) => {
+                if ls_sync.is_some() {
+                    let cache = state.cache_for(&email);
+                    cache.quota = Some(quota);
+                    cache.fetched_at = Some(ts);
+                    cache.last_error = None;
+                    cache.reauth_required = false;
+                }
+                continue;
+            }
+        };
         if fetch.credential_valid {
             if vault.accounts[index].credential != fetch.credential.value {
                 vault.accounts[index].set_credential(&fetch.credential);
@@ -652,56 +695,42 @@ where
         cache.last_error = fetch.error;
     }
 
-    if let Some((reported, status, quota)) = ls_sync {
-        let still_active = active
+    if let Some(ls) = ls_sync {
+        let reported = &ls.email;
+        let status = &ls.status;
+        let cache = state.cache_for(reported);
+        let name = ls_name(status);
+        if let Some(name) = name.clone() {
+            cache.user_name = Some(name.clone());
+            if let Some(account) = vault.find_email_mut(reported) {
+                account.name = Some(name);
+            }
+        }
+        if let Some(tier_name) = ls_tier_name(status) {
+            cache.plan_name = Some(tier_name.clone());
+            let id = status
+                .pointer("/userStatus/userTier/id")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_string();
+            let project = cache.tier.as_ref().and_then(|t| t.project.clone());
+            let upgrade = cache.tier.as_ref().and_then(|t| t.upgrade_url.clone());
+            let paid = cache.tier.as_ref().map(|t| t.paid).unwrap_or(false);
+            cache.tier = Some(TierData {
+                id,
+                name: tier_name,
+                description: None,
+                project,
+                paid,
+                upgrade_url: upgrade,
+            });
+        }
+        cache.credits = crate::model::credits_from_ls(status);
+        if let Some(expiry) = active
             .as_ref()
-            .and_then(|credential| credential.email())
-            .or_else(|| active_email.clone())
-            .map(|email| email.eq_ignore_ascii_case(&reported))
-            .unwrap_or(false);
-        if still_active {
-            let cache = state.cache_for(&reported);
-            let name = ls_name(&status);
-            if let Some(name) = name.clone() {
-                cache.user_name = Some(name.clone());
-                if let Some(account) = vault.find_email_mut(&reported) {
-                    account.name = Some(name);
-                }
-            }
-            if let Some(tier_name) = ls_tier_name(&status) {
-                cache.plan_name = Some(tier_name.clone());
-                let id = status
-                    .pointer("/userStatus/userTier/id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown")
-                    .to_string();
-                let project = cache.tier.as_ref().and_then(|t| t.project.clone());
-                let upgrade = cache.tier.as_ref().and_then(|t| t.upgrade_url.clone());
-                let paid = cache.tier.as_ref().map(|t| t.paid).unwrap_or(false);
-                cache.tier = Some(TierData {
-                    id,
-                    name: tier_name,
-                    description: None,
-                    project,
-                    paid,
-                    upgrade_url: upgrade,
-                });
-            }
-            cache.credits = crate::model::credits_from_ls(&status);
-            cache.reauth_required = false;
-            if let Some(expiry) = active
-                .as_ref()
-                .and_then(|credential| credential.expires_at())
-            {
-                cache.token_expires_at = Some(expiry);
-            }
-            if let Some(quota) = quota {
-                let cache = state.cache_for(&reported);
-                cache.quota = Some(quota);
-                cache.fetched_at = Some(util::now_ts());
-                cache.last_error = None;
-                cache.reauth_required = false;
-            }
+            .and_then(|credential| credential.expires_at())
+        {
+            cache.token_expires_at = Some(expiry);
         }
     }
 
@@ -1457,7 +1486,7 @@ mod tests {
             state: State::default(),
             active: None,
             active_email: None,
-            daemon: None,
+            session: None,
         };
         let mut current = ctx.vault.accounts[0].clone();
         assert!(refresh_still_current(&ctx, &current, &ctx.state));
@@ -1543,5 +1572,139 @@ mod tests {
         );
         views[0].reauth_required = true;
         assert!(next_account_email(&views, SortBy::Quota, SortOrder::Desc, true).is_err());
+    }
+
+    #[test]
+    fn local_quota_only_for_matching_account_and_reuses_status() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let daemon = DaemonInfo {
+            pid: std::process::id(),
+            http_port: listener.local_addr().unwrap().port(),
+            https_port: 0,
+            ls_version: String::new(),
+            csrf_token: "test".into(),
+        };
+        let server = std::thread::spawn(move || {
+            let quota = serde_json::json!({"response":{"groups":[{"displayName":"Gemini","buckets":[{"remainingFraction":0.7}]}]}});
+            for (method, body, reply) in [
+                (
+                    "GetUserStatus",
+                    "{}",
+                    serde_json::json!({"userStatus":{"email":"a@test.dev"}}),
+                ),
+                (
+                    "RetrieveUserQuotaSummary",
+                    r#"{"forceRefresh":false}"#,
+                    quota.clone(),
+                ),
+                (
+                    "RetrieveUserQuotaSummary",
+                    r#"{"forceRefresh":true}"#,
+                    quota,
+                ),
+                (
+                    "RetrieveUserQuotaSummary",
+                    r#"{"forceRefresh":false}"#,
+                    serde_json::json!({"response":{"groups":[]}}),
+                ),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert!(line.starts_with(&format!(
+                    "POST /exa.language_server_pb.LanguageServerService/{method} "
+                )));
+                loop {
+                    line.clear();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let mut buf = vec![0; body.len()];
+                reader.read_exact(&mut buf).unwrap();
+                assert_eq!(buf, body.as_bytes());
+                let reply = reply.to_string();
+                write!(
+                    stream,
+                    "HTTP/1.0 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                    reply.len(),
+                    reply
+                )
+                .unwrap();
+            }
+        });
+        let ls = LocalSession::load(&daemon).unwrap();
+        let mut job = Job {
+            email: "other@test.dev".into(),
+            credential: saved("other@test.dev").credential().unwrap(),
+            cached_tier: None,
+            tier_fetched_at: None,
+        };
+        assert!(ls.quota_for(&job, false).is_none());
+        job.email = "A@test.dev".into();
+        job.credential.set_email("wrong@test.dev");
+        assert!(ls.quota_for(&job, false).is_none());
+        job.credential.set_email("a@test.dev");
+        for force in [false, true] {
+            assert_eq!(
+                ls.quota_for(&job, force).unwrap().groups[0].buckets[0].remaining,
+                0.7
+            );
+        }
+        assert!(ls.quota_for(&job, false).is_none());
+        server.join().unwrap();
+        assert!(ls.quota_for(&job, true).is_none());
+    }
+
+    #[test]
+    #[ignore = "uses the signed-in desktop account and sends real quota requests"]
+    fn bench_active_quota() -> Result<()> {
+        let ctx = load_context()?;
+        let session = ctx
+            .session
+            .as_ref()
+            .context("open Antigravity and sign in first")?;
+        let account = ctx
+            .vault
+            .find_email(&session.email)
+            .context("active account is not saved")?;
+        let credential = account.credential()?;
+        anyhow::ensure!(credential.belongs_to(&session.email), "account mismatch");
+        let project = ctx
+            .state
+            .get_cache(&session.email)
+            .and_then(|c| c.tier.as_ref())
+            .and_then(|t| t.project.as_deref());
+        let api = ApiClient::new(&ctx.config)?;
+        let mut samples = [Vec::new(), Vec::new(), Vec::new()];
+        for i in 0..5 {
+            let order = if i % 2 == 0 { [0, 1, 2] } else { [1, 2, 0] };
+            for path in order {
+                let start = Instant::now();
+                let quota = match path {
+                    0 => api.quota(&credential, project)?,
+                    1 => session.client.quota(true)?,
+                    _ => session.client.quota(false)?,
+                };
+                let ms = start.elapsed().as_secs_f64() * 1000.0;
+                anyhow::ensure!(
+                    quota.groups.iter().any(|g| !g.buckets.is_empty()),
+                    "empty quota response"
+                );
+                samples[path].push(ms);
+            }
+        }
+        for (label, mut times) in ["direct cloud", "local forced", "local cached"]
+            .into_iter()
+            .zip(samples)
+        {
+            times.sort_by(f64::total_cmp);
+            println!("{label}: median {:.2} ms, samples {times:.2?}", times[2]);
+        }
+        Ok(())
     }
 }

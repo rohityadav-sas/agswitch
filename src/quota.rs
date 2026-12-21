@@ -163,10 +163,14 @@ impl LsClient {
         Ok(v.get("hasToken").and_then(Value::as_bool).unwrap_or(false))
     }
 
-    pub fn quota(&self) -> Result<QuotaData> {
-        let v = self.rpc("RetrieveUserQuotaSummary", json!({}))?;
+    pub fn quota(&self, force: bool) -> Result<QuotaData> {
+        let v = self.rpc("RetrieveUserQuotaSummary", json!({"forceRefresh": force}))?;
         let root = v.get("response").unwrap_or(&v);
-        QuotaData::from_api(root)
+        let quota = QuotaData::from_api(root)?;
+        if !quota.groups.iter().any(|g| !g.buckets.is_empty()) {
+            bail!("language server returned no quota buckets");
+        }
+        Ok(quota)
     }
 
     pub fn auth_logout(&self) -> Result<()> {

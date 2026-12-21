@@ -95,10 +95,16 @@ Use `ag --cached --json` for offline scripts or `ag -r --json` to force a refres
 
 ## Refreshing quotas
 
-`ag` shows cached rows immediately and refreshes any account whose quota is
-older than one minute (`cache_ttl_secs` in the config, default `60`). The
-active account goes first in the queue, with up to eight refreshes running concurrently. `ag -r` (or `--refresh`)
-forces every account to refresh even when the cache is fresh.
+In a terminal, `ag` displays the last saved quota snapshot before opening
+the keyring. The active marker can change once the current account is known.
+Rows refresh after one minute (`cache_ttl_secs` in the config, default `60`).
+
+For the active account, `ag` first asks Antigravity’s running language server
+for quota. A normal request can reuse the server’s cache. If the server is
+unavailable, reports a different account, or returns no usable quota, `ag`
+queries the cloud directly. Other accounts refresh through the cloud in
+parallel, with up to eight workers in total. `ag -r` (or `--refresh`) bypasses
+the CLI cache and asks the language server to force a fresh quota lookup.
 
 When output is piped, `ag` waits for the refresh to finish and prints the final
 table once without ANSI styling (`NO_COLOR` is also honored).
