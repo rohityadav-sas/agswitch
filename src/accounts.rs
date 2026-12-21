@@ -199,7 +199,26 @@ pub fn offline_views() -> Result<Vec<AccountView>> {
     ))
 }
 
-pub fn cached_views(ctx: &AppContext) -> Vec<AccountView> {
+/// Ordinary cycling needs only saved order, cached quota and the active email.
+/// Keep full discovery for unsaved/anonymous accounts and credential checks
+/// for --ready. The switch rechecks the selected email under the store lock.
+pub fn next_views(ready: bool) -> Result<Vec<AccountView>> {
+    if !ready && let Some(email) = store::read_active_credential()?.and_then(|c| c.email()) {
+        let vault = store::read_metadata()?;
+        if vault.find_email(&email).is_some() {
+            return Ok(views_from(
+                &vault,
+                &store::load_state()?,
+                Some(&email),
+                None,
+                false,
+            ));
+        }
+    }
+    Ok(cached_views(&load_context()?))
+}
+
+fn cached_views(ctx: &AppContext) -> Vec<AccountView> {
     views_from(
         &ctx.vault,
         &ctx.state,
@@ -836,8 +855,8 @@ fn handle_onboarding_write(result: Result<bool>, state: &mut State, email: &str)
 }
 
 /// Always mark onboarding as accepted on switch so Antigravity skips the terms modal.
-fn mark_onboarding(state: &mut State, email: &str) {
-    let _ = handle_onboarding_write(crate::onboarding::mark_accepted(email), state, email);
+fn mark_onboarding(state: &mut State, email: &str, args: &[String]) {
+    let _ = handle_onboarding_write(crate::onboarding::mark_accepted(email, args), state, email);
 }
 
 pub enum SwitchTarget<'a> {
@@ -868,12 +887,9 @@ pub fn switch_to(
     };
     util::ensure_layout()?;
     let _lock = util::lock_exclusive()?;
-    let mut vault = store::read_vault_locked()?;
-    let mut state = store::load_state()?;
+    let mut vault = store::switch_metadata_locked()?;
     let active = store::read_active_credential()?;
-    let daemon = util::current_daemon();
-    let app_pid = util::find_app_pid();
-    stamp("loaded state");
+    stamp("loaded account index and active account");
 
     let idx = match selection {
         SwitchTarget::Query(query) => resolve_index(&vault.accounts, query)?,
@@ -892,12 +908,17 @@ pub fn switch_to(
             restarted: false,
             hot_swap: false,
             ui_reloaded: false,
-            app_was_running: app_pid.is_some(),
+            app_was_running: util::find_app_pid().is_some(),
             already_active: true,
             duration_ms: started.elapsed().as_millis(),
         });
     }
 
+    let mut state = store::load_state()?;
+    let daemon = util::current_daemon();
+    let app_pid = util::find_app_pid();
+    let app_args = app_pid.map(util::app_args).unwrap_or_default();
+    store::load_switch_accounts(&mut vault, idx, active_email.as_deref())?;
     progress(&format!("Preparing {target_email}..."));
     let mut target = vault.accounts[idx].credential()?;
     if let Some(saved_email) = target.email()
@@ -923,7 +944,10 @@ pub fn switch_to(
             "refreshing {target_email} returned a credential for {saved_email}; refusing to switch"
         );
     }
-    vault.accounts[idx].set_credential(&target);
+    let mut changed = vault.accounts[idx].credential != target.value;
+    if changed {
+        vault.accounts[idx].set_credential(&target);
+    }
     stamp("target credential ready");
 
     if let (Some(active_cred), Some(email)) = (&active, &active_email)
@@ -935,20 +959,25 @@ pub fn switch_to(
             Some(vault_exp) => keyring_expiry.map(|k| k > vault_exp).unwrap_or(false),
             None => true,
         };
-        if keyring_is_newer {
+        if keyring_is_newer && account.credential != active_cred.value {
             account.credential = active_cred.value.clone();
+            changed = true;
         }
     }
 
-    store::write_vault(&vault)?;
-    stamp("vault saved");
+    // Persist renewed credentials before the swap. Otherwise finish_switch
+    // will write the usage metadata in a single pass.
+    if changed {
+        store::write_vault(&vault)?;
+        stamp("vault saved");
+    }
 
     with_switch_rollback(
         || store::write_active_credential(&target),
         || restore_previous(active.as_ref(), app_pid.is_some()),
         |apply| {
             if app_pid.is_none() {
-                mark_onboarding(&mut state, &target_email);
+                mark_onboarding(&mut state, &target_email, &app_args);
                 apply()?;
                 finish_switch(&mut vault, &mut state, &target_email)?;
                 return Ok(SwitchOutcome {
@@ -969,10 +998,10 @@ pub fn switch_to(
                 match fast_swap(d, active.as_ref(), apply, &target_email) {
                     Ok(()) => {
                         stamp("hot swap verified");
-                        mark_onboarding(&mut state, &target_email);
+                        mark_onboarding(&mut state, &target_email, &app_args);
                         finish_switch(&mut vault, &mut state, &target_email)?;
                         let ui_reloaded = if config.ui_reload {
-                            match cdp::app_port() {
+                            match cdp::app_port(&app_args) {
                                 Some(port) => {
                                     progress("Refreshing the Antigravity window...");
                                     match cdp::reload_renderer(port) {
@@ -1013,14 +1042,14 @@ pub fn switch_to(
                 }
             }
 
-            mark_onboarding(&mut state, &target_email);
+            mark_onboarding(&mut state, &target_email, &app_args);
             let restart_log = store::load_restarts();
             let recent = store::recent_kills(&restart_log);
             let old_ls = daemon.as_ref().map(|d| d.pid).or_else(util::find_ls_pid);
 
             let new_daemon: DaemonInfo = if recent.len() >= 2 || old_ls.is_none() {
                 progress("Restarting Antigravity...");
-                let d = full_restart(apply, app_pid.unwrap_or(0), progress)?;
+                let d = full_restart(apply, app_pid.unwrap_or(0), &app_args, progress)?;
                 let _ = store::save_restarts(&store::RestartLog::default());
                 d
             } else {
@@ -1054,7 +1083,7 @@ pub fn switch_to(
                     }
                     Err(_) => {
                         progress("The language server did not return; restarting Antigravity...");
-                        full_restart(apply, app_pid.unwrap_or(0), progress)?
+                        full_restart(apply, app_pid.unwrap_or(0), &app_args, progress)?
                     }
                 }
             };
@@ -1117,10 +1146,8 @@ fn fast_swap(
         }
     };
     let control = LsClient::with_timeout(daemon, Duration::from_secs(3))?;
-    control
-        .get_user_status()
-        .context("the language server is not responding")?;
-    stamp("language server reachable".into());
+    // AuthLogout already requires a successful response before applying the
+    // target. A separate GetUserStatus can wait on a remote cache refresh.
     control
         .auth_logout()
         .context("the language server refused to sign out the current account")?;
@@ -1132,18 +1159,36 @@ fn fast_swap(
     }
     stamp("wrote the new credential".into());
 
-    let verify_client = LsClient::with_timeout(daemon, Duration::from_secs(2))?;
+    let result = wait_for_switch(&control, expected_email, stamp);
+    if result.is_err() {
+        rollback_keyring(previous, &control);
+    }
+    result
+}
+
+fn wait_for_switch(
+    control: &LsClient,
+    expected_email: &str,
+    mut stamp: impl FnMut(String),
+) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(6);
     let mut last = String::new();
     let mut attempt = 0;
+    // The first positive response is sufficient to stop checking token presence.
+    // Only GetUserStatus with the expected email can confirm the switch.
+    let mut token_seen = false;
     while Instant::now() < deadline {
-        let has = control.has_auth_token().unwrap_or(false);
-        stamp(format!("attempt {attempt}: has token={has}"));
-        match verify_client.get_user_status() {
+        if !token_seen {
+            token_seen = control.has_auth_token().unwrap_or(false);
+        }
+        match control.get_user_status() {
             Ok(status) => {
                 if let Some(email) = ls_email(&status) {
-                    stamp(format!("attempt {attempt}: status email={email}"));
                     if email.eq_ignore_ascii_case(expected_email) {
+                        stamp(format!(
+                            "account verified after {} status calls",
+                            attempt + 1
+                        ));
                         return Ok(());
                     }
                     last = email;
@@ -1158,7 +1203,6 @@ fn fast_swap(
         std::thread::sleep(Duration::from_millis(80));
     }
 
-    rollback_keyring(previous, &control);
     bail!(
         "Antigravity kept reporting '{}' instead of '{}'",
         if last.is_empty() { "no account" } else { &last },
@@ -1192,9 +1236,9 @@ fn finish_switch(vault: &mut Vault, state: &mut State, email: &str) -> Result<()
 fn full_restart(
     apply: &mut dyn FnMut() -> Result<()>,
     old_app_pid: u32,
+    app_args: &[String],
     progress: &dyn Fn(&str),
 ) -> Result<DaemonInfo> {
-    let app_args = util::find_app_args();
     let old_ls_pid = util::current_daemon()
         .map(|d| d.pid)
         .or_else(util::find_ls_pid);
@@ -1220,7 +1264,7 @@ fn full_restart(
     if let Some(pid) = old_ls_pid {
         excluded.push(pid);
     }
-    util::launch_app_with_args(&app_args)?;
+    util::launch_app_with_args(app_args)?;
     util::wait_for_new_daemon_excluding(&excluded, Duration::from_secs(25))
 }
 
@@ -1616,8 +1660,9 @@ mod tests {
         assert!(next_account_email(&views, SortBy::Quota, SortOrder::Desc, true).is_err());
     }
 
-    #[test]
-    fn local_quota_only_for_matching_account_and_reuses_status() {
+    fn mock_language_server(
+        requests: Vec<(&'static str, &'static str, Value)>,
+    ) -> (DaemonInfo, std::thread::JoinHandle<()>) {
         use std::io::{BufRead, BufReader, Read, Write};
         use std::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1629,29 +1674,7 @@ mod tests {
             csrf_token: "test".into(),
         };
         let server = std::thread::spawn(move || {
-            let quota = serde_json::json!({"response":{"groups":[{"displayName":"Gemini","buckets":[{"remainingFraction":0.7}]}]}});
-            for (method, body, reply) in [
-                (
-                    "GetUserStatus",
-                    "{}",
-                    serde_json::json!({"userStatus":{"email":"a@test.dev"}}),
-                ),
-                (
-                    "RetrieveUserQuotaSummary",
-                    r#"{"forceRefresh":false}"#,
-                    quota.clone(),
-                ),
-                (
-                    "RetrieveUserQuotaSummary",
-                    r#"{"forceRefresh":true}"#,
-                    quota,
-                ),
-                (
-                    "RetrieveUserQuotaSummary",
-                    r#"{"forceRefresh":false}"#,
-                    serde_json::json!({"response":{"groups":[]}}),
-                ),
-            ] {
+            for (method, body, reply) in requests {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut reader = BufReader::new(&stream);
                 let mut line = String::new();
@@ -1679,6 +1702,61 @@ mod tests {
                 .unwrap();
             }
         });
+        (daemon, server)
+    }
+
+    #[test]
+    fn switch_waits_for_exact_email_without_rechecking_a_positive_token() {
+        let (daemon, server) = mock_language_server(vec![
+            ("HasAuthToken", "{}", serde_json::json!({"hasToken":true})),
+            (
+                "GetUserStatus",
+                "{}",
+                serde_json::json!({"userStatus":{"email":"a@test.dev.au"}}),
+            ),
+            (
+                "GetUserStatus",
+                "{}",
+                serde_json::json!({"userStatus":{"email":"A@test.dev"}}),
+            ),
+        ]);
+        let mut calls = Vec::new();
+        wait_for_switch(&LsClient::new(&daemon).unwrap(), "a@test.dev", |m| {
+            calls.push(m)
+        })
+        .unwrap();
+        assert_eq!(
+            calls.last().unwrap(),
+            "account verified after 2 status calls"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn local_quota_only_for_matching_account_and_reuses_status() {
+        let quota = serde_json::json!({"response":{"groups":[{"displayName":"Gemini","buckets":[{"remainingFraction":0.7}]}]}});
+        let (daemon, server) = mock_language_server(vec![
+            (
+                "GetUserStatus",
+                "{}",
+                serde_json::json!({"userStatus":{"email":"a@test.dev"}}),
+            ),
+            (
+                "RetrieveUserQuotaSummary",
+                r#"{"forceRefresh":false}"#,
+                quota.clone(),
+            ),
+            (
+                "RetrieveUserQuotaSummary",
+                r#"{"forceRefresh":true}"#,
+                quota,
+            ),
+            (
+                "RetrieveUserQuotaSummary",
+                r#"{"forceRefresh":false}"#,
+                serde_json::json!({"response":{"groups":[]}}),
+            ),
+        ]);
         let ls = LocalSession::load(&daemon).unwrap();
         let mut job = Job {
             email: "other@test.dev".into(),

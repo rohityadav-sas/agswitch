@@ -14,12 +14,11 @@ use std::net::TcpStream;
 use std::time::Duration;
 
 /// DevTools port of the running app, if it was launched with one.
-pub fn app_port() -> Option<u16> {
+pub fn app_port(args: &[String]) -> Option<u16> {
     if let Ok(value) = std::env::var("AGSWITCH_CDP_PORT") {
         let port = value.trim().parse::<u16>().ok()?;
         return (port > 0).then_some(port);
     }
-    let args = crate::util::find_app_args();
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         if let Some(value) = arg.strip_prefix("--remote-debugging-port=") {

@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 ///
 /// Returns whether the marker actually changed, so callers can show a one-time
 /// notice instead of repeating it on every switch.
-pub fn mark_accepted(email: &str) -> Result<bool> {
-    let path = storage_path()?;
+pub fn mark_accepted(email: &str, args: &[String]) -> Result<bool> {
+    let path = storage_path(args)?;
     let mut root = read_storage(&path)?;
     let object = root
         .as_object_mut()
@@ -42,8 +42,8 @@ pub fn mark_accepted(email: &str) -> Result<bool> {
     Ok(true)
 }
 
-fn storage_path() -> Result<PathBuf> {
-    if let Some(dir) = user_data_dir() {
+fn storage_path(args: &[String]) -> Result<PathBuf> {
+    if let Some(dir) = user_data_dir(args) {
         return Ok(dir.join("app_storage.json"));
     }
     let config = std::env::var_os("XDG_CONFIG_HOME")
@@ -54,8 +54,7 @@ fn storage_path() -> Result<PathBuf> {
     Ok(config.join("Antigravity").join("app_storage.json"))
 }
 
-fn user_data_dir() -> Option<PathBuf> {
-    let args = crate::util::find_app_args();
+fn user_data_dir(args: &[String]) -> Option<PathBuf> {
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         if let Some(value) = arg.strip_prefix("--user-data-dir=") {

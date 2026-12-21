@@ -166,6 +166,15 @@ When Antigravity is not running, `ag` updates the active credential and prints
 5. Polls `GetUserStatus` until Antigravity reports the target e-mail.
 6. Reloads the window through its DevTools port when available.
 
+A direct switch normally reads only the outgoing and target saved credentials.
+`ag next` can choose from the saved index and cached quota when the active
+email is known. `ag next --ready` also checks saved credentials before choosing.
+
+Use `AGSWITCH_TIMING=1 ag 2` to time a real switch to account 2. The
+`[timing]` lines show elapsed time from switch preparation, and `[fast]`
+lines measure the in-place switch, including the wait for the language
+server to confirm the target email.
+
 If the in-place swap cannot be verified, `ag` falls back to restarting the
 language server (or the app after repeated fallbacks) and verifies the active
 account again. If startup, verification or saving fails after the keyring changes,

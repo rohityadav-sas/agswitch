@@ -583,6 +583,36 @@ pub fn read_metadata() -> Result<Vault> {
     metadata_from_index(read_index()?.unwrap_or_default())
 }
 
+/// Resolve the selection from the full, ordered index under the switch lock.
+/// Only recovery and migration need the complete vault.
+pub fn switch_metadata_locked() -> Result<Vault> {
+    match read_index()? {
+        Some(index) => metadata_from_index(index),
+        None => read_vault_locked(),
+    }
+}
+
+pub fn load_switch_accounts(vault: &mut Vault, target: usize, active: Option<&str>) -> Result<()> {
+    load_selected(vault, target, active, read_account_credential)
+}
+
+fn load_selected(
+    vault: &mut Vault,
+    target: usize,
+    active: Option<&str>,
+    mut read: impl FnMut(&str) -> Result<Option<Value>>,
+) -> Result<()> {
+    for (i, account) in vault.accounts.iter_mut().enumerate() {
+        if account.credential.is_null()
+            && (i == target
+                || active.is_some_and(|email| email.eq_ignore_ascii_case(&account.email)))
+        {
+            account.credential = read(&account.email)?.unwrap_or_else(|| json!({}));
+        }
+    }
+    Ok(())
+}
+
 fn vault_from_index(index: VaultIndex) -> Result<Vault> {
     let mut vault = metadata_from_index(index)?;
     for account in &mut vault.accounts {
@@ -726,8 +756,8 @@ fn write_vault_locked(vault: &Vault) -> Result<()> {
             added_at: account.added_at.clone(),
             last_used_at: account.last_used_at.clone(),
             order: account.order,
-            // Keep the old hash when the credential could not be read, so a
-            // malformed read does not look like a changed credential.
+            // Preserve hashes for unrelated accounts skipped during switching
+            // and for credentials that could not be read.
             credential_sha256: hash.or_else(|| previous_hashes.get(&key).cloned().flatten()),
         });
     }
@@ -930,5 +960,30 @@ mod tests {
         assert_eq!(sanitized.accounts[0].email, "alice@home.example");
         assert_eq!(sanitized.accounts[1].credential, json!({}));
         assert!(sanitized.accounts[1].credential().is_err());
+    }
+
+    #[test]
+    fn switching_reads_only_selected_accounts_and_keeps_the_full_index() {
+        let mut vault = Vault::default();
+        for name in ["active@test.dev", "other@test.dev", "target@test.dev"] {
+            vault.upsert(account(name, Value::Null));
+        }
+        let mut reads = Vec::new();
+        load_selected(&mut vault, 2, Some("ACTIVE@test.dev"), |email| {
+            reads.push(email.to_string());
+            Ok(Some(json!({"token":{},"id_token_email":email})))
+        })
+        .unwrap();
+        assert_eq!(reads, ["active@test.dev", "target@test.dev"]);
+        assert_eq!(vault.accounts.len(), 3);
+        assert!(vault.accounts[1].credential.is_null());
+        assert_eq!(
+            vault.accounts[2].credential().unwrap().email().as_deref(),
+            Some("target@test.dev")
+        );
+        load_selected(&mut vault, 2, Some("active@test.dev"), |_| {
+            panic!("already loaded")
+        })
+        .unwrap();
     }
 }

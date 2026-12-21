@@ -469,8 +469,7 @@ fn cmd_switch(account: SwitchTarget<'_>) -> Result<()> {
 }
 
 fn cmd_next(sort: SortBy, order: SortOrder, ready: bool) -> Result<()> {
-    let ctx = accounts::load_context()?;
-    let views = accounts::cached_views(&ctx);
+    let views = accounts::next_views(ready)?;
     let target_email = accounts::next_account_email(&views, sort, order, ready)?;
     cmd_switch(SwitchTarget::SelectedEmail(&target_email))
 }

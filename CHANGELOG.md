@@ -1,5 +1,24 @@
 # Changelog
 
+## 3.3.3 - 2026-12-21
+
+### Changed
+
+- Speed up direct switches by reading only the outgoing and target accounts’
+  saved credentials, skipping redundant vault writes, and reusing the
+  running app’s launch arguments.
+- Let `ag next` choose from the saved index and cached quota when the active
+  account is known. `ag next --ready` still checks saved credentials.
+- Remove redundant language-server requests during in-place switches.
+  Verification still requires an exact email match, with rollback on failure.
+- In a live benchmark alternating between two accounts, median switch time
+  fell from 4.34 seconds to 3.23 seconds across four switches per build.
+
+### Added
+
+- Add regression tests for selective credential loading and exact email
+  verification when the language server initially reports a different account.
+
 ## 3.3.2 - 2026-12-21
 
 ### Changed

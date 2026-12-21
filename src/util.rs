@@ -801,10 +801,7 @@ pub fn find_app_pid() -> Option<u32> {
 /// Arguments of the running main app, minus argv[0], so a relaunch can
 /// preserve flags such as `--remote-debugging-port`.
 #[cfg(unix)]
-pub fn find_app_args() -> Vec<String> {
-    let Some(pid) = find_app_pid() else {
-        return Vec::new();
-    };
+pub fn app_args(pid: u32) -> Vec<String> {
     let Some(args) = proc_cmdline(pid) else {
         return Vec::new();
     };
@@ -817,10 +814,7 @@ pub fn find_app_args() -> Vec<String> {
 }
 
 #[cfg(windows)]
-pub fn find_app_args() -> Vec<String> {
-    let Some(pid) = find_app_pid() else {
-        return Vec::new();
-    };
+pub fn app_args(pid: u32) -> Vec<String> {
     let Some(process) = windows_processes()
         .into_iter()
         .find(|process| process.pid == pid)
