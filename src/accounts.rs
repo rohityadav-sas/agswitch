@@ -473,6 +473,13 @@ fn refresh_still_current(ctx: &AppContext, account: &SavedAccount, state: &State
         && ctx.state.get_cache(&account.email) == state.get_cache(&account.email)
 }
 
+// Forced refreshes are dominated by independent network waits. Keep automatic
+// refreshes conservative, and bound the number of simultaneous curl processes
+// even on systems without libcurl.
+fn refresh_workers(jobs: usize, force: bool) -> usize {
+    jobs.min(if force { 32 } else { 8 })
+}
+
 /// Optimistically show cached views and stream quota updates as each account
 /// finishes fetching in parallel. Accounts refreshed within the 1-minute TTL
 /// are served directly from cache unless `force` is true.
@@ -530,7 +537,8 @@ where
         }
     }
 
-    let mut pending = jobs.len();
+    let job_count = jobs.len();
+    let mut pending = job_count;
     on_update(&live_views, pending);
 
     let api = ApiClient::new(config)?;
@@ -542,31 +550,45 @@ where
     }) {
         jobs.swap(0, i);
     }
-    let workers = jobs.len().min(8);
+    let workers = refresh_workers(jobs.len(), force);
+    let timing = std::env::var_os("AGSWITCH_TIMING").is_some();
+    let started = Instant::now();
+    let mut last_start = Duration::ZERO;
     let queue = Mutex::new(jobs.into_iter());
-    std::thread::scope(|scope| {
-        let (tx, rx) = mpsc::channel::<(String, RefreshResult)>();
+    let worker_count = std::thread::scope(|scope| -> Result<usize> {
+        let (tx, rx) = mpsc::channel();
+        let mut spawned = 0;
         for _ in 0..workers {
             let tx = tx.clone();
             let queue = &queue;
             let api = &api;
-            scope.spawn(move || {
+            let worker = std::thread::Builder::new().spawn_scoped(scope, move || {
                 loop {
                     let job = queue.lock().expect("refresh queue poisoned").next();
                     let Some(job) = job else { break };
                     let email = job.email.clone();
+                    let queued = started.elapsed();
                     let fetch = refresh_job(job, ctx, force, api);
-                    if tx.send((email, fetch)).is_err() {
+                    if tx.send((email, fetch, queued)).is_err() {
                         break;
                     }
                 }
             });
+            // Existing workers can drain the queue if the OS limits thread creation.
+            if let Err(error) = worker {
+                if spawned == 0 {
+                    return Err(error).context("starting quota refresh worker");
+                }
+                break;
+            }
+            spawned += 1;
         }
         drop(tx);
 
         loop {
             match rx.recv_timeout(std::time::Duration::from_millis(80)) {
-                Ok((email, fetch)) => {
+                Ok((email, fetch, queued)) => {
+                    last_start = last_start.max(queued);
                     if let Some(view) = live_views
                         .iter_mut()
                         .find(|v| v.email.eq_ignore_ascii_case(&email))
@@ -596,8 +618,10 @@ where
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
-    });
+        Ok(spawned)
+    })?;
 
+    let saving = Instant::now();
     let _lock = util::lock_exclusive()?;
     let mut vault = store::read_vault_locked()?;
     let mut state = store::load_state()?;
@@ -745,6 +769,15 @@ where
         active.as_ref(),
         true,
     );
+    if timing {
+        eprintln!(
+            "[quota] {} accounts, {worker_count} workers, last job started at {} ms, refresh {} ms, save {} ms",
+            job_count,
+            last_start.as_millis(),
+            saving.duration_since(started).as_millis(),
+            saving.elapsed().as_millis()
+        );
+    }
     on_update(&views, 0);
     Ok(RefreshOutput { views })
 }
@@ -1300,6 +1333,15 @@ fn remove_confirmed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forced_refresh_scales_to_a_full_dashboard_but_stays_bounded() {
+        assert_eq!(refresh_workers(0, true), 0);
+        assert_eq!(refresh_workers(3, true), 3);
+        assert_eq!(refresh_workers(28, true), 28);
+        assert_eq!(refresh_workers(1000, true), 32);
+        assert_eq!(refresh_workers(28, false), 8);
+    }
 
     #[test]
     fn onboarding_write_success_rearms_failure_warning() {

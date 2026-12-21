@@ -1,5 +1,20 @@
 # Changelog
 
+## 3.3.2 - 2026-12-21
+
+### Changed
+
+- Speed up `ag -r` by refreshing up to 32 accounts concurrently. Automatic
+  refreshes still use up to eight workers. If the OS limits thread creation,
+  existing workers finish the queue.
+- In a live benchmark with 28 accounts and five runs per build, median
+  forced-refresh time fell from 5.78 seconds to 2.11 seconds.
+
+### Added
+
+- Run `AGSWITCH_TIMING=1 ag -r` to see the worker count, the wait before
+  the last job started, and the time spent refreshing and saving results.
+
 ## 3.3.1 - 2026-12-21
 
 ### Changed

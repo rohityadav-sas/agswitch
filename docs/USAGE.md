@@ -103,8 +103,14 @@ For the active account, `ag` first asks Antigravity’s running language server
 for quota. A normal request can reuse the server’s cache. If the server is
 unavailable, reports a different account, or returns no usable quota, `ag`
 queries the cloud directly. Other accounts refresh through the cloud in
-parallel, with up to eight workers in total. `ag -r` (or `--refresh`) bypasses
-the CLI cache and asks the language server to force a fresh quota lookup.
+parallel. Automatic refreshes use up to eight workers. `ag -r` (or
+`--refresh`) uses up to 32 workers, bypasses the CLI quota cache and asks
+the language server to force a fresh quota lookup.
+
+Run `AGSWITCH_TIMING=1 ag -r` to see the worker count, how long the last
+account waited to start, and the time spent refreshing and saving. The
+refresh time includes the wait. Diagnostics go to standard error, so they
+also work with `--json`.
 
 When output is piped, `ag` waits for the refresh to finish and prints the final
 table once without ANSI styling (`NO_COLOR` is also honored).
