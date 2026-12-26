@@ -10,6 +10,19 @@ use crate::util::{DaemonInfo, arch_name, os_name};
 pub const DEFAULT_PROJECT: &str = "aicode-consumers";
 const BASE: &str = "https://daily-cloudcode-pa.googleapis.com/v1internal";
 
+fn extract_api_error(body: &str) -> String {
+    if let Ok(value) = serde_json::from_str::<Value>(body)
+        && let Some(msg) = value
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(Value::as_str)
+            .filter(|m| !m.trim().is_empty())
+    {
+        return util::truncate_display(msg, 400);
+    }
+    util::truncate_display(body, 400)
+}
+
 #[derive(Debug)]
 pub enum QuotaError {
     Unauthorized,
@@ -73,12 +86,12 @@ impl ApiClient {
             return Err(QuotaError::Unauthorized);
         }
         if status == 403 {
-            return Err(QuotaError::Forbidden(util::truncate_display(&text, 400)));
+            return Err(QuotaError::Forbidden(extract_api_error(&text)));
         }
         if !(200..300).contains(&status) {
             return Err(QuotaError::Other(format!(
                 "HTTP {status} from {path}: {}",
-                util::truncate_display(&text, 400)
+                extract_api_error(&text)
             )));
         }
         serde_json::from_str(&text)

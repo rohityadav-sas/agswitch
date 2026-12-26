@@ -442,14 +442,18 @@ fn redraw_in_place(lines: &[String], prev_count: &mut usize) {
     if *prev_count > 0 {
         let _ = write!(stdout, "\x1b[{}A\r", *prev_count);
     }
+    let mut printed = 0usize;
     for line in lines {
-        let _ = writeln!(stdout, "{line}\x1b[K");
+        for sub in line.split('\n') {
+            let _ = writeln!(stdout, "{}\x1b[K", sub.trim_end_matches('\r'));
+            printed += 1;
+        }
     }
-    if lines.len() < *prev_count {
+    if printed < *prev_count {
         let _ = write!(stdout, "\x1b[J");
     }
     let _ = stdout.flush();
-    *prev_count = lines.len();
+    *prev_count = printed;
 }
 
 fn cmd_switch(account: SwitchTarget<'_>) -> Result<()> {

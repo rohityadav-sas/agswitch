@@ -1,5 +1,14 @@
 # Changelog
 
+## 3.3.4 - 2026-12-27
+
+### Fixed
+
+- Collapse newlines and control characters in `truncate_display`, extract
+  `error.message` from JSON quota API errors, and count physical emitted lines
+  in `redraw_in_place` so multi-line API errors never corrupt live table
+  redraws or duplicate headers.
+
 ## 3.3.3 - 2026-12-21
 
 ### Changed

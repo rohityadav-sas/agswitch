@@ -395,15 +395,24 @@ pub fn truncate_display(s: &str, max_width: usize) -> String {
     if max_width == 0 {
         return String::new();
     }
-    if UnicodeWidthStr::width(s) <= max_width {
-        return s.to_string();
+    let clean: std::borrow::Cow<'_, str> = if s.chars().any(char::is_control) {
+        let sanitized: String = s
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        std::borrow::Cow::Owned(sanitized.split_whitespace().collect::<Vec<_>>().join(" "))
+    } else {
+        std::borrow::Cow::Borrowed(s)
+    };
+    if UnicodeWidthStr::width(clean.as_ref()) <= max_width {
+        return clean.into_owned();
     }
     if max_width <= 3 {
         return ".".repeat(max_width);
     }
     let mut out = String::new();
     let mut width = 0usize;
-    for ch in s.chars() {
+    for ch in clean.chars() {
         let w = ch.width().unwrap_or(0);
         if width + w > max_width - 3 {
             break;
@@ -1184,5 +1193,14 @@ mod tests {
         let now = now_ts();
         assert_eq!(parse_rfc3339(&format_rfc3339(now, 0)), Some(now));
         assert_eq!(parse_rfc3339("not-a-timestamp"), None);
+    }
+
+    #[test]
+    fn truncate_display_collapses_newlines_and_control_chars() {
+        let raw = "{\n  \"error\": {\r\n    \"message\": \"denied\"\n  }\n}";
+        let out = truncate_display(raw, 40);
+        assert!(!out.contains('\n'));
+        assert!(!out.contains('\r'));
+        assert_eq!(out, "{ \"error\": { \"message\": \"denied\" } }");
     }
 }
