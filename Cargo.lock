@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "agswitch"
-version = "3.3.4"
+version = "3.4.0"
 dependencies = [
  "anyhow",
  "base64",
