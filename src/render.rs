@@ -42,7 +42,7 @@ fn bucket_key(bucket: &QuotaBucket) -> String {
     util::truncate_display(&raw, 3)
 }
 
-pub fn bucket_short(name: &str) -> String {
+fn bucket_short(name: &str) -> String {
     let lower = name.to_lowercase();
     if lower.contains("weekly") {
         "wk".into()
@@ -53,7 +53,7 @@ pub fn bucket_short(name: &str) -> String {
     }
 }
 
-pub fn group_short(name: &str) -> String {
+fn group_short(name: &str) -> String {
     let lower = name.to_lowercase();
     if lower.starts_with("gemini") {
         "Gemini".into()
@@ -64,7 +64,27 @@ pub fn group_short(name: &str) -> String {
     }
 }
 
-const TABLE_CELL: usize = 31;
+type GroupCache<'a> = std::collections::HashMap<usize, Vec<GroupInfo<'a>>>;
+
+/// Per-frame cache of `groups_of` per view, keyed by saved account number.
+/// Built once per dashboard render; the row builders previously rebuilt
+/// (and re-allocated) group info 5–10× per view per frame.
+fn build_group_cache<'a>(views: &[&'a AccountView]) -> GroupCache<'a> {
+    views
+        .iter()
+        .map(|view| (view.number, groups_of(view)))
+        .collect()
+}
+
+fn find_group_cached<'c, 'a>(
+    cache: &'c GroupCache<'a>,
+    view: &AccountView,
+    name: &str,
+) -> Option<&'c GroupInfo<'a>> {
+    cache
+        .get(&view.number)
+        .and_then(|groups| groups.iter().find(|g| g.name.eq_ignore_ascii_case(name)))
+}
 
 /// A quota group reduced to the two windows Antigravity exposes.
 struct GroupInfo<'a> {
@@ -97,12 +117,6 @@ fn fmt_dur(secs: i64) -> String {
     } else {
         format!("{minutes}m")
     }
-}
-
-fn reset_short_design(bucket: &QuotaBucket) -> String {
-    reset_secs(bucket)
-        .map(fmt_dur)
-        .unwrap_or_else(|| "?".into())
 }
 
 fn group_info(group: &QuotaGroup) -> GroupInfo<'_> {
@@ -138,18 +152,13 @@ fn groups_of(view: &AccountView) -> Vec<GroupInfo<'_>> {
         .unwrap_or_default()
 }
 
-fn find_group<'a>(view: &'a AccountView, name: &str) -> Option<GroupInfo<'a>> {
-    groups_of(view)
-        .into_iter()
-        .find(|group| group.name.eq_ignore_ascii_case(name))
-}
-
 fn group_score(group: &GroupInfo<'_>) -> u8 {
+    // Rank by the windows the table actually displays (weekly + 5H). Extra
+    // buckets must not drag an otherwise healthy account to rank 0.
     group
         .weekly
         .into_iter()
         .chain(group.five)
-        .chain(group.extras.iter().copied())
         .map(bucket_pct)
         .min()
         .unwrap_or(100)
@@ -218,10 +227,12 @@ fn common_domain(views: &[&AccountView]) -> Option<String> {
             None => counts.push((domain, 1)),
         }
     }
+    // Deterministic tie-break (count desc, then domain asc): `max_by_key`
+    // would otherwise flip the header between frames as view order changes.
+    counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     counts
         .into_iter()
-        .filter(|(_, count)| *count >= 2)
-        .max_by_key(|(_, count)| *count)
+        .find(|(_, count)| *count >= 2)
         .map(|(domain, _)| domain)
 }
 
@@ -253,41 +264,20 @@ fn account_width(views: &[&AccountView], common: Option<&str>) -> usize {
         .clamp(8, 26)
 }
 
-fn has_five_bucket(views: &[&AccountView], group_name: &str) -> bool {
-    views
-        .iter()
-        .any(|v| find_group(v, group_name).is_some_and(|g| g.weekly.is_some() && g.five.is_some()))
+fn has_five_bucket(views: &[&AccountView], group_name: &str, cache: &GroupCache<'_>) -> bool {
+    views.iter().any(|v| {
+        find_group_cached(cache, v, group_name)
+            .is_some_and(|g| g.weekly.is_some() && g.five.is_some())
+    })
 }
 
-fn weekly_width(views: &[&AccountView], group_name: &str) -> usize {
+fn weekly_width(views: &[&AccountView], group_name: &str, cache: &GroupCache<'_>) -> usize {
     views
         .iter()
-        .map(|v| util::visible_width(&primary_cell(find_group(v, group_name).as_ref())))
+        .map(|v| util::visible_width(&primary_cell(find_group_cached(cache, v, group_name))))
         .max()
         .unwrap_or(0)
         .max(6)
-}
-
-fn table_width(views: &[&AccountView]) -> usize {
-    let names = visible_group_names(views);
-    let groups = if names.is_empty() {
-        0
-    } else if names.len() == 1 {
-        weekly_width(views, &names[0])
-            + if has_five_bucket(views, &names[0]) {
-                16
-            } else {
-                0
-            }
-    } else {
-        names.len() * (2 + TABLE_CELL) + names.len() - 1
-    };
-    let age_width = views
-        .iter()
-        .map(|v| util::visible_width(&cache_age(v)))
-        .max()
-        .unwrap_or(0);
-    age_width + 9 + account_width(views, common_domain(views).as_deref()) + groups
 }
 
 pub fn visible_group_names(views: &[&AccountView]) -> Vec<String> {
@@ -311,11 +301,18 @@ pub fn visible_group_names(views: &[&AccountView]) -> Vec<String> {
         }
     }
     let show_all = counts.iter().all(|(_, count, _)| count * 2 < total);
-    counts
+    let mut shown: Vec<(String, usize)> = counts
         .into_iter()
         .filter(|(_, count, _)| show_all || count * 2 >= total)
-        .map(|(name, _, _)| name)
-        .collect()
+        .map(|(name, count, _)| (name, count))
+        .collect();
+    // Stable column order across live frames: frequency desc, then name.
+    // (First-seen order flips columns as sorted quotas change mid-refresh.)
+    shown.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()))
+    });
+    shown.into_iter().map(|(name, _)| name).collect()
 }
 
 fn cache_age(view: &AccountView) -> String {
@@ -335,10 +332,14 @@ fn cache_age(view: &AccountView) -> String {
 
 fn format_reset_dot(bucket: &QuotaBucket) -> String {
     let pct = bucket_pct(bucket);
-    if pct >= 100 || reset_secs(bucket).is_none() {
+    if pct >= 100 {
         return String::new();
     }
-    let dur = reset_short_design(bucket);
+    // Parse the timestamp once (this runs per bucket per redraw tick).
+    let Some(secs) = reset_secs(bucket) else {
+        return String::new();
+    };
+    let dur = fmt_dur(secs);
     let dur = if pct == 0 { dur.red() } else { dur.dimmed() };
     format!(" {} {dur}", "·".dimmed())
 }
@@ -373,21 +374,19 @@ fn five_cell(group: Option<&GroupInfo<'_>>) -> String {
     format!("{pct_text}{reset}")
 }
 
-fn table_cell(group: Option<&GroupInfo<'_>>) -> String {
+fn cell_content(group: Option<&GroupInfo<'_>>) -> String {
     let base = primary_cell(group);
     let five = five_cell(group);
     if five.is_empty() {
-        util::pad_visible(&base, TABLE_CELL)
+        base
     } else {
-        util::pad_visible(&format!("{base}  {five}"), TABLE_CELL)
+        format!("{base}  {five}")
     }
 }
 
-const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-
 fn status_marker(active: bool, refreshing: bool, spinner_frame: usize) -> String {
     if refreshing {
-        let glyph = SPINNER_FRAMES[spinner_frame % SPINNER_FRAMES.len()];
+        let glyph = ui::SPINNER_FRAMES[spinner_frame % ui::SPINNER_FRAMES.len()];
         if active {
             glyph.green().bold()
         } else {
@@ -417,7 +416,11 @@ impl Default for ViewOptions {
     }
 }
 
-fn table_lines(shown: &[&AccountView], spinner_frame: usize) -> Vec<String> {
+fn table_lines(
+    shown: &[&AccountView],
+    spinner_frame: usize,
+    cache: &GroupCache<'_>,
+) -> Vec<String> {
     let common = common_domain(shown);
     let ew = account_width(shown, common.as_deref());
     let names = visible_group_names(shown);
@@ -432,11 +435,29 @@ fn table_lines(shown: &[&AccountView], spinner_frame: usize) -> Vec<String> {
     )
     .dimmed();
     let ww = if names.len() == 1 {
-        weekly_width(shown, &names[0])
+        weekly_width(shown, &names[0], cache)
     } else {
         0
     };
-    let show_five = names.len() == 1 && has_five_bucket(shown, &names[0]);
+    let show_five = names.len() == 1 && has_five_bucket(shown, &names[0], cache);
+    // Multi-group columns size to their widest actual cell (a fixed cell
+    // width misaligns columns whenever reset suffixes differ in length).
+    let col_widths: Vec<usize> = if names.len() > 1 {
+        names
+            .iter()
+            .map(|name| {
+                let header_width = util::visible_width(&name.to_ascii_uppercase());
+                let widest = shown
+                    .iter()
+                    .map(|v| util::visible_width(&cell_content(find_group_cached(cache, v, name))))
+                    .max()
+                    .unwrap_or(0);
+                header_width.max(widest)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     if names.len() == 1 {
         if show_five {
             header.push_str(&format!(
@@ -452,7 +473,8 @@ fn table_lines(shown: &[&AccountView], spinner_frame: usize) -> Vec<String> {
             if index > 0 {
                 header.push_str("  ");
             }
-            header.push_str(&util::pad_display(&name.to_ascii_uppercase(), TABLE_CELL).bold());
+            header
+                .push_str(&util::pad_display(&name.to_ascii_uppercase(), col_widths[index]).bold());
         }
     }
 
@@ -489,10 +511,10 @@ fn table_lines(shown: &[&AccountView], spinner_frame: usize) -> Vec<String> {
 
         let mut row = head;
         if names.len() == 1 {
-            let group = find_group(view, &names[0]);
-            let weekly = primary_cell(group.as_ref());
+            let group = find_group_cached(cache, view, &names[0]);
+            let weekly = primary_cell(group);
             let five = if show_five {
-                five_cell(group.as_ref())
+                five_cell(group)
             } else {
                 String::new()
             };
@@ -506,8 +528,11 @@ fn table_lines(shown: &[&AccountView], spinner_frame: usize) -> Vec<String> {
                 if group_index > 0 {
                     row.push_str("  ");
                 }
-                let group = find_group(view, name);
-                row.push_str(&table_cell(group.as_ref()));
+                let group = find_group_cached(cache, view, name);
+                row.push_str(&util::pad_visible(
+                    &cell_content(group),
+                    col_widths[group_index],
+                ));
             }
         }
         row.push_str(&cache_age(view));
@@ -578,7 +603,12 @@ fn compact_cell(group: &GroupInfo<'_>, with_name: bool) -> String {
     cell
 }
 
-fn compact_lines(shown: &[&AccountView], show_header: bool, spinner_frame: usize) -> Vec<String> {
+fn compact_lines(
+    shown: &[&AccountView],
+    show_header: bool,
+    spinner_frame: usize,
+    cache: &GroupCache<'_>,
+) -> Vec<String> {
     let common = common_domain(shown);
     let ew = account_width(shown, common.as_deref());
     let names = visible_group_names(shown);
@@ -626,10 +656,10 @@ fn compact_lines(shown: &[&AccountView], show_header: bool, spinner_frame: usize
             }
             let mut cells = Vec::new();
             for name in &names {
-                let Some(group) = find_group(view, name) else {
+                let Some(group) = find_group_cached(cache, view, name) else {
                     continue;
                 };
-                cells.push(compact_cell(&group, !one_group));
+                cells.push(compact_cell(group, !one_group));
             }
             if cells.is_empty() {
                 line.push_str(&"no quota".dimmed());
@@ -668,25 +698,82 @@ fn compact_lines(shown: &[&AccountView], show_header: bool, spinner_frame: usize
 pub fn dashboard_lines(views: &[AccountView], options: ViewOptions) -> Vec<String> {
     let mut visible: Vec<&AccountView> = views.iter().collect();
     sort_view_refs(&mut visible, options.sort, options.order);
+    let cache = build_group_cache(&visible);
     let mut lines = Vec::new();
     if views.is_empty() {
         lines.push(format!("  {}", "No saved accounts.".yellow()));
         lines.push(format!("  {}  {}", "Add one:".dimmed(), "ag add".bold()));
-    } else if table_width(&visible) > terminal_width() {
+        return lines;
+    }
+    // Decide table vs compact from the *actual* rendered widths, not an
+    // estimate: a wrong estimate lets a line wrap, which desynchronizes the
+    // cursor-up redraw and makes the frame drift every tick.
+    let term_width = terminal_width();
+    let table = table_lines(&visible, options.spinner_frame, &cache);
+    let widest = table
+        .iter()
+        .map(|line| util::visible_width(line))
+        .max()
+        .unwrap_or(0);
+    if widest > term_width {
         lines.extend(compact_lines(
             &visible,
             visible.len() > 1,
             options.spinner_frame,
+            &cache,
         ));
     } else {
-        lines.extend(table_lines(&visible, options.spinner_frame));
+        lines.extend(table);
     }
+    // Final safety net (ultra-narrow terminals): hard-truncate any line
+    // that still exceeds the terminal so nothing ever wraps.
     lines
+        .into_iter()
+        .map(|line| truncate_visible(&line, term_width))
+        .collect()
+}
+
+/// ANSI-aware truncation to a visible width. Escape sequences are copied
+/// through without counting; a reset is appended when anything was cut.
+fn truncate_visible(line: &str, max_width: usize) -> String {
+    use unicode_width::UnicodeWidthChar;
+    if util::visible_width(line) <= max_width {
+        return line.to_string();
+    }
+    let mut out = String::new();
+    let mut width = 0usize;
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            out.push(ch);
+            if chars.peek() == Some(&'[') {
+                out.push(chars.next().unwrap());
+                for c in chars.by_ref() {
+                    out.push(c);
+                    if c.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        let w = ch.width().unwrap_or(0);
+        if width + w > max_width {
+            break;
+        }
+        out.push(ch);
+        width += w;
+    }
+    out.push_str("\x1b[0m");
+    out
 }
 
 pub fn print_dashboard(views: &[AccountView], options: ViewOptions) {
+    use std::io::Write;
+    let mut stdout = std::io::stdout().lock();
     for line in dashboard_lines(views, options) {
-        println!("{line}");
+        // Locked writes that ignore output errors instead of panicking.
+        let _ = writeln!(stdout, "{line}");
     }
 }
 
@@ -724,35 +811,61 @@ pub fn print_switch(outcome: &SwitchOutcome) {
 }
 
 pub fn terminal_width() -> usize {
-    #[cfg(unix)]
-    {
+    fn ioctl_size() -> Option<(usize, usize)> {
         let mut size: libc::winsize = unsafe { std::mem::zeroed() };
         let rc = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut size) };
         if rc == 0 && size.ws_col > 0 {
-            return (size.ws_col as usize).clamp(40, 160);
+            return Some((size.ws_col as usize, size.ws_row as usize));
         }
+        None
     }
-    100
+    if let Some((cols, _)) = ioctl_size() {
+        return cols.clamp(40, 200);
+    }
+    // No tty (piped through a pager): honor COLUMNS, else a sane default.
+    std::env::var("COLUMNS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|cols| *cols > 0)
+        .map(|cols| cols.clamp(40, 200))
+        .unwrap_or(100)
 }
 
 pub fn terminal_height() -> Option<usize> {
-    #[cfg(unix)]
-    {
-        let mut size: libc::winsize = unsafe { std::mem::zeroed() };
-        let rc = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut size) };
-        if rc == 0 && size.ws_row > 0 {
-            return Some(size.ws_row as usize);
-        }
+    let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut size) };
+    if rc == 0 && size.ws_row > 0 {
+        return Some(size.ws_row as usize);
     }
-    None
+    std::env::var("LINES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|rows| *rows > 0)
 }
 
 /// Truncate an in-progress live frame so it fits inside `max_lines` (keeping
 /// header, top rows, and a "+N more" note). This ensures ANSI cursor-up redraws
 /// never overflow the terminal viewport into scrollback.
 pub fn fit_live_frame(lines: Vec<String>, max_lines: usize) -> Vec<String> {
-    if lines.len() <= max_lines || max_lines < 4 {
+    if lines.len() <= max_lines {
         return lines;
+    }
+    if max_lines == 0 {
+        return Vec::new();
+    }
+    if max_lines < 4 {
+        // Tiny panes still get a fitted frame (returning the full frame
+        // would scroll into scrollback on every 80 ms tick). Keep the
+        // header (and first row when there is room) plus a hidden-count note.
+        if max_lines == 1 {
+            return vec![lines[0].clone()];
+        }
+        let shown_content = max_lines - 1;
+        let hidden = lines.len().saturating_sub(shown_content);
+        let note = format!("  {}", format!("… +{hidden} more accounts").dimmed());
+        let mut out: Vec<String> = lines[..shown_content].to_vec();
+        out.push(note);
+        return out;
     }
     // Keep as many top lines as fit, leaving 1 line for the "+N more" note.
     let keep_top = max_lines - 1;
@@ -856,7 +969,7 @@ mod tests {
             view(3, "carol@other.example", 0.5),
         ];
         let visible: Vec<&AccountView> = views.iter().collect();
-        let text = table_lines(&visible, 0).join("\n");
+        let text = table_lines(&visible, 0, &build_group_cache(&visible)).join("\n");
         assert!(text.contains("ACCOUNT (gmail.com)"));
         assert!(text.contains("alice"));
         assert!(text.contains("carol@other.example"));
@@ -895,7 +1008,7 @@ mod tests {
             },
         ];
         let visible: Vec<&AccountView> = views.iter().collect();
-        let text = table_lines(&visible, 0).join("\n");
+        let text = table_lines(&visible, 0, &build_group_cache(&visible)).join("\n");
         assert!(text.contains("cached"));
         assert!(text.contains("80%"));
         assert!(text.contains("loading"));
@@ -909,7 +1022,7 @@ mod tests {
             .map(|number| view(number, &format!("user{number}@example.com"), 0.5))
             .collect();
         let visible: Vec<&AccountView> = views.iter().collect();
-        let lines = compact_lines(&visible, false, 0);
+        let lines = compact_lines(&visible, false, 0, &build_group_cache(&visible));
         let ninth = &lines[8];
         let tenth = &lines[9];
         assert!(ninth.contains("○  9  user9"));
@@ -929,7 +1042,7 @@ mod tests {
             util::format_rfc3339(util::now_ts() + 4 * 86_400 + 3_600, 0),
         );
         let visible: Vec<&AccountView> = views.iter().collect();
-        let text = compact_lines(&visible, true, 0).join("\n");
+        let text = compact_lines(&visible, true, 0, &build_group_cache(&visible)).join("\n");
         assert!(text.contains("ACCOUNT (gmail.com)"));
         assert!(text.contains("│ Gemini"));
         assert_eq!(text.matches("Gemini").count(), 1);
@@ -945,7 +1058,7 @@ mod tests {
             util::format_rfc3339(util::now_ts() + 4 * 86_400 + 3_600 + 1_800, 0),
         );
         let visible: Vec<&AccountView> = views.iter().collect();
-        let text = table_lines(&visible, 0).join("\n");
+        let text = table_lines(&visible, 0, &build_group_cache(&visible)).join("\n");
         assert!(text.contains("0% · 4d 1h"));
         assert!(!text.contains("wk in"));
         assert!(!text.contains('↻'));
@@ -981,7 +1094,7 @@ mod tests {
         };
         let pro_views = [pro_partial];
         let pro_visible: Vec<&AccountView> = pro_views.iter().collect();
-        let pro_text = table_lines(&pro_visible, 0).join("\n");
+        let pro_text = table_lines(&pro_visible, 0, &build_group_cache(&pro_visible)).join("\n");
         assert!(pro_text.contains("WEEKLY"));
         assert!(pro_text.contains("5H"));
         assert!(pro_text.contains("75% · 3d 2"));
@@ -996,7 +1109,7 @@ mod tests {
         let v2 = view(2, "bob@gmail.com", 0.9);
         let views = [v1, v2];
         let visible: Vec<&AccountView> = views.iter().collect();
-        let lines = table_lines(&visible, 0);
+        let lines = table_lines(&visible, 0, &build_group_cache(&visible));
         let hdr_col = util::visible_width(&lines[0][..lines[0].find("WEEKLY").unwrap()]);
         let row1_col = util::visible_width(&lines[2][..lines[2].find('▰').unwrap()]);
         let row2_col = util::visible_width(&lines[3][..lines[3].find('▰').unwrap()]);
@@ -1057,7 +1170,7 @@ mod tests {
             make(2, "bob@gmail.com", 0.30, 5 * 86_400, 0.87),
         ];
         let visible: Vec<&AccountView> = views.iter().collect();
-        let lines = table_lines(&visible, 0);
+        let lines = table_lines(&visible, 0, &build_group_cache(&visible));
         let col =
             |line: &str, needle: &str| util::visible_width(&line[..line.find(needle).unwrap()]);
         let col_header = col(&lines[0], "5H");
@@ -1090,7 +1203,10 @@ mod tests {
         ];
         let refs: Vec<_> = views.iter().collect();
         assert_eq!(visible_group_names(&refs).len(), 3);
-        for lines in [table_lines(&refs, 0), compact_lines(&refs, true, 0)] {
+        for lines in [
+            table_lines(&refs, 0, &build_group_cache(&refs)),
+            compact_lines(&refs, true, 0, &build_group_cache(&refs)),
+        ] {
             let text = lines.join(
                 "
 ",
@@ -1109,7 +1225,10 @@ mod tests {
         v.fetched_at = Some(util::now_ts() - 125);
         assert!(cache_age(&v).is_empty());
         v.error = Some("offline".into());
-        for lines in [table_lines(&[&v], 0), compact_lines(&[&v], false, 0)] {
+        for lines in [
+            table_lines(&[&v], 0, &build_group_cache(&[&v])),
+            compact_lines(&[&v], false, 0, &build_group_cache(&[&v])),
+        ] {
             assert!(
                 lines
                     .join(

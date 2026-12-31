@@ -1,7 +1,6 @@
 use anyhow::{Context, Result};
 use serde_json::{Map, Value};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// Mark an account as having seen Antigravity's post-onboarding terms modal.
@@ -25,19 +24,26 @@ pub fn mark_accepted(email: &str, args: &[String]) -> Result<bool> {
         .get("agy.onboarding.lastLoginUsername")
         .and_then(Value::as_str)
         .is_some_and(|saved| saved.eq_ignore_ascii_case(email));
-    let tos_present = object.contains_key("agy.onboarding.lastLoginIsGcpTos");
-    if email_matches && tos_present {
+    // The app compares the stored TOS type too. Consumer accounts use
+    // "false"; enterprise/GCP accounts keep their own non-empty string
+    // value. Anything else (missing, null, boolean, empty) is garbage left
+    // by another writer and must be repaired, not treated as accepted:
+    // mere key presence previously made the modal reappear forever.
+    let tos_key = "agy.onboarding.lastLoginIsGcpTos";
+    let tos_ok = matches!(
+        object.get(tos_key),
+        Some(Value::String(s)) if !s.is_empty()
+    );
+    if email_matches && tos_ok {
         return Ok(false);
     }
     object.insert(
         "agy.onboarding.lastLoginUsername".into(),
         Value::String(email.to_string()),
     );
-    // The app compares the stored TOS type too. Consumer accounts use "false";
-    // preserve an existing value so enterprise/GCP accounts keep their own.
-    object
-        .entry("agy.onboarding.lastLoginIsGcpTos".to_string())
-        .or_insert_with(|| Value::String("false".into()));
+    if !tos_ok {
+        object.insert(tos_key.into(), Value::String("false".into()));
+    }
     write_storage(&path, &root)?;
     Ok(true)
 }
@@ -46,11 +52,13 @@ fn storage_path(args: &[String]) -> Result<PathBuf> {
     if let Some(dir) = user_data_dir(args) {
         return Ok(dir.join("app_storage.json"));
     }
+    // Absolute XDG_CONFIG_HOME wins; empty/relative values are ignored (XDG
+    // spec) and home_dir() itself falls back env -> passwd entry.
     let config = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-        .context("could not locate the user configuration directory")?;
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| crate::util::home_dir().join(".config"));
     Ok(config.join("Antigravity").join("app_storage.json"))
 }
 
@@ -58,11 +66,20 @@ fn user_data_dir(args: &[String]) -> Option<PathBuf> {
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         if let Some(value) = arg.strip_prefix("--user-data-dir=") {
-            return (!value.is_empty()).then(|| PathBuf::from(value));
+            if !value.is_empty() {
+                return Some(PathBuf::from(value));
+            }
+            continue;
         }
         if arg == "--user-data-dir" {
-            let value = iter.next()?;
-            return (!value.is_empty()).then(|| PathBuf::from(value));
+            // A following flag is not a value; keep scanning instead of
+            // treating "--something" as a directory path.
+            match iter.next() {
+                Some(value) if !value.starts_with("--") && !value.is_empty() => {
+                    return Some(PathBuf::from(value));
+                }
+                _ => continue,
+            }
         }
     }
     None
@@ -80,32 +97,13 @@ fn read_storage(path: &Path) -> Result<Value> {
 }
 
 fn write_storage(path: &Path, value: &Value) -> Result<()> {
-    let dir = path
-        .parent()
-        .context("Antigravity's storage path has no parent directory")?;
-    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    let tmp = dir.join(format!(".app_storage.json.agswitch-{}", std::process::id()));
-    let data = serde_json::to_vec_pretty(value).context("serializing app_storage.json")?;
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options
-        .open(&tmp)
-        .with_context(|| format!("writing {}", tmp.display()))?;
-    file.write_all(&data)?;
-    file.write_all(b"\n")?;
-    file.sync_all()?;
-    drop(file);
-    if let Ok(meta) = fs::metadata(path) {
-        let _ = fs::set_permissions(&tmp, meta.permissions());
-    }
-    if let Err(e) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e).with_context(|| format!("replacing {}", path.display()));
-    }
-    Ok(())
+    // Shared atomic writer: exclusive temp, cleanup on error, dir fsync.
+    // Preserve the app file's existing permissions when there is one.
+    use std::os::unix::fs::PermissionsExt;
+    let mode = fs::metadata(path)
+        .map(|meta| meta.permissions().mode() & 0o777)
+        .unwrap_or(0o600);
+    let mut data = serde_json::to_vec_pretty(value).context("serializing app_storage.json")?;
+    data.push(b'\n');
+    crate::util::write_atomic(path, &data, mode)
 }

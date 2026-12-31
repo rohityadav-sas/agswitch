@@ -1,5 +1,82 @@
 # Changelog
 
+## Unreleased
+
+### Removed
+
+- Windows support removed entirely: source-level platform branches, Windows
+  CI jobs, and the `ag-windows-x86_64.exe` release asset. `ag` is now
+  Linux x86_64 only. Historical Windows binaries in old releases are
+  unsupported.
+
+### Added
+
+- Free-text account queries now match in tiers (exact, prefix, substring,
+  fuzzy subsequence — `ag spam`, `ag rohityadavspam`) and prompt with a
+  numbered picker when several accounts match at the best tier, instead of
+  erroring. Serial numbers keep their strict index semantics.
+
+### Fixed
+
+- Switch verification no longer false-negatives against a freshly restarted
+  language server: per-attempt RPC timeout is 1s with an adaptive deadline
+  (long while the LS is still initializing, 8s after it first answers), and
+  errors now include their cause chain. Full app restarts also wait for the
+  old DevTools port to be released before relaunching (a linger-bound port
+  silently disabled DevTools for the whole session), and DevTools port
+  discovery validates candidates against a live probe.
+- `ag add` now completes Google's `VALIDATION_REQUIRED` account verification
+  in one go: after saving, it drives Antigravity to its sign-in screen,
+  opens the validation URL from the quota API's 403 response in the browser,
+  polls until verification clears, syncs the rotated credential back, and
+  finishes the in-app sign-in by clicking "Continue with Google" over
+  DevTools when the window is stuck on onboarding.
+- Switch rollback now also triggers when failure happens after the language
+  server/app was killed or signed out but before the credential write, and
+  restore relaunches Antigravity and verifies the restored account instead
+  of reporting success blindly.
+- Ctrl-C during a switch or refresh now unwinds through the normal error
+  paths (including rollback) instead of killing the process mid-transaction.
+- The DevTools reload and the local language-server client have overall
+  deadlines; a slow or trickling server can no longer hang a switch.
+- OAuth callback `error` responses are honored only after the `state` check,
+  and token refresh falls back to alternate detected client secrets when
+  Google answers `invalid_client`.
+- Randomness for OAuth state/PKCE and WebSocket keys fails closed when the
+  system RNG is unavailable instead of degrading to a predictable PRNG.
+- The legacy all-credentials vault entry is deleted after migration, vault
+  writes verify the real keyring entry (not just the index hash), and a
+  corrupt `accounts.json` is quarantined and restored from the keyring
+  backup instead of bricking every command.
+- HTTPS redirects are restricted to HTTPS (no plaintext downgrade of
+  credential-bearing requests), the curl fallback ignores `~/.curlrc`, and
+  truncated curl output is no longer parsed as a complete response.
+- Quota calls retry 429/5xx responses with backoff (honoring `Retry-After`)
+  and each refresh job has a wall-clock budget.
+- `ag -s <account>` no longer eats the account as the sort value; listing
+  flags combined with an account are now an error instead of being silently
+  ignored. Bundled short flags (`-rs`, `-squota`), negative account
+  references, and `--` in `ag remove` are supported.
+- Live redraws size columns from actual cell contents and hard-truncate to
+  the terminal width, eliminating frame drift on narrow terminals; tiny
+  terminal heights now get a fitted frame.
+- Declining an `ag remove` confirmation exits non-zero; writing help,
+  tables, and status lines to a broken pipe or full disk no longer panics.
+
+### Changed
+
+- Account switching is faster: the credential is written before the LS
+  kill, kill grace periods are tighter, daemon/verify polling is
+  finer-grained (sub-second HTTP timeouts), and the window's conversation
+  route is captured before the switch and restored afterwards (the window
+  is also brought to front and focus is emulated over DevTools, since an
+  occluded Electron window throttles JS timers and may not load the new
+  account or accept navigation until focused; restoration also waits for
+  the app's router to settle instead of trusting the URL during reload).
+- CI gains an MSRV (1.88) check job and a `cargo audit` job gating releases.
+- Self-update version comparison handles extra components and prereleases;
+  update temp files are created exclusively with random names.
+
 ## 3.3.4 - 2026-12-27
 
 ### Fixed

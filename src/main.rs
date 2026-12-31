@@ -134,6 +134,52 @@ fn parse_sort_value(val: &str) -> std::result::Result<SortBy, ParseExit> {
     }
 }
 
+/// Whether a token like `-12` should be treated as an account reference
+/// (negative numbers are never valid flags).
+fn is_negative_ref(token: &str) -> bool {
+    token
+        .strip_prefix('-')
+        .is_some_and(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// Expand bundled short flags (`-rm`, `-rsquota`, `-squota`) into separate
+/// tokens. Long options and unknown shorts pass through untouched so the
+/// parsers below still produce their usual errors.
+fn expand_short_flags(args: &[String], bools: &str, sort_flag: bool) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    for arg in args {
+        if arg.len() <= 2 || !arg.starts_with('-') || arg.starts_with("--") {
+            out.push(arg.clone());
+            continue;
+        }
+        let body = &arg[1..];
+        let mut expanded: Vec<String> = Vec::new();
+        let mut ok = true;
+        for (idx, c) in body.char_indices() {
+            if bools.contains(c) {
+                expanded.push(format!("-{c}"));
+            } else if sort_flag && c == 's' {
+                let rest = &body[idx + 1..];
+                if rest.is_empty() {
+                    expanded.push("-s".into());
+                } else {
+                    expanded.push(format!("--sort={rest}"));
+                }
+                break;
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if ok && !expanded.is_empty() {
+            out.extend(expanded);
+        } else {
+            out.push(arg.clone());
+        }
+    }
+    out
+}
+
 impl Cli {
     fn try_parse_from<I, S>(iter: I) -> std::result::Result<Self, ParseExit>
     where
@@ -153,7 +199,12 @@ impl Cli {
                         Some("add") => HELP_ADD,
                         Some("remove" | "rm") => HELP_REMOVE,
                         Some("update") => HELP_UPDATE,
-                        _ => HELP_MAIN,
+                        None => HELP_MAIN,
+                        Some(topic) => {
+                            return Err(ParseExit::Error(format!(
+                                "unrecognized subcommand '{topic}'"
+                            )));
+                        }
                     };
                     return Err(ParseExit::Help(text));
                 }
@@ -165,6 +216,8 @@ impl Cli {
     }
 
     fn parse_listing(args: &[String], next: bool) -> std::result::Result<Self, ParseExit> {
+        let expanded = expand_short_flags(args, if next { "h" } else { "rhV" }, true);
+        let args: &[String] = &expanded;
         let mut cli = Self::default();
         let mut ready = false;
         let mut i = 0;
@@ -201,14 +254,13 @@ impl Cli {
                     cli.desc = true;
                 }
                 "-s" | "--sort" => {
-                    if let Some(next) = args.get(i + 1)
-                        && !next.starts_with('-')
-                    {
-                        cli.sort = Some(parse_sort_value(next)?);
+                    // Only consume the next token when it is the one valid
+                    // value; anything else is the account argument, not a
+                    // sort value (`ag -s 1` must not eat the account).
+                    if args.get(i + 1).is_some_and(|next| next == "quota") {
                         i += 1;
-                    } else {
-                        cli.sort = Some(SortBy::Quota);
                     }
+                    cli.sort = Some(SortBy::Quota);
                 }
                 "--" if !next => {
                     if let Some(next) = args.get(i + 1) {
@@ -224,6 +276,12 @@ impl Cli {
                         }
                     }
                     break;
+                }
+                other if !next && is_negative_ref(other) => {
+                    if cli.account.is_some() {
+                        return Err(ParseExit::Error(format!("unexpected argument '{other}'")));
+                    }
+                    cli.account = Some(other.to_string());
                 }
                 other if next || other.starts_with('-') => {
                     return Err(ParseExit::Error(format!("unexpected argument '{other}'")));
@@ -242,9 +300,13 @@ impl Cli {
                 "--cached cannot be used with --refresh".into(),
             ));
         }
-        if cli.account.is_some() && (cli.cached || cli.json) {
+        if cli.account.is_some()
+            && (cli.cached || cli.json || cli.refresh || cli.sort.is_some() || cli.asc || cli.desc)
+        {
             return Err(ParseExit::Error(
-                "--cached and --json are listing options only".into(),
+                "listing options cannot be used with an account to switch to \
+                 (try `ag` alone, then `ag <account>`)"
+                    .into(),
             ));
         }
         if next {
@@ -254,18 +316,29 @@ impl Cli {
     }
 
     fn parse() -> Self {
-        match Self::try_parse_from(std::env::args()) {
+        // args_os + lossy conversion: std::env::args() panics (abort with
+        // panic=abort) on non-UTF-8 argv instead of producing a parse error.
+        let argv: Vec<String> = std::env::args_os()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        match Self::try_parse_from(argv) {
             Ok(cli) => cli,
             Err(ParseExit::Help(text)) => {
-                println!("{text}");
+                let mut stdout = io::stdout().lock();
+                let _ = writeln!(stdout, "{text}");
                 std::process::exit(0);
             }
             Err(ParseExit::Version) => {
-                println!("ag {}", env!("CARGO_PKG_VERSION"));
+                let mut stdout = io::stdout().lock();
+                let _ = writeln!(stdout, "ag {}", env!("CARGO_PKG_VERSION"));
                 std::process::exit(0);
             }
             Err(ParseExit::Error(msg)) => {
-                eprintln!("error: {msg}\n\nFor more information, try '--help'.");
+                let mut stderr = io::stderr().lock();
+                let _ = writeln!(
+                    stderr,
+                    "error: {msg}\n\nFor more information, try '--help'."
+                );
                 std::process::exit(2);
             }
         }
@@ -273,8 +346,9 @@ impl Cli {
 }
 
 fn parse_add(args: &[String]) -> std::result::Result<Cli, ParseExit> {
+    let expanded = expand_short_flags(args, "mh", false);
     let mut many = false;
-    for arg in args {
+    for arg in &expanded {
         match arg.as_str() {
             "-h" | "--help" => return Err(ParseExit::Help(HELP_ADD)),
             "-m" | "--many" => many = true,
@@ -288,13 +362,18 @@ fn parse_add(args: &[String]) -> std::result::Result<Cli, ParseExit> {
 }
 
 fn parse_remove(args: &[String]) -> std::result::Result<Cli, ParseExit> {
+    let expanded = expand_short_flags(args, "yh", false);
     let mut account = None;
     let mut yes = false;
-    for arg in args {
+    let mut only_positional = false;
+    for arg in &expanded {
         match arg.as_str() {
-            "-h" | "--help" => return Err(ParseExit::Help(HELP_REMOVE)),
-            "-y" | "--yes" => yes = true,
-            other if other.starts_with('-') => {
+            "--" if !only_positional => only_positional = true,
+            "-h" | "--help" if !only_positional => {
+                return Err(ParseExit::Help(HELP_REMOVE));
+            }
+            "-y" | "--yes" if !only_positional => yes = true,
+            other if !only_positional && other.starts_with('-') && !is_negative_ref(other) => {
                 return Err(ParseExit::Error(format!("unexpected argument '{other}'")));
             }
             other => {
@@ -317,6 +396,7 @@ fn parse_remove(args: &[String]) -> std::result::Result<Cli, ParseExit> {
 }
 
 fn parse_update(args: &[String]) -> std::result::Result<Cli, ParseExit> {
+    // Every arm returns, so checking the first argument decides the outcome.
     if let Some(arg) = args.first() {
         match arg.as_str() {
             "-h" | "--help" => return Err(ParseExit::Help(HELP_UPDATE)),
@@ -329,17 +409,36 @@ fn parse_update(args: &[String]) -> std::result::Result<Cli, ParseExit> {
     })
 }
 
+fn color_allowed(stream_tty: bool) -> bool {
+    stream_tty
+        && std::env::var_os("NO_COLOR").is_none()
+        && !std::env::var_os("TERM").is_some_and(|v| v == "dumb")
+}
+
 fn main() {
-    #[cfg(unix)]
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
+    util::install_sigint_handler();
+    // Clear the spinner/progress line even when a panic unwinds (or aborts)
+    // through interactive code; the wrapped hook preserves default output.
+    let previous_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        ui::clear_progress();
+        previous_hook(info);
+    }));
+
     let cli = Cli::parse();
-    let color = io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
-    util::set_color_enabled(color);
+    util::set_color_enabled(color_allowed(io::stdout().is_terminal()));
 
     if let Err(e) = run(cli) {
-        eprintln!("{} {e:#}", "error:".red().bold());
+        let prefix = if color_allowed(io::stderr().is_terminal()) {
+            "\x1b[1m\x1b[31merror:\x1b[0m"
+        } else {
+            "error:"
+        };
+        let mut stderr = io::stderr().lock();
+        let _ = writeln!(stderr, "{prefix} {e:#}");
         std::process::exit(1);
     }
 }
@@ -415,7 +514,13 @@ fn cmd_list(cli: &Cli) -> Result<()> {
         {
             lines = render::fit_live_frame(lines, rows.saturating_sub(1));
         }
-        redraw_in_place(&lines, &mut rendered_lines);
+        if let Err(e) = redraw_in_place(&lines, &mut rendered_lines) {
+            static WARNED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                eprintln!("warning: terminal redraw failed: {e}");
+            }
+        }
     };
 
     // Only the interactive dashboard can replace this provisional frame.
@@ -437,15 +542,19 @@ fn cmd_list(cli: &Cli) -> Result<()> {
 }
 
 /// Redraws a block of lines in place without clearing terminal scrollback.
-fn redraw_in_place(lines: &[String], prev_count: &mut usize) {
+/// Write failures are reported to the caller instead of being swallowed.
+fn redraw_in_place(lines: &[String], prev_count: &mut usize) -> io::Result<()> {
     let mut stdout = io::stdout().lock();
     if *prev_count > 0 {
-        let _ = write!(stdout, "\x1b[{}A\r", *prev_count);
+        write!(stdout, "\x1b[{}A\r", *prev_count)?;
     }
     let mut printed = 0usize;
+    let mut result = Ok(());
     for line in lines {
         for sub in line.split('\n') {
-            let _ = writeln!(stdout, "{}\x1b[K", sub.trim_end_matches('\r'));
+            if let Err(e) = writeln!(stdout, "{}\x1b[K", sub.trim_end_matches('\r')) {
+                result = Err(e);
+            }
             printed += 1;
         }
     }
@@ -454,22 +563,17 @@ fn redraw_in_place(lines: &[String], prev_count: &mut usize) {
     }
     let _ = stdout.flush();
     *prev_count = printed;
+    result
 }
 
 fn cmd_switch(account: SwitchTarget<'_>) -> Result<()> {
+    let _guard = ui::ProgressGuard;
     let config = store::load_config()?;
     let progress = progress_fn();
-    match accounts::switch_to(account, &config, &progress) {
-        Ok(outcome) => {
-            ui::clear_progress();
-            render::print_switch(&outcome);
-            Ok(())
-        }
-        Err(e) => {
-            ui::clear_progress();
-            Err(e)
-        }
-    }
+    let outcome = accounts::switch_to(account, &config, &progress)?;
+    ui::clear_progress();
+    render::print_switch(&outcome);
+    Ok(())
 }
 
 fn cmd_next(sort: SortBy, order: SortOrder, ready: bool) -> Result<()> {
@@ -479,10 +583,13 @@ fn cmd_next(sort: SortBy, order: SortOrder, ready: bool) -> Result<()> {
 }
 
 fn cmd_add(many: bool) -> Result<()> {
-    let ctx = accounts::load_context()?;
+    // The guard clears the spinner on every exit path, including the `?`
+    // propagation from a failed sign-in.
+    let _guard = ui::ProgressGuard;
+    let config = accounts::config_only()?;
     loop {
-        let account = auth::add_account(&ctx.config, None, true)
-            .context("adding the Google account failed")?;
+        let account =
+            auth::add_account(&config, None, true).context("adding the Google account failed")?;
         let account_email = account.email.clone();
         let ((was_new, saved, number), _) = store::update_vault(|vault| {
             let existing = vault.find_email(&account_email).cloned();
@@ -530,6 +637,26 @@ fn cmd_add(many: bool) -> Result<()> {
             ui::hint("wanted a new account? pick a different one in the browser");
         }
 
+        // One-go completion: accounts Google flags for verification need the
+        // in-app sign-in plus the browser validation step before the quota
+        // API accepts them. Healthy accounts return immediately.
+        match accounts::complete_account_verification(&saved.email, &config, &progress_fn()) {
+            Ok(accounts::VerificationOutcome::Completed) => {
+                ui::status(
+                    ui::Level::Ok,
+                    format!("{} verified and signed in", saved.email.bold()),
+                );
+            }
+            Ok(accounts::VerificationOutcome::AlreadyHealthy) => {}
+            Err(e) => {
+                ui::status(
+                    ui::Level::Warn,
+                    format!("{} still needs attention: {e:#}", saved.email.bold()),
+                );
+                ui::hint("finish sign-in/verification, then run `ag add` again");
+            }
+        }
+
         if !many || !io::stdin().is_terminal() {
             break;
         }
@@ -540,7 +667,8 @@ fn cmd_add(many: bool) -> Result<()> {
         );
         let answer = util::prompt_line(&prompt)?;
         if answer.is_none() {
-            println!();
+            let mut stdout = io::stdout().lock();
+            let _ = writeln!(stdout);
         }
         if !many_continue(answer.as_deref()) {
             break;
@@ -562,8 +690,11 @@ fn cmd_remove(account: &str, yes: bool) -> Result<()> {
         }
         let answer = util::select_with_prompt(&format!("Remove {}? [y/N]: ", target.email.bold()))?;
         if !matches!(answer.as_str(), "y" | "Y" | "yes" | "YES") {
-            println!("Cancelled.");
-            return Ok(());
+            // Non-zero exit so chained commands (`ag remove 2 && ag next`)
+            // do not proceed as if the removal happened.
+            let mut stdout = io::stdout().lock();
+            let _ = writeln!(stdout, "Cancelled.");
+            bail!("cancelled");
         }
     }
     let removed = accounts::remove_account(&target.email)?;
@@ -583,7 +714,8 @@ fn cmd_update() -> Result<()> {
             ),
         );
     } else {
-        println!("ag {} is up to date.", outcome.current.bold());
+        let mut stdout = io::stdout().lock();
+        let _ = writeln!(stdout, "ag {} is up to date.", outcome.current.bold());
     }
     Ok(())
 }
@@ -692,5 +824,50 @@ mod tests {
         assert!(Cli::try_parse_from(["ag", "add", "--via-cli"]).is_err());
         assert!(Cli::try_parse_from(["ag", "update", "-c"]).is_err());
         assert!(Cli::try_parse_from(["ag", "update", "-f"]).is_err());
+    }
+
+    #[test]
+    fn cli_rejects_listing_flags_with_an_account() {
+        for args in [
+            ["ag", "-s", "1"],
+            ["ag", "-r", "1"],
+            ["ag", "--asc", "1"],
+            ["ag", "1", "-s"],
+            ["ag", "-s", "rohit@gmail.com"],
+        ] {
+            assert!(
+                Cli::try_parse_from(args).is_err(),
+                "expected error for {args:?}"
+            );
+        }
+        // `-s` must not eat the account token as a sort value; with the
+        // account conflict above, the error proves it was treated as one.
+        let cli = Cli::try_parse_from(["ag", "-s"]).ok().unwrap();
+        assert_eq!(cli.sort, Some(SortBy::Quota));
+        assert!(cli.account.is_none());
+    }
+
+    #[test]
+    fn cli_supports_bundled_short_flags_and_negative_refs() {
+        let cli = Cli::try_parse_from(["ag", "-rs"]).ok().unwrap();
+        assert!(cli.refresh);
+        assert_eq!(cli.sort, Some(SortBy::Quota));
+
+        let cli = Cli::try_parse_from(["ag", "-squota"]).ok().unwrap();
+        assert_eq!(cli.sort, Some(SortBy::Quota));
+
+        // -h inside a bundle expands and shows help (a ParseExit, not a Cli).
+        assert!(Cli::try_parse_from(["ag", "add", "-mh"]).is_err());
+
+        let cli = Cli::try_parse_from(["ag", "rm", "-y", "--", "-1"])
+            .ok()
+            .unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Remove { account: ref a, yes: true }) if a == "-1"
+        ));
+
+        let cli = Cli::try_parse_from(["ag", "-1"]).ok().unwrap();
+        assert_eq!(cli.account.as_deref(), Some("-1"));
     }
 }

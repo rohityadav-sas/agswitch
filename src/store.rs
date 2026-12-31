@@ -4,14 +4,16 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::model::{CONFIG_VERSION, Config, Credential, State, Vault};
+use crate::model::{
+    CONFIG_VERSION, Config, Credential, STATE_VERSION, State, Vault, normalize_email,
+};
 use crate::util;
 
 pub const ACTIVE_SERVICE: &str = "gemini";
 pub const ACTIVE_USER: &str = "antigravity";
 pub const VAULT_SERVICE: &str = "agswitch";
-/// The pre-1.2 single-blob entry. It is kept as a migration backup and is no
-/// longer written.
+/// The pre-1.2 single-blob entry holding every credential. Read once during
+/// migration, then deleted so removed/rotated tokens do not linger.
 pub const LEGACY_VAULT_USER: &str = "vault";
 const ACCOUNT_USER_PREFIX: &str = "account:";
 /// Small metadata backup, so losing `accounts.json` does not hide or orphan
@@ -25,7 +27,6 @@ const INDEX_VERSION: u32 = 2;
 /// Uses the exact same attributes (`service`, `username`), default collection,
 /// and `keyring:{user}@{service}` label as `keyring = "4"` so existing entries
 /// remain 100% readable and writable without migration.
-#[cfg(unix)]
 mod secret_store {
     use anyhow::{Context, Result, anyhow, bail};
     use std::ffi::{CStr, CString, c_char, c_int, c_void};
@@ -311,133 +312,6 @@ mod secret_store {
     }
 }
 
-#[cfg(windows)]
-mod secret_store {
-    use anyhow::{Result, bail};
-    use std::ffi::c_void;
-    use std::ptr;
-
-    const CRED_TYPE_GENERIC: u32 = 1;
-    const CRED_PERSIST_LOCAL_MACHINE: u32 = 2;
-    const ERROR_NOT_FOUND: i32 = 1168;
-
-    #[repr(C)]
-    #[allow(dead_code)]
-    struct CredentialW {
-        flags: u32,
-        cred_type: u32,
-        target_name: *mut u16,
-        comment: *mut u16,
-        last_written: [u32; 2],
-        credential_blob_size: u32,
-        credential_blob: *mut u8,
-        persist: u32,
-        attribute_count: u32,
-        attributes: *mut c_void,
-        target_alias: *mut u16,
-        user_name: *mut u16,
-    }
-
-    #[link(name = "advapi32")]
-    unsafe extern "system" {
-        fn CredReadW(
-            target_name: *const u16,
-            cred_type: u32,
-            flags: u32,
-            credential: *mut *mut CredentialW,
-        ) -> i32;
-        fn CredWriteW(credential: *const CredentialW, flags: u32) -> i32;
-        fn CredDeleteW(target_name: *const u16, cred_type: u32, flags: u32) -> i32;
-        fn CredFree(buffer: *mut c_void);
-    }
-
-    fn to_wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-
-    fn target_name(service: &str, user: &str) -> Vec<u16> {
-        // Matches `keyring = "4"`'s Windows Credential Manager target format.
-        to_wide(&format!("{user}.{service}"))
-    }
-
-    pub fn get(service: &str, user: &str) -> Result<Option<String>> {
-        let target = target_name(service, user);
-        let mut cred_ptr: *mut CredentialW = ptr::null_mut();
-        let ok = unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut cred_ptr) };
-        if ok == 0 {
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(ERROR_NOT_FOUND) {
-                return Ok(None);
-            }
-            bail!("Windows Credential Manager read failed: {err}");
-        }
-        let text = unsafe {
-            let cred = &*cred_ptr;
-            let bytes = if cred.credential_blob.is_null() || cred.credential_blob_size == 0 {
-                &[][..]
-            } else {
-                std::slice::from_raw_parts(cred.credential_blob, cred.credential_blob_size as usize)
-            };
-            // Decode UTF-16LE entries written by `keyring = "4"` as well as UTF-8.
-            let decoded = if bytes.len() >= 2 && bytes.len().is_multiple_of(2) && bytes[1] == 0 {
-                let units: Vec<u16> = bytes
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|&c| u16::from_le_bytes(c))
-                    .collect();
-                String::from_utf16_lossy(&units)
-            } else {
-                String::from_utf8_lossy(bytes).into_owned()
-            };
-            CredFree(cred_ptr.cast());
-            decoded
-        };
-        Ok(Some(text))
-    }
-
-    pub fn set(service: &str, user: &str, password: &str) -> Result<()> {
-        let mut target = target_name(service, user);
-        let mut user_wide = to_wide(user);
-        let mut blob = password.as_bytes().to_vec();
-        let cred = CredentialW {
-            flags: 0,
-            cred_type: CRED_TYPE_GENERIC,
-            target_name: target.as_mut_ptr(),
-            comment: ptr::null_mut(),
-            last_written: [0, 0],
-            credential_blob_size: u32::try_from(blob.len())
-                .map_err(|_| anyhow::anyhow!("credential exceeds Windows size limit"))?,
-            credential_blob: blob.as_mut_ptr(),
-            persist: CRED_PERSIST_LOCAL_MACHINE,
-            attribute_count: 0,
-            attributes: ptr::null_mut(),
-            target_alias: ptr::null_mut(),
-            user_name: user_wide.as_mut_ptr(),
-        };
-        let ok = unsafe { CredWriteW(&cred, 0) };
-        if ok == 0 {
-            bail!(
-                "Windows Credential Manager write failed: {}",
-                std::io::Error::last_os_error()
-            );
-        }
-        Ok(())
-    }
-
-    pub fn delete(service: &str, user: &str) -> Result<()> {
-        let target = target_name(service, user);
-        let ok = unsafe { CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0) };
-        if ok == 0 {
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() != Some(ERROR_NOT_FOUND) {
-                bail!("Windows Credential Manager delete failed: {err}");
-            }
-        }
-        Ok(())
-    }
-}
-
 pub fn read_active_credential() -> Result<Option<Credential>> {
     match secret_store::get(ACTIVE_SERVICE, ACTIVE_USER)
         .context("reading the Antigravity keyring item")?
@@ -499,11 +373,11 @@ fn index_version() -> u32 {
 }
 
 fn account_user(email: &str) -> String {
-    format!("{ACCOUNT_USER_PREFIX}{}", email.trim().to_ascii_lowercase())
+    format!("{ACCOUNT_USER_PREFIX}{}", normalize_email(email))
 }
 
 fn account_key(email: &str) -> String {
-    email.trim().to_ascii_lowercase()
+    normalize_email(email)
 }
 
 fn credential_sha(credential: &Credential) -> Option<String> {
@@ -576,17 +450,59 @@ fn write_account_credential(email: &str, credential: &Credential) -> Result<()> 
 }
 
 fn delete_account_credential(email: &str) {
-    let _ = secret_store::delete(VAULT_SERVICE, &account_user(email));
+    if let Err(error) = secret_store::delete(VAULT_SERVICE, &account_user(email)) {
+        eprintln!("warning: could not delete the saved credential for {email}: {error}");
+    }
+}
+
+/// Quarantine a corrupt local file (best effort) so recovery can proceed
+/// without destroying the evidence.
+fn quarantine_file(path: &std::path::Path) {
+    let stamp = util::now_ts();
+    let target = path.with_extension(format!("corrupt-{stamp}"));
+    let _ = std::fs::rename(path, &target);
+}
+
+/// Read the index, recovering from corruption and loss via the keyring
+/// backup. A corrupt `accounts.json` no longer bricks every command while a
+/// valid backup exists.
+fn read_index_recovering() -> Result<Option<VaultIndex>> {
+    match read_index() {
+        Ok(index) => Ok(index),
+        Err(error) => {
+            quarantine_file(&util::accounts_path());
+            match read_index_backup()? {
+                Some(index) => {
+                    util::write_json(&util::accounts_path(), &index)?;
+                    // Loss is recoverable now; keep the original error visible
+                    // in logs but do not fail the command.
+                    eprintln!(
+                        "warning: {} was corrupt and has been restored from the keyring backup ({error})",
+                        util::accounts_path().display()
+                    );
+                    Ok(Some(index))
+                }
+                None => Err(error),
+            }
+        }
+    }
 }
 
 pub fn read_metadata() -> Result<Vault> {
-    metadata_from_index(read_index()?.unwrap_or_default())
+    // Metadata-only read used by offline/listing paths: a missing index is
+    // an empty vault here (the `--cached` contract is "no keyring"), while
+    // corruption still recovers via quarantine + backup. Full recovery from
+    // a missing index happens in the locked vault paths.
+    match read_index_recovering()? {
+        Some(index) => metadata_from_index(index),
+        None => metadata_from_index(VaultIndex::default()),
+    }
 }
 
 /// Resolve the selection from the full, ordered index under the switch lock.
 /// Only recovery and migration need the complete vault.
 pub fn switch_metadata_locked() -> Result<Vault> {
-    match read_index()? {
+    match read_index_recovering()? {
         Some(index) => metadata_from_index(index),
         None => read_vault_locked(),
     }
@@ -661,11 +577,15 @@ fn read_legacy_vault() -> Result<Option<Vault>> {
 }
 
 fn sanitize_legacy(mut vault: Vault) -> Vault {
-    let mut seen = BTreeSet::new();
-    vault.accounts.retain_mut(|account| {
+    // Deduplicate by normalized email. If the first copy was quarantined
+    // (identity mismatch) but a later duplicate is valid, prefer the valid
+    // copy instead of discarding it behind the broken first one.
+    let mut order: Vec<String> = Vec::new();
+    let mut by_key: BTreeMap<String, crate::model::SavedAccount> = BTreeMap::new();
+    for mut account in std::mem::take(&mut vault.accounts) {
         let key = account_key(&account.email);
-        if key.is_empty() || !seen.insert(key) {
-            return false;
+        if key.is_empty() {
+            continue;
         }
         let valid = account
             .credential()
@@ -676,15 +596,34 @@ fn sanitize_legacy(mut vault: Vault) -> Vault {
             // wrong e-mail. Quarantine it instead of propagating the mix-up.
             account.credential = json!({});
         }
-        true
-    });
-    vault
+        match by_key.get(&key) {
+            None => {
+                order.push(key.clone());
+                by_key.insert(key, account);
+            }
+            Some(existing) => {
+                let existing_valid = existing
+                    .credential()
+                    .map(|credential| credential.belongs_to(&existing.email))
+                    .unwrap_or(false);
+                if !existing_valid && valid {
+                    by_key.insert(key, account);
+                }
+            }
+        }
+    }
+    let mut out = vault;
+    out.accounts = order
+        .into_iter()
+        .filter_map(|key| by_key.remove(&key))
+        .collect();
+    out
 }
 
 /// Read the vault while the caller already holds the store lock.
 pub fn read_vault_locked() -> Result<Vault> {
     util::ensure_layout()?;
-    if let Some(index) = read_index()? {
+    if let Some(index) = read_index_recovering()? {
         return vault_from_index(index);
     }
     if let Some(index) = read_index_backup()? {
@@ -700,9 +639,12 @@ pub fn read_vault_locked() -> Result<Vault> {
         });
     };
     let vault = sanitize_legacy(legacy);
-    // Persist the new layout before returning. The legacy entry is left
-    // untouched as a recovery backup.
+    // Persist the new layout, then delete the legacy all-credentials blob so
+    // removed or rotated tokens do not remain recoverable indefinitely.
     write_vault_locked(&vault)?;
+    if let Err(error) = secret_store::delete(VAULT_SERVICE, LEGACY_VAULT_USER) {
+        eprintln!("warning: could not delete the legacy vault entry: {error}");
+    }
     Ok(vault)
 }
 
@@ -711,22 +653,34 @@ pub fn read_vault_locked() -> Result<Vault> {
 /// takes the lock.
 pub fn read_vault() -> Result<Vault> {
     util::ensure_layout()?;
-    if let Some(index) = read_index()? {
+    // Fast path only for a cleanly-parsing index; corruption or absence goes
+    // through the locked recovery/migration path.
+    if let Ok(Some(index)) = read_index() {
         return vault_from_index(index);
     }
     let _lock = util::lock_exclusive()?;
     read_vault_locked()
 }
 
-/// Persist the vault. Callers must hold the store lock (see `update_vault`).
-pub fn write_vault(vault: &Vault) -> Result<()> {
-    write_vault_locked(vault)
+/// True when the keyring entry for `email` exists and hashes to `hash`.
+/// The index hash alone must not be trusted: an externally deleted entry
+/// would otherwise stay missing forever ("unchanged" on every write).
+fn keyring_matches(email: &str, hash: &str) -> bool {
+    match read_account_credential(email) {
+        Ok(Some(value)) => Credential::from_value(value)
+            .ok()
+            .and_then(|credential| credential_sha(&credential))
+            .is_some_and(|actual| actual == hash),
+        _ => false,
+    }
 }
 
-fn write_vault_locked(vault: &Vault) -> Result<()> {
+/// Persist the vault. Callers must hold the store lock (`update_vault`, or an
+/// explicit `lock_exclusive` as in switch/refresh/remove).
+pub(crate) fn write_vault_locked(vault: &Vault) -> Result<()> {
     util::ensure_layout()?;
     validate_identity(vault)?;
-    let previous = read_index()?.unwrap_or_default();
+    let previous = read_index_recovering()?.unwrap_or_default();
     let previous_hashes: BTreeMap<String, Option<String>> = previous
         .accounts
         .iter()
@@ -741,12 +695,14 @@ fn write_vault_locked(vault: &Vault) -> Result<()> {
         let credential = account.credential().ok();
         let hash = credential.as_ref().and_then(credential_sha);
         if let (Some(credential), Some(hash)) = (&credential, &hash) {
-            let unchanged = previous_hashes
+            let index_unchanged = previous_hashes
                 .get(&key)
                 .and_then(|value| value.as_ref())
                 .map(|previous| previous == hash)
                 .unwrap_or(false);
-            if !unchanged {
+            // Verify against the real keyring entry, not just the index, so a
+            // deleted/corrupted entry is restored instead of masked forever.
+            if !index_unchanged || !keyring_matches(&account.email, hash) {
                 write_account_credential(&account.email, credential)?;
             }
         }
@@ -771,8 +727,11 @@ fn write_vault_locked(vault: &Vault) -> Result<()> {
     if previous != index {
         util::write_json(&util::accounts_path(), &index)?;
         // Redundancy only: a keyring hiccup must not fail an otherwise saved
-        // refresh or switch.
-        let _ = write_index_backup(&index);
+        // refresh or switch, but it must not be silent either — the backup is
+        // the only recovery path if this file is later lost.
+        if let Err(error) = write_index_backup(&index) {
+            eprintln!("warning: could not update the keyring index backup: {error}");
+        }
     }
 
     for key in previous_hashes.keys() {
@@ -830,11 +789,29 @@ pub fn save_config(cfg: &Config) -> Result<()> {
 }
 
 pub fn load_state() -> Result<State> {
-    Ok(util::read_json::<State>(&util::state_path())?.unwrap_or_default())
+    let state = util::read_json::<State>(&util::state_path())?.unwrap_or_default();
+    if state.version > STATE_VERSION {
+        bail!(
+            "the quota cache was created by a newer ag (version {}); upgrade ag or delete {}",
+            state.version,
+            util::state_path().display()
+        );
+    }
+    Ok(state)
 }
 
 pub fn save_state(state: &State) -> Result<()> {
-    util::write_json(&util::state_path(), state)
+    let mut stamped = state.clone();
+    stamped.version = STATE_VERSION;
+    // Skip the rewrite (and fsync) when nothing changed; refreshes re-save
+    // the state on every run.
+    if let Ok(existing) = std::fs::read(util::state_path())
+        && let Ok(bytes) = serde_json::to_vec_pretty(&stamped)
+        && existing == bytes
+    {
+        return Ok(());
+    }
+    util::write_json(&util::state_path(), &stamped)
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -855,8 +832,15 @@ pub fn save_restarts(log: &RestartLog) -> Result<()> {
 }
 
 pub fn recent_kills(log: &RestartLog) -> Vec<i64> {
-    let cutoff = util::now_ts() - 60;
-    log.kills.iter().copied().filter(|t| *t >= cutoff).collect()
+    let now = util::now_ts();
+    let cutoff = now.saturating_sub(60);
+    // Future timestamps indicate corruption (or a backwards clock jump);
+    // treat them as stale except for small clock skew.
+    log.kills
+        .iter()
+        .copied()
+        .filter(|t| *t >= cutoff && *t <= now.saturating_add(300))
+        .collect()
 }
 
 #[cfg(test)]

@@ -27,6 +27,12 @@ fn extract_api_error(body: &str) -> String {
 pub enum QuotaError {
     Unauthorized,
     Forbidden(String),
+    /// The Google account must be re-verified interactively (complete the
+    /// validation URL in a browser) before the quota API accepts requests.
+    ValidationRequired {
+        message: String,
+        url: String,
+    },
     Other(String),
 }
 
@@ -35,9 +41,44 @@ impl fmt::Display for QuotaError {
         match self {
             Self::Unauthorized => write!(f, "access token expired or invalid"),
             Self::Forbidden(msg) => write!(f, "quota API rejected the request: {msg}"),
+            Self::ValidationRequired { message, .. } => {
+                write!(f, "quota API rejected the request: {message}")
+            }
             Self::Other(msg) => write!(f, "{msg}"),
         }
     }
+}
+
+/// Extract a Google account-validation URL from a 403 response body
+/// (`details[].metadata.validation_url` with reason `VALIDATION_REQUIRED`).
+pub fn validation_url_from_body(text: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(text).ok()?;
+    let details = value.get("error")?.get("details")?.as_array()?;
+    for detail in details {
+        let is_error_info = detail
+            .get("@type")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t.ends_with("google.rpc.ErrorInfo"));
+        if !is_error_info {
+            continue;
+        }
+        let reason_ok = detail
+            .get("reason")
+            .and_then(Value::as_str)
+            .is_none_or(|r| r == "VALIDATION_REQUIRED");
+        if !reason_ok {
+            continue;
+        }
+        if let Some(url) = detail
+            .get("metadata")
+            .and_then(|m| m.get("validation_url"))
+            .and_then(Value::as_str)
+            .filter(|u| u.starts_with("https://accounts.google.com/"))
+        {
+            return Some(url.to_string());
+        }
+    }
+    None
 }
 
 impl std::error::Error for QuotaError {}
@@ -69,33 +110,58 @@ impl ApiClient {
         let ua = self.user_agent(cred.auth_method());
         let body_str = serde_json::to_string(&body)
             .map_err(|e| QuotaError::Other(format!("serializing {path} request: {e}")))?;
-        let r = crate::http::request(
-            "POST",
-            &format!("{BASE}:{path}"),
-            &[
-                ("Authorization", &format!("Bearer {token}")),
-                ("User-Agent", &ua),
-                ("Content-Type", "application/json"),
-            ],
-            Some(body_str.as_str()),
-            30,
-        )
-        .map_err(|e| QuotaError::Other(format!("request to {path} failed: {e}")))?;
-        let (status, text) = (r.status, r.body);
-        if status == 401 {
-            return Err(QuotaError::Unauthorized);
+        // Retry transient failures (429/5xx) with backoff, honoring
+        // Retry-After when the server sends it. Auth errors are not retried:
+        // the caller handles 401 by refreshing the token exactly once.
+        let mut attempt = 0u32;
+        loop {
+            let r = crate::http::request(
+                "POST",
+                &format!("{BASE}:{path}"),
+                &[
+                    ("Authorization", &format!("Bearer {token}")),
+                    ("User-Agent", &ua),
+                    ("Content-Type", "application/json"),
+                ],
+                Some(body_str.as_str()),
+                Duration::from_secs(30),
+            )
+            .map_err(|e| QuotaError::Other(format!("request to {path} failed: {e}")))?;
+            let (status, text) = (r.status, r.body);
+            if status == 401 {
+                return Err(QuotaError::Unauthorized);
+            }
+            if status == 403 {
+                if let Some(url) = validation_url_from_body(&text) {
+                    return Err(QuotaError::ValidationRequired {
+                        message: extract_api_error(&text),
+                        url,
+                    });
+                }
+                return Err(QuotaError::Forbidden(extract_api_error(&text)));
+            }
+            if (status == 429 || status >= 500) && attempt < 2 {
+                let backoff = r.retry_after.unwrap_or(1u64 << attempt).min(20);
+                // Interruptible sleep: Ctrl-C must not wait out the backoff.
+                let deadline = std::time::Instant::now() + Duration::from_secs(backoff.max(1));
+                while std::time::Instant::now() < deadline && !util::interrupted() {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                if util::interrupted() {
+                    return Err(QuotaError::Other("interrupted by user".into()));
+                }
+                attempt += 1;
+                continue;
+            }
+            if !(200..300).contains(&status) {
+                return Err(QuotaError::Other(format!(
+                    "HTTP {status} from {path}: {}",
+                    extract_api_error(&text)
+                )));
+            }
+            return serde_json::from_str(&text)
+                .map_err(|e| QuotaError::Other(format!("parsing {path} response: {e}")));
         }
-        if status == 403 {
-            return Err(QuotaError::Forbidden(extract_api_error(&text)));
-        }
-        if !(200..300).contains(&status) {
-            return Err(QuotaError::Other(format!(
-                "HTTP {status} from {path}: {}",
-                extract_api_error(&text)
-            )));
-        }
-        serde_json::from_str(&text)
-            .map_err(|e| QuotaError::Other(format!("parsing {path} response: {e}")))
     }
 
     pub fn load_code_assist(&self, cred: &Credential) -> Result<Value, QuotaError> {
@@ -118,7 +184,7 @@ impl ApiClient {
 }
 
 pub struct LsClient {
-    timeout_s: u64,
+    timeout: Duration,
     base: String,
     csrf: String,
 }
@@ -130,7 +196,7 @@ impl LsClient {
 
     pub fn with_timeout(daemon: &DaemonInfo, timeout: Duration) -> Result<Self> {
         Ok(Self {
-            timeout_s: timeout.as_secs().max(1),
+            timeout,
             base: format!("http://127.0.0.1:{}", daemon.http_port),
             csrf: daemon.csrf_token.clone(),
         })
@@ -150,7 +216,7 @@ impl LsClient {
                 ("Content-Type", "application/json"),
             ],
             Some(body_str.as_str()),
-            self.timeout_s,
+            self.timeout,
         )
         .with_context(|| format!("calling language server {method}"))?;
         let (status, text) = (r.status, r.body);
@@ -189,5 +255,47 @@ impl LsClient {
     pub fn auth_logout(&self) -> Result<()> {
         self.rpc("AuthLogout", json!({}))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_validation_url_from_403_body() {
+        let body = r#"{
+          "error": {
+            "code": 403,
+            "message": "Verify your account to continue.",
+            "status": "PERMISSION_DENIED",
+            "details": [
+              {
+                "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                "reason": "VALIDATION_REQUIRED",
+                "domain": "cloudcode-pa.googleapis.com",
+                "metadata": {
+                  "validation_url": "https://accounts.google.com/v3/signin/continue?plt=abc&flowName=GlifWebSignIn",
+                  "validation_error_message": "Verify your account to continue."
+                }
+              }
+            ]
+          }
+        }"#;
+        assert_eq!(
+            validation_url_from_body(body).as_deref(),
+            Some("https://accounts.google.com/v3/signin/continue?plt=abc&flowName=GlifWebSignIn")
+        );
+        // Non-validation bodies yield nothing.
+        assert_eq!(
+            validation_url_from_body(r#"{"error":{"message":"nope"}}"#),
+            None
+        );
+        // Hostile non-Google URLs are rejected.
+        let evil = body.replace(
+            "https://accounts.google.com/",
+            "https://accounts.google.com.evil.example/",
+        );
+        assert_eq!(validation_url_from_body(&evil), None);
     }
 }

@@ -3,6 +3,12 @@
 //! Official releases contain one raw Linux x86_64 binary (`ag-linux-x86_64`)
 //! and a `SHA256SUMS` file. The download is verified before it replaces the
 //! running executable.
+//!
+//! Threat model: the checksum file is served unsigned from the same release,
+//! so it protects against corruption and truncated/mixed transfers, while
+//! authenticity rests on TLS to github.com and control of the release
+//! itself. A compromised release can therefore ship a matching checksum.
+//! Hardening beyond this needs release signing, which is out of scope here.
 
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
@@ -25,27 +31,85 @@ pub struct UpdateOutcome {
 pub fn asset_name() -> Option<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("linux", "x86_64") => Some("ag-linux-x86_64"),
-        ("windows", "x86_64") => Some("ag-windows-x86_64.exe"),
         _ => None,
     }
 }
 
-fn version_parts(value: &str) -> Option<(u64, u64, u64)> {
-    let core = value.trim().trim_start_matches('v');
-    let core = core.split(['-', '+']).next()?;
-    let mut parts = core.split('.');
-    Some((
-        parts.next()?.parse().ok()?,
-        parts.next()?.parse().ok()?,
-        parts.next()?.parse().ok()?,
-    ))
+#[derive(Clone, PartialEq, Eq)]
+enum PrePart {
+    Num(u64),
+    Str(String),
+}
+
+fn parse_version(value: &str) -> Option<(Vec<u64>, Option<Vec<PrePart>>)> {
+    let value = value.trim().trim_start_matches('v');
+    let (core, pre) = match value.split_once('-') {
+        Some((core, pre)) => (core, Some(pre.split('+').next().unwrap_or(pre))),
+        None => (value.split('+').next().unwrap_or(value), None),
+    };
+    let mut nums = Vec::new();
+    for part in core.split('.') {
+        nums.push(part.parse::<u64>().ok()?);
+    }
+    if nums.is_empty() {
+        return None;
+    }
+    let pre = match pre {
+        Some(text) if !text.is_empty() => Some(
+            text.split('.')
+                .map(|part| match part.parse::<u64>() {
+                    Ok(n) => PrePart::Num(n),
+                    Err(_) => PrePart::Str(part.to_string()),
+                })
+                .collect::<Vec<_>>(),
+        ),
+        _ => None,
+    };
+    Some((nums, pre))
+}
+
+fn compare_versions(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    use std::cmp::Ordering;
+    let (a_core, a_pre) = parse_version(a)?;
+    let (b_core, b_pre) = parse_version(b)?;
+    for i in 0..a_core.len().max(b_core.len()) {
+        let ord = a_core
+            .get(i)
+            .copied()
+            .unwrap_or(0)
+            .cmp(&b_core.get(i).copied().unwrap_or(0));
+        if ord != Ordering::Equal {
+            return Some(ord);
+        }
+    }
+    // A release outranks any of its prereleases (1.0.0 > 1.0.0-alpha).
+    match (a_pre, b_pre) {
+        (None, None) => Some(Ordering::Equal),
+        (None, Some(_)) => Some(Ordering::Greater),
+        (Some(_), None) => Some(Ordering::Less),
+        (Some(a_parts), Some(b_parts)) => {
+            for i in 0..a_parts.len().max(b_parts.len()) {
+                let ord = match (a_parts.get(i), b_parts.get(i)) {
+                    (None, Some(_)) => Ordering::Less,
+                    (Some(_), None) => Ordering::Greater,
+                    (Some(PrePart::Num(x)), Some(PrePart::Num(y))) => x.cmp(y),
+                    (Some(PrePart::Num(_)), Some(PrePart::Str(_))) => Ordering::Less,
+                    (Some(PrePart::Str(_)), Some(PrePart::Num(_))) => Ordering::Greater,
+                    (Some(PrePart::Str(x)), Some(PrePart::Str(y))) => x.cmp(y),
+                    (None, None) => Ordering::Equal,
+                };
+                if ord != Ordering::Equal {
+                    return Some(ord);
+                }
+            }
+            Some(Ordering::Equal)
+        }
+    }
 }
 
 pub fn is_newer(latest: &str, current: &str) -> bool {
-    matches!(
-        (version_parts(latest), version_parts(current)),
-        (Some(latest), Some(current)) if latest > current
-    )
+    use std::cmp::Ordering;
+    compare_versions(latest, current) == Some(Ordering::Greater)
 }
 
 fn ua() -> String {
@@ -54,8 +118,14 @@ fn ua() -> String {
 
 fn latest_tag() -> Result<String> {
     let url = format!("https://github.com/{GITHUB_REPO}/releases/latest");
-    let response = crate::http::request("HEAD", &url, &[("User-Agent", &ua())], None, 60)
-        .context("checking GitHub for the latest release")?;
+    let response = crate::http::request(
+        "HEAD",
+        &url,
+        &[("User-Agent", &ua())],
+        None,
+        Duration::from_secs(60),
+    )
+    .context("checking GitHub for the latest release")?;
     let status = response.status;
     ensure!(
         (200..400).contains(&status),
@@ -114,12 +184,35 @@ fn executable_path() -> Result<std::path::PathBuf> {
     Ok(path.canonicalize().unwrap_or(path))
 }
 
+/// Create a uniquely-named file in `dir` with exclusive-create semantics
+/// and a random suffix, so a pre-planted symlink or another process's file
+/// at a predictable temp path is never followed or truncated.
+fn exclusive_temp(dir: &Path, prefix: &str) -> Result<std::path::PathBuf> {
+    use std::os::unix::fs::OpenOptionsExt;
+    for _ in 0..16 {
+        let mut suffix = [0u8; 8];
+        crate::util::fill_random(&mut suffix)?;
+        let hex: String = suffix.iter().map(|b| format!("{b:02x}")).collect();
+        let path = dir.join(format!(".{prefix}-{}-{hex}", std::process::id()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true).mode(0o600);
+        match opts.open(&path) {
+            Ok(_file) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).with_context(|| format!("creating {}", path.display())),
+        }
+    }
+    anyhow::bail!(
+        "could not create a unique temporary file in {}",
+        dir.display()
+    )
+}
+
 fn ensure_writable(exe: &Path) -> Result<()> {
     let dir = exe
         .parent()
         .context("the ag executable has no parent directory")?;
-    let probe = dir.join(format!(".ag-update-probe-{}", std::process::id()));
-    File::create(&probe).with_context(|| {
+    let probe = exclusive_temp(dir, "ag-update-probe").with_context(|| {
         format!(
             "cannot write to {}; reinstall with install.sh or run the update \
              with enough permissions",
@@ -131,7 +224,12 @@ fn ensure_writable(exe: &Path) -> Result<()> {
 }
 
 fn download_once(url: &str, path: &Path) -> Result<()> {
-    crate::http::download(url, path, &[("User-Agent", &ua())], 900)
+    crate::http::download(
+        url,
+        path,
+        &[("User-Agent", &ua())],
+        Duration::from_secs(900),
+    )
 }
 
 fn download(url: &str, path: &Path) -> Result<()> {
@@ -154,7 +252,7 @@ fn download(url: &str, path: &Path) -> Result<()> {
 /// Check for and install the latest release if newer than the current version.
 pub fn run() -> Result<UpdateOutcome> {
     let asset = asset_name().context(
-        "self-update is only supported on Linux x86_64 and Windows x86_64. \
+        "self-update is only supported on Linux x86_64. \
          Build from source for other platforms.",
     )?;
     let tag = latest_tag()?;
@@ -172,8 +270,9 @@ pub fn run() -> Result<UpdateOutcome> {
     let dir = exe
         .parent()
         .context("the ag executable has no parent directory")?;
-    let temp = dir.join(format!(".ag-update-{}", std::process::id()));
-    let _ = fs::remove_file(&temp);
+    // Reserve the name exclusively up front; the download then writes to a
+    // path that cannot have been pre-planted as a symlink.
+    let temp = exclusive_temp(dir, "ag-update")?;
 
     let result = (|| -> Result<()> {
         let base = format!("https://github.com/{GITHUB_REPO}/releases/download/{tag}");
@@ -185,7 +284,7 @@ pub fn run() -> Result<UpdateOutcome> {
             &format!("{base}/SHA256SUMS"),
             &[("User-Agent", &ua())],
             None,
-            60,
+            Duration::from_secs(60),
         )
         .context("downloading SHA256SUMS")?;
         ensure!(
@@ -202,31 +301,17 @@ pub fn run() -> Result<UpdateOutcome> {
             "checksum mismatch, refusing to install a corrupted download"
         );
 
-        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&temp, fs::Permissions::from_mode(0o755))
                 .context("making the update executable")?;
         }
 
-        #[cfg(unix)]
-        {
-            // `temp` lives in the same directory as `exe`, so rename(2) atomically
-            // replaces the running binary on Unix.
-            fs::rename(&temp, &exe).context("replacing the running executable")?;
-        }
-        #[cfg(windows)]
-        {
-            // Windows locks the running `.exe` against overwrite/delete, but allows
-            // renaming it aside before moving the new binary into place.
-            let old = dir.join(format!(".ag-old-{}.exe", std::process::id()));
-            let _ = fs::remove_file(&old);
-            fs::rename(&exe, &old).context("moving the running executable aside")?;
-            if let Err(error) = fs::rename(&temp, &exe) {
-                let _ = fs::rename(&old, &exe);
-                return Err(error).context("replacing the running executable");
-            }
-            let _ = fs::remove_file(&old);
+        // `temp` lives in the same directory as `exe`, so rename(2) atomically
+        // replaces the running binary.
+        fs::rename(&temp, &exe).context("replacing the running executable")?;
+        if let Ok(dir_file) = File::open(dir) {
+            let _ = dir_file.sync_all();
         }
         Ok(())
     })();
@@ -254,6 +339,13 @@ mod tests {
         assert!(!is_newer("1.1.0", "1.1.0"));
         assert!(!is_newer("1.0.9", "1.1.0"));
         assert!(!is_newer("main", "1.1.0"));
+        // Extra core components and prerelease ordering.
+        assert!(is_newer("1.2.3.4", "1.2.3"));
+        assert!(is_newer("2.0.0", "2.0.0-alpha"));
+        assert!(!is_newer("2.0.0-alpha", "2.0.0"));
+        assert!(is_newer("2.0.0-beta", "2.0.0-alpha"));
+        assert!(!is_newer("2.0.0-alpha.1", "2.0.0-alpha.beta"));
+        assert!(!is_newer("2.0.0+build5", "2.0.0"));
     }
 
     #[test]
@@ -279,9 +371,6 @@ mod tests {
     fn asset_matches_the_platform() {
         if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
             assert_eq!(asset_name(), Some("ag-linux-x86_64"));
-        }
-        if cfg!(all(windows, target_arch = "x86_64")) {
-            assert_eq!(asset_name(), Some("ag-windows-x86_64.exe"));
         }
     }
 

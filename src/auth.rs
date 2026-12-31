@@ -6,7 +6,6 @@ use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-#[cfg(unix)]
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -37,46 +36,110 @@ pub const SCOPES: &[&str] = &[
 
 /// Antigravity ships its consumer OAuth client inside the language server
 /// binary. Read it from the installed app instead of hardcoding credentials in
-/// this repository.
+/// this repository. Both tokens are scanned in a single pass over the binary
+/// (it can be hundreds of MiB) and cached for the process lifetime.
+fn detected_tokens() -> &'static (Vec<String>, Vec<String>) {
+    static CACHE: OnceLock<(Vec<String>, Vec<String>)> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut ids = Vec::new();
+        let mut secrets = Vec::new();
+        for path in ls_binary_candidates() {
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            for token in scan_binary(&bytes, CLIENT_ID_SUFFIX, true) {
+                if !ids.contains(&token) {
+                    ids.push(token);
+                }
+            }
+            for token in scan_binary(&bytes, CLIENT_SECRET_PREFIX, false) {
+                if !secrets.contains(&token) {
+                    secrets.push(token);
+                }
+            }
+            if !ids.is_empty() && !secrets.is_empty() {
+                break;
+            }
+        }
+        (ids, secrets)
+    })
+}
+
 pub fn detected_client_id() -> Option<String> {
     CLIENT_ID_CACHE
         .get_or_init(|| {
-            detect_tokens(CLIENT_ID_SUFFIX, true)
-                .into_iter()
+            detected_tokens()
+                .0
+                .iter()
                 .find(|client| client.starts_with(CONSUMER_CLIENT_PROJECT))
+                .cloned()
         })
         .clone()
 }
 
 pub fn detected_client_secret() -> Option<String> {
     CLIENT_SECRET_CACHE
-        .get_or_init(|| {
-            let secrets = detect_tokens(CLIENT_SECRET_PREFIX, false);
-            // The language server contains secrets for several environments.
-            // The consumer/production secret is the second entry in the
-            // Antigravity 2.x binary; keep the first as a fallback for builds
-            // that only ship one.
-            secrets.get(1).cloned().or_else(|| secrets.first().cloned())
-        })
+        .get_or_init(|| detected_client_secrets().into_iter().next())
         .clone()
 }
 
-fn detect_tokens(needle: &str, is_client_id: bool) -> Vec<String> {
-    let mut out = Vec::new();
-    for path in ls_binary_candidates() {
-        let Ok(bytes) = std::fs::read(&path) else {
-            continue;
-        };
-        for token in scan_binary(&bytes, needle, is_client_id) {
-            if !out.contains(&token) {
-                out.push(token);
-            }
+/// All detected client secrets, most-likely-production first.
+///
+/// The language server contains secrets for several environments. The
+/// consumer/production secret is the second entry in the Antigravity 2.x
+/// binary; the rest follow as fallbacks in case a future build reorders
+/// them (token requests retry the next candidate on `invalid_client`).
+pub fn detected_client_secrets() -> Vec<String> {
+    let secrets = &detected_tokens().1;
+    let mut out: Vec<String> = Vec::new();
+    for idx in [1usize, 0] {
+        if let Some(secret) = secrets.get(idx)
+            && !out.contains(secret)
+        {
+            out.push(secret.clone());
         }
-        if !out.is_empty() {
-            break;
+    }
+    for secret in secrets {
+        if !out.contains(secret) {
+            out.push(secret.clone());
         }
     }
     out
+}
+
+static WORKING_SECRET: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Ordered secret candidates for token requests: an explicitly configured
+/// secret (config file / env) first, then detected ones, with the last
+/// secret that Google accepted tried first.
+fn token_secret_candidates(config: &crate::model::Config) -> Vec<String> {
+    let explicit = config
+        .client_secret
+        .clone()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| std::env::var("AGSWITCH_CLIENT_SECRET").ok());
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |secret: &str| {
+        if !secret.is_empty() && !out.iter().any(|s| s == secret) {
+            out.push(secret.to_string());
+        }
+    };
+    if let Some(working) = WORKING_SECRET.lock().ok().and_then(|w| w.clone()) {
+        push(&working);
+    }
+    if let Some(secret) = &explicit {
+        push(secret);
+    }
+    for secret in detected_client_secrets() {
+        push(&secret);
+    }
+    out
+}
+
+fn mark_working_secret(secret: &str) {
+    if let Ok(mut working) = WORKING_SECRET.lock() {
+        *working = Some(secret.to_string());
+    }
 }
 
 fn ls_binary_candidates() -> Vec<PathBuf> {
@@ -94,26 +157,6 @@ fn ls_binary_candidates() -> Vec<PathBuf> {
     ));
     if let Some(path) = util::find_ls_binary() {
         push(path);
-    }
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        let local = PathBuf::from(local);
-        push(
-            local
-                .join("Programs")
-                .join("Antigravity")
-                .join("resources")
-                .join("bin")
-                .join("language_server.exe"),
-        );
-    }
-    if let Some(program_files) = std::env::var_os("PROGRAMFILES") {
-        push(
-            PathBuf::from(program_files)
-                .join("Antigravity")
-                .join("resources")
-                .join("bin")
-                .join("language_server.exe"),
-        );
     }
     out
 }
@@ -175,12 +218,24 @@ fn scan_binary(bytes: &[u8], needle: &str, is_client_id: bool) -> Vec<String> {
     out
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TokenData {
     pub access_token: String,
     pub expires_in: i64,
     pub refresh_token: Option<String>,
     pub id_token: Option<String>,
+}
+
+impl std::fmt::Debug for TokenData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never render secret material: token values must not reach logs.
+        f.debug_struct("TokenData")
+            .field("access_token", &"<redacted>")
+            .field("expires_in", &self.expires_in)
+            .field("has_refresh_token", &self.refresh_token.is_some())
+            .field("has_id_token", &self.id_token.is_some())
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -271,8 +326,7 @@ fn encode_form(pairs: &[(&str, &str)]) -> String {
     out
 }
 
-#[cfg(unix)]
-fn open_browser(url: &str) -> bool {
+pub fn open_browser(url: &str) -> bool {
     Command::new("xdg-open")
         .arg(url)
         .stdin(Stdio::null())
@@ -282,80 +336,76 @@ fn open_browser(url: &str) -> bool {
         .is_ok()
 }
 
-#[cfg(windows)]
-fn open_browser(url: &str) -> bool {
-    #[link(name = "shell32")]
-    unsafe extern "system" {
-        fn ShellExecuteW(
-            hwnd: *mut std::ffi::c_void,
-            operation: *const u16,
-            file: *const u16,
-            parameters: *const u16,
-            directory: *const u16,
-            show_cmd: i32,
-        ) -> isize;
-    }
-    let op: Vec<u16> = "open\0".encode_utf16().collect();
-    let target: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
-    let rc = unsafe {
-        ShellExecuteW(
-            std::ptr::null_mut(),
-            op.as_ptr(),
-            target.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            1, // SW_SHOWNORMAL
-        )
-    };
-    rc > 32
-}
-
 pub fn refresh_token(config: &crate::model::Config, refresh_token: &str) -> RefreshOutcome {
     let id = config.oauth_client_id();
-    let secret = config.oauth_client_secret();
-    if id.is_empty() || secret.is_empty() {
+    let candidates = token_secret_candidates(config);
+    if id.is_empty() || candidates.is_empty() {
         return RefreshOutcome::Error(
             "could not detect Antigravity's OAuth client. Set client_id and client_secret \
              in the agswitch config, or set AGSWITCH_CLIENT_ID and AGSWITCH_CLIENT_SECRET."
                 .into(),
         );
     }
-    let body = encode_form(&[
-        ("client_id", id.as_str()),
-        ("client_secret", secret.as_str()),
-        ("refresh_token", refresh_token),
-        ("grant_type", "refresh_token"),
-    ]);
-    let (status, text) = match crate::http::request(
-        "POST",
-        TOKEN_URL,
-        &[
-            ("Content-Type", "application/x-www-form-urlencoded"),
-            ("User-Agent", UA),
-        ],
-        Some(body.as_str()),
-        30,
-    ) {
-        Ok(r) => (r.status, r.body),
-        Err(e) => return RefreshOutcome::Error(format!("token refresh failed: {e}")),
-    };
-    if !(200..300).contains(&status) {
+    let mut last_error = String::new();
+    for secret in &candidates {
+        if crate::util::interrupted() {
+            return RefreshOutcome::Error("interrupted by user".into());
+        }
+        let body = encode_form(&[
+            ("client_id", id.as_str()),
+            ("client_secret", secret.as_str()),
+            ("refresh_token", refresh_token),
+            ("grant_type", "refresh_token"),
+        ]);
+        let (status, text) = match crate::http::request(
+            "POST",
+            TOKEN_URL,
+            &[
+                ("Content-Type", "application/x-www-form-urlencoded"),
+                ("User-Agent", UA),
+            ],
+            Some(body.as_str()),
+            Duration::from_secs(30),
+        ) {
+            Ok(r) => (r.status, r.body),
+            Err(e) => return RefreshOutcome::Error(format!("token refresh failed: {e}")),
+        };
+        if (200..300).contains(&status) {
+            return match serde_json::from_str::<TokenResponse>(&text) {
+                Ok(t) => {
+                    mark_working_secret(secret);
+                    RefreshOutcome::Refreshed(TokenData {
+                        access_token: t.access_token,
+                        expires_in: t.expires_in.unwrap_or(3599),
+                        refresh_token: t.refresh_token,
+                        id_token: t.id_token,
+                    })
+                }
+                Err(e) => RefreshOutcome::Error(format!("parsing token response: {e}")),
+            };
+        }
         let (reauth, msg) = parse_error(&text);
+        // A wrong guessed secret is not fatal: try the next candidate.
+        if error_code(&text) == "invalid_client" {
+            last_error = msg;
+            continue;
+        }
         return if reauth {
             RefreshOutcome::ReauthRequired(msg)
         } else {
             RefreshOutcome::Error(msg)
         };
     }
-    match serde_json::from_str::<TokenResponse>(&text) {
-        Ok(t) => RefreshOutcome::Refreshed(TokenData {
-            access_token: t.access_token,
-            expires_in: t.expires_in.unwrap_or(3599),
-            refresh_token: t.refresh_token,
-            id_token: t.id_token,
-        }),
-        Err(e) => RefreshOutcome::Error(format!("parsing token response: {e}")),
-    }
+    RefreshOutcome::Error(last_error)
+}
+
+fn error_code(text: &str) -> String {
+    let value: Value = serde_json::from_str(text).unwrap_or(Value::Null);
+    value
+        .get("error")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
 }
 
 fn parse_error(text: &str) -> (bool, String) {
@@ -392,6 +442,14 @@ pub fn ensure_fresh(credential: &mut Credential, config: &crate::model::Config) 
             );
             RefreshOutcome::Refreshed(t)
         }
+        // Unknown expiry must not block switching on a transient refresh
+        // failure: the token may still be valid, and callers verify the
+        // result (quota 401 handling / exact-email switch verification).
+        RefreshOutcome::Error(_)
+            if credential.expires_at().is_none() && credential.access_token().is_some() =>
+        {
+            RefreshOutcome::StillValid
+        }
         other => other,
     }
 }
@@ -414,9 +472,9 @@ pub fn add_account(
     listener.set_nonblocking(true)?;
     let port = listener.local_addr()?.port();
     let redirect_uri = format!("http://127.0.0.1:{port}{CALLBACK_PATH}");
-    let verifier = random_urlsafe(48);
+    let verifier = random_urlsafe(48)?;
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-    let state = random_urlsafe(24);
+    let state = random_urlsafe(24)?;
     let scopes = SCOPES.join(" ");
 
     let mut params = vec![
@@ -450,7 +508,12 @@ pub fn add_account(
     }
     let code = wait_for_callback(&listener, &state, Duration::from_secs(300), show_ui, || {
         if show_ui && opened {
-            println!("  {} {url}", "link not opening?".dimmed());
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stdout().lock(),
+                "  {} {url}",
+                "link not opening?".dimmed()
+            );
         }
     })?;
     let token = exchange_code(config, &code, &verifier, &redirect_uri)?;
@@ -487,10 +550,10 @@ pub fn add_account(
     })
 }
 
-fn random_urlsafe(len: usize) -> String {
+fn random_urlsafe(len: usize) -> Result<String> {
     let mut buf = vec![0u8; len];
-    util::fill_random(&mut buf);
-    URL_SAFE_NO_PAD.encode(buf)
+    util::fill_random(&mut buf)?;
+    Ok(URL_SAFE_NO_PAD.encode(buf))
 }
 
 fn wait_for_callback(
@@ -505,6 +568,12 @@ fn wait_for_callback(
     let mut shown_remaining = None;
     let mut line_visible = false;
     loop {
+        if util::interrupted() {
+            if line_visible {
+                ui::clear_progress();
+            }
+            bail!("sign-in interrupted by user");
+        }
         let elapsed = start.elapsed();
         if elapsed >= timeout {
             if line_visible {
@@ -566,12 +635,24 @@ fn handle_callback_connection(
     expected_state: &str,
 ) -> Option<Result<String>> {
     stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
-    let mut buf = [0u8; 8192];
-    let n = stream.read(&mut buf).ok()?;
-    if n == 0 {
+    // Read until the header block is complete; a single read can return a
+    // fragmented request line, which would look like a stray request.
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 2048];
+    loop {
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() >= 16384 {
+            break;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(_) => break,
+        }
+    }
+    if buf.is_empty() {
         return None;
     }
-    let request = String::from_utf8_lossy(&buf[..n]);
+    let request = String::from_utf8_lossy(&buf);
     let first = request.lines().next().unwrap_or("");
     let raw_target = first.split_whitespace().nth(1).unwrap_or("/");
     let (path, query) = match raw_target.split_once('?') {
@@ -598,16 +679,19 @@ fn handle_callback_connection(
             _ => {}
         }
     }
-    if let Some(err) = error {
-        let msg = error_desc.unwrap_or(err);
-        let _ = respond(&mut stream, 400, "Sign-in was cancelled or failed.");
-        return Some(Err(anyhow::anyhow!("Google sign-in failed: {msg}")));
-    }
+    // State is verified before the error parameter is honored: without this,
+    // any local process could abort an in-progress sign-in with a forged
+    // `?error=...` request to the loopback listener.
     if state.as_deref() != Some(expected_state) {
         // A stale tab, favicon request, or another local request must not abort
         // the sign-in that is still waiting for the real callback.
         let _ = respond(&mut stream, 400, "State mismatch. Please retry.");
         return None;
+    }
+    if let Some(err) = error {
+        let msg = error_desc.unwrap_or(err);
+        let _ = respond(&mut stream, 400, "Sign-in was cancelled or failed.");
+        return Some(Err(anyhow::anyhow!("Google sign-in failed: {msg}")));
     }
     let Some(code) = code else {
         let _ = respond(&mut stream, 400, "No authorization code received.");
@@ -650,33 +734,48 @@ fn exchange_code(
     redirect_uri: &str,
 ) -> Result<TokenData> {
     let id = config.oauth_client_id();
-    let secret = config.oauth_client_secret();
-    if id.is_empty() || secret.is_empty() {
+    let candidates = token_secret_candidates(config);
+    if id.is_empty() || candidates.is_empty() {
         bail!("could not detect Antigravity's OAuth client");
     }
-    let body = encode_form(&[
-        ("client_id", id.as_str()),
-        ("client_secret", secret.as_str()),
-        ("code", code),
-        ("code_verifier", verifier),
-        ("redirect_uri", redirect_uri),
-        ("grant_type", "authorization_code"),
-    ]);
-    let r = crate::http::request(
-        "POST",
-        TOKEN_URL,
-        &[
-            ("Content-Type", "application/x-www-form-urlencoded"),
-            ("User-Agent", UA),
-        ],
-        Some(body.as_str()),
-        30,
-    )
-    .context("exchanging authorization code")?;
-    let (status, text) = (r.status, r.body);
-    if !(200..300).contains(&status) {
-        let (_, msg) = parse_error(&text);
+    let mut last_error = String::new();
+    let mut text = String::new();
+    for secret in &candidates {
+        let body = encode_form(&[
+            ("client_id", id.as_str()),
+            ("client_secret", secret.as_str()),
+            ("code", code),
+            ("code_verifier", verifier),
+            ("redirect_uri", redirect_uri),
+            ("grant_type", "authorization_code"),
+        ]);
+        let r = crate::http::request(
+            "POST",
+            TOKEN_URL,
+            &[
+                ("Content-Type", "application/x-www-form-urlencoded"),
+                ("User-Agent", UA),
+            ],
+            Some(body.as_str()),
+            Duration::from_secs(30),
+        )
+        .context("exchanging authorization code")?;
+        if (200..300).contains(&r.status) {
+            mark_working_secret(secret);
+            text = r.body;
+            break;
+        }
+        // Wrong guessed secret: try the next candidate.
+        if error_code(&r.body) == "invalid_client" {
+            let (_, msg) = parse_error(&r.body);
+            last_error = msg;
+            continue;
+        }
+        let (_, msg) = parse_error(&r.body);
         bail!("token exchange failed: {msg}");
+    }
+    if text.is_empty() {
+        bail!("token exchange failed: {last_error}");
     }
     let t: TokenResponse = serde_json::from_str(&text).context("parsing token response")?;
     if t.refresh_token.is_none() {
@@ -693,6 +792,13 @@ fn exchange_code(
     })
 }
 
+/// Resolve the email an access token belongs to via Google's userinfo
+/// endpoint. Used to identity-check legacy credentials that carry no
+/// embedded email before they are installed as the active account.
+pub fn verify_access_token_email(access_token: &str) -> Result<String> {
+    Ok(fetch_userinfo(access_token)?.email)
+}
+
 fn fetch_userinfo(access_token: &str) -> Result<UserInfo> {
     let r = crate::http::request(
         "GET",
@@ -702,7 +808,7 @@ fn fetch_userinfo(access_token: &str) -> Result<UserInfo> {
             ("User-Agent", UA),
         ],
         None,
-        30,
+        Duration::from_secs(30),
     )
     .context("fetching Google user info")?;
     let (status, text) = (r.status, r.body);

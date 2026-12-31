@@ -7,9 +7,23 @@ use std::time::Duration;
 
 use crate::util;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Credential {
     pub value: Value,
+}
+
+impl std::fmt::Debug for Credential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never render secret material: token JSON must not reach logs.
+        let keys: Vec<&str> = self
+            .value
+            .as_object()
+            .map(|object| object.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        f.debug_struct("Credential")
+            .field("keys", &keys)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Credential {
@@ -53,7 +67,14 @@ impl Credential {
             .get("id_token_email")
             .and_then(Value::as_str)
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty() && !s.ends_with("@example.com"))
+            .filter(|s| !s.is_empty() && !s.to_ascii_lowercase().ends_with("@example.com"))
+    }
+
+    /// Whether this credential carries a usable embedded address. Callers on
+    /// identity-sensitive paths (installing a credential as active) must
+    /// verify through the language server when this is false.
+    pub fn email_known(&self) -> bool {
+        self.email().is_some()
     }
 
     /// Whether this credential is allowed to represent `email`.
@@ -62,20 +83,20 @@ impl Credential {
     /// compatibility; a known address must match.
     pub fn belongs_to(&self, email: &str) -> bool {
         self.email()
-            .map(|saved| saved.eq_ignore_ascii_case(email))
+            .map(|saved| saved.eq_ignore_ascii_case(email.trim()))
             .unwrap_or(true)
     }
 
     pub fn expires_at(&self) -> Option<i64> {
-        self.token()
-            .and_then(|t| t.get("expiry"))
-            .and_then(Value::as_str)
-            .and_then(util::parse_rfc3339)
+        let expiry = self.token()?.get("expiry")?;
+        expiry
+            .as_i64()
+            .or_else(|| expiry.as_str().and_then(util::parse_rfc3339))
     }
 
     pub fn is_expiring(&self, within: Duration) -> bool {
         match self.expires_at() {
-            Some(exp) => exp <= util::now_ts() + within.as_secs() as i64,
+            Some(exp) => exp <= util::now_ts().saturating_add(within.as_secs() as i64),
             None => true,
         }
     }
@@ -95,7 +116,7 @@ impl Credential {
         {
             self.value["token"] = json!({});
         }
-        let expiry = util::now_ts() + expires_in.max(1);
+        let expiry = util::now_ts().saturating_add(expires_in.max(1));
         self.value["token"]["access_token"] = json!(access_token);
         self.value["token"]["token_type"] = json!("Bearer");
         self.value["token"]["expires_in"] = json!(expires_in.max(1));
@@ -112,7 +133,8 @@ impl Credential {
                 .as_ref()
                 .and_then(|c| c.get("email"))
                 .and_then(Value::as_str)
-                .map(str::to_string);
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
             let name = claims
                 .as_ref()
                 .and_then(|c| c.get("name"))
@@ -133,8 +155,16 @@ impl Credential {
 
 pub fn decode_jwt_payload(token: &str) -> Option<Value> {
     let payload = token.split('.').nth(1)?;
-    let bytes = URL_SAFE_NO_PAD.decode(payload).ok()?;
+    // Accept padded base64url too: some issuers emit `=` padding.
+    let bytes = URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')).ok()?;
     serde_json::from_slice(&bytes).ok()
+}
+
+/// Canonical key for email identity: trimmed, ASCII-lowercased. Used for
+/// vault lookups, keyring usernames, and state-cache keys alike so the same
+/// address cannot produce divergent identities across subsystems.
+pub fn normalize_email(email: &str) -> String {
+    email.trim().to_ascii_lowercase()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -184,15 +214,17 @@ impl SavedAccount {
 
 impl Vault {
     pub fn find_email(&self, email: &str) -> Option<&SavedAccount> {
+        let key = normalize_email(email);
         self.accounts
             .iter()
-            .find(|a| a.email.eq_ignore_ascii_case(email))
+            .find(|a| normalize_email(&a.email) == key)
     }
 
     pub fn find_email_mut(&mut self, email: &str) -> Option<&mut SavedAccount> {
+        let key = normalize_email(email);
         self.accounts
             .iter_mut()
-            .find(|a| a.email.eq_ignore_ascii_case(email))
+            .find(|a| normalize_email(&a.email) == key)
     }
 
     pub fn upsert(&mut self, mut account: SavedAccount) -> bool {
@@ -231,6 +263,118 @@ fn unique_match(accounts: &[SavedAccount], matches: Vec<usize>, query: &str) -> 
     }
 }
 
+/// How strongly an account matched a free-text query, best first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MatchTier {
+    /// Whole address, case-insensitive.
+    ExactEmail,
+    /// Whole local part (`name` in `name@domain`).
+    ExactLocal,
+    /// Address or local part starts with the query.
+    Prefix,
+    /// Query appears anywhere in the local part, address, or display name
+    /// (so `ag spam` finds every `…spam…` account).
+    Contains,
+    /// Query is a subsequence of the local part or display name
+    /// (so `ag rohityadavspam` finds `rohityadav.spam@…`).
+    Fuzzy,
+}
+
+/// One ranked match: account index, winning tier, and a secondary score
+/// (lower is closer; span/length based, only compared within a tier).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AccountMatch {
+    pub index: usize,
+    pub tier: MatchTier,
+    pub score: (i64, i64),
+}
+
+fn subsequence_span(needle: &[char], haystack: &[char]) -> Option<i64> {
+    let mut first = None;
+    let mut pos = 0usize;
+    for &ch in needle {
+        let mut found = None;
+        while pos < haystack.len() {
+            if haystack[pos] == ch {
+                found = Some(pos);
+                pos += 1;
+                break;
+            }
+            pos += 1;
+        }
+        let at = found?;
+        first.get_or_insert(at);
+    }
+    Some((pos - 1 - first.unwrap_or(0)) as i64)
+}
+
+/// Rank accounts against a free-text query, best matches first. All-digit
+/// queries are *not* handled here — serial numbers are indexes only (see
+/// `resolve_index`) and never fall through to text matching.
+pub fn rank_matches(accounts: &[SavedAccount], query: &str) -> Vec<AccountMatch> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() || q.chars().all(|c| c.is_ascii_digit()) {
+        return Vec::new();
+    }
+    let needle: Vec<char> = q.chars().collect();
+    let mut out = Vec::new();
+    for (index, account) in accounts.iter().enumerate() {
+        let email = account.email.trim().to_lowercase();
+        let local = email.split('@').next().unwrap_or("").to_string();
+        let name = account.name.as_deref().unwrap_or("").trim().to_lowercase();
+        let local_len = local.chars().count() as i64;
+        let m = if email == q {
+            Some((MatchTier::ExactEmail, (0, local_len)))
+        } else if local == q {
+            Some((MatchTier::ExactLocal, (0, local_len)))
+        } else if email.starts_with(&q) || local.starts_with(&q) {
+            Some((MatchTier::Prefix, (0, local_len)))
+        } else if let Some(pos) = local.find(&q) {
+            Some((MatchTier::Contains, (pos as i64, local_len)))
+        } else if email.contains(&q) {
+            Some((MatchTier::Contains, (64, local_len)))
+        } else if !name.is_empty() && name.contains(&q) {
+            Some((MatchTier::Contains, (128, local_len)))
+        } else if needle.len() >= 2 {
+            let local_chars: Vec<char> = local.chars().collect();
+            let name_chars: Vec<char> = name.chars().collect();
+            let fuzzy = [(&local_chars, local_len), (&name_chars, 1024)]
+                .iter()
+                .filter_map(|(text, len)| subsequence_span(&needle, text).map(|span| (span, *len)))
+                .min();
+            fuzzy.map(|score| (MatchTier::Fuzzy, score))
+        } else {
+            None
+        };
+        if let Some((tier, score)) = m {
+            out.push(AccountMatch { index, tier, score });
+        }
+    }
+    out.sort_by(|a, b| {
+        a.tier
+            .cmp(&b.tier)
+            .then_with(|| a.score.cmp(&b.score))
+            .then_with(|| a.index.cmp(&b.index))
+    });
+    out
+}
+
+/// The candidate indexes tied at the best rank (after tier + fuzzy score),
+/// in display order. Empty when nothing matched.
+pub fn best_match_candidates(accounts: &[SavedAccount], query: &str) -> Vec<usize> {
+    let ranked = rank_matches(accounts, query);
+    let Some(first) = ranked.first() else {
+        return Vec::new();
+    };
+    ranked
+        .iter()
+        .filter(|m| {
+            m.tier == first.tier && (first.tier != MatchTier::Fuzzy || m.score == first.score)
+        })
+        .map(|m| m.index)
+        .collect()
+}
+
 pub fn resolve_index(accounts: &[SavedAccount], query: &str) -> Result<usize> {
     let q = query.trim();
     if q.is_empty() {
@@ -247,35 +391,11 @@ pub fn resolve_index(accounts: &[SavedAccount], query: &str) -> Result<usize> {
         }
         return Ok(n - 1);
     }
-    let matching = |predicate: &dyn Fn(&SavedAccount) -> bool| -> Vec<usize> {
-        accounts
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| predicate(a))
-            .map(|(i, _)| i)
-            .collect()
-    };
-
-    let matches = matching(&|a| a.email.eq_ignore_ascii_case(q));
-    if !matches.is_empty() {
-        return unique_match(accounts, matches, q);
+    let matches = best_match_candidates(accounts, q);
+    if matches.is_empty() {
+        bail!("no account matches '{q}'. Run `ag` to see saved accounts.");
     }
-    let matches = matching(&|a| {
-        a.email
-            .split('@')
-            .next()
-            .unwrap_or("")
-            .eq_ignore_ascii_case(q)
-    });
-    if !matches.is_empty() {
-        return unique_match(accounts, matches, q);
-    }
-    let lower = q.to_lowercase();
-    let matches = matching(&|a| a.email.to_lowercase().starts_with(&lower));
-    match matches.as_slice() {
-        [] => bail!("no account matches '{q}'. Run `ag` to see saved accounts."),
-        _ => unique_match(accounts, matches, q),
-    }
+    unique_match(accounts, matches, q)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -443,13 +563,20 @@ pub struct AccountCache {
     pub token_expires_at: Option<i64>,
 }
 
+/// State schema version written by this release. Files with a higher
+/// version are rejected at load instead of silently dropping unknown fields.
+pub const STATE_VERSION: u32 = 1;
+
 impl State {
     pub fn cache_for(&mut self, email: &str) -> &mut AccountCache {
-        self.accounts.entry(email.to_lowercase()).or_default()
+        self.accounts.entry(normalize_email(email)).or_default()
     }
 
     pub fn get_cache(&self, email: &str) -> Option<&AccountCache> {
-        self.accounts.get(&email.to_lowercase())
+        self.accounts
+            .get(&normalize_email(email))
+            // Back-compat: older files used full Unicode lowercase keys.
+            .or_else(|| self.accounts.get(&email.trim().to_lowercase()))
     }
 }
 
@@ -790,6 +917,36 @@ mod tests {
         let numeric = vec![account("7seven@example.com", 0)];
         let error = resolve_index(&numeric, "7").unwrap_err().to_string();
         assert!(error.contains("no account 7"), "{error}");
+    }
+
+    #[test]
+    fn contains_and_fuzzy_matching() {
+        let accounts = vec![
+            account("rohityadav.spam@gmail.com", 0),
+            account("rohitkumar.spam@gmail.com", 1),
+            account("other@work.example", 2),
+        ];
+        // "spam" is contained in two local parts: ambiguous at Contains tier.
+        let ranked = rank_matches(&accounts, "spam");
+        assert_eq!(ranked.len(), 2);
+        assert!(ranked.iter().all(|m| m.tier == MatchTier::Contains));
+        assert!(
+            resolve_index(&accounts, "spam")
+                .unwrap_err()
+                .to_string()
+                .contains("ambiguous")
+        );
+        // Unique contains resolves directly.
+        assert_eq!(resolve_index(&accounts, "kumar.spam").unwrap(), 1);
+        // Fuzzy subsequence (missing dot) resolves to the closest account.
+        assert_eq!(resolve_index(&accounts, "rohityadavspam").unwrap(), 0);
+        assert_eq!(resolve_index(&accounts, "rohitkumarspam").unwrap(), 1);
+        // Name substring participates in Contains.
+        let mut named = account("x@work.example", 0);
+        named.name = Some("Smart Pulchowk".into());
+        assert_eq!(resolve_index(&[named], "pulchowk").unwrap(), 0);
+        // Digits never reach text matching.
+        assert!(rank_matches(&accounts, "2").is_empty());
     }
 
     #[test]

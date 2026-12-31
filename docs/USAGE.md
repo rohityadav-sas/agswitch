@@ -17,9 +17,14 @@ ag next             # switch to the next account in order
 ag next -s quota    # cycle accounts ordered by highest available quota
 ```
 
-`ag` accepts a list number, full e-mail, local part, or a prefix that matches
-exactly one account. Ambiguous prefixes list the candidates instead of guessing.
-Numbers stay tied to the saved account list, shown in the `#` column.
+`ag` accepts a list number, full e-mail, local part, a prefix, or a
+substring/fuzzy match (e.g. `ag spam` or `ag rohityadavspam`). Matching runs
+in tiers — exact address, exact local part, prefix, substring (including
+display name), then subsequence — and the best tier wins. If several
+accounts match at the best tier, `ag` lists them and asks which to switch
+to (enter a list number or `q`; in non-interactive shells it errors with
+the candidates instead). Numbers stay tied to the saved account list, shown
+in the `#` column, and are never reinterpreted as text matches.
 
 ## Reading the table
 
@@ -131,6 +136,15 @@ Adding an account that is already saved refreshes its stored credentials and
 keeps its position in the list. Use this to repair an expired or invalid saved
 credential.
 
+Some Google accounts are flagged by the quota API as `VALIDATION_REQUIRED`
+("Verify your account to continue") and will not work until re-verified.
+`ag add` detects this after saving and completes it in one go: it drives
+Antigravity to its sign-in screen, opens Google's verification page in your
+browser, then waits (up to 5 minutes) for verification to finish before
+reporting success. Complete both the browser verification and any in-app
+sign-in prompt. If the wait times out, finish verification in the browser
+and run `ag add` again.
+
 `ag add --many` prompts `↵ add another · q to finish` after each account. Press
 Enter to add another, or `q` (or Ctrl-D) to finish.
 
@@ -201,7 +215,10 @@ ag update           # download, verify, and install the latest release
 `ag-linux-x86_64` asset, verifies it against `SHA256SUMS`, and replaces the
 running executable. Accounts, config, and cached quota data are left alone. It
 refuses corrupt downloads and fails cleanly when the install directory is not
-writable.
+writable. Note the checksum file is unsigned and served from the same
+release: it guarantees integrity against corruption/mixed transfers, while
+authenticity rests on the TLS connection to GitHub and control of the
+release itself.
 
 ## Flags and subcommands
 
@@ -242,10 +259,10 @@ writable.
 
 ## Platform support
 
-Linux x86_64 is the only officially supported release target. Official assets
-do not include ARM64 or Windows builds; build from source if you need another
-platform. Historical releases may still contain a Windows binary, but it is no
-longer built, tested, or updated.
+Linux x86_64 is the only supported platform. Windows support has been
+removed entirely (source, CI, and release assets); binaries from historical
+releases may still exist but are unsupported. ARM64 is not a release target
+either; build from source if you need another platform.
 
 ## Files
 
