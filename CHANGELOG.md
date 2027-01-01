@@ -1,5 +1,21 @@
 # Changelog
 
+## 3.5.0 - 2027-01-01
+
+### Added
+
+- Windows x64 support for Antigravity Desktop with Unified Google Login.
+  The active account uses Windows Credential Manager. Saved accounts and
+  the recovery index use per-user DPAPI encryption.
+- Native process detection, restart and verification in the current desktop
+  session, plus PowerShell installation instructions and Windows self-update.
+- Windows CI, isolated account switching tests and an opt-in desktop test.
+- Windows switches now ask the running Antigravity IDE backend to reread the
+  session and verify its account. The built-in panel refreshes the native
+  status bar without installing an extension or restarting the IDE.
+- Windows IDE onboarding runs in the background after the switch succeeds.
+  Set `skip_onboarding` to false to leave the dialog open.
+
 ## 3.4.0 - 2026-12-31
 
 ### Removed

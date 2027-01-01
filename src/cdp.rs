@@ -88,7 +88,7 @@ fn devtools_active_port(args: &[String]) -> Option<u16> {
             dir = Some(std::path::PathBuf::from(next));
         }
     }
-    let dir = dir.unwrap_or_else(|| crate::util::home_dir().join(".config").join("Antigravity"));
+    let dir = dir.unwrap_or_else(crate::onboarding::profile_dir);
     let text = std::fs::read_to_string(dir.join("DevToolsActivePort")).ok()?;
     text.lines().next()?.trim().parse::<u16>().ok()
 }

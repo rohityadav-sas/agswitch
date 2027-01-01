@@ -52,6 +52,12 @@ fn storage_path(args: &[String]) -> Result<PathBuf> {
     if let Some(dir) = user_data_dir(args) {
         return Ok(dir.join("app_storage.json"));
     }
+    Ok(profile_dir().join("app_storage.json"))
+}
+pub fn profile_dir() -> PathBuf {
+    #[cfg(windows)]
+    let config = crate::windows::roaming();
+    #[cfg(unix)]
     // Absolute XDG_CONFIG_HOME wins; empty/relative values are ignored (XDG
     // spec) and home_dir() itself falls back env -> passwd entry.
     let config = std::env::var_os("XDG_CONFIG_HOME")
@@ -59,10 +65,10 @@ fn storage_path(args: &[String]) -> Result<PathBuf> {
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .unwrap_or_else(|| crate::util::home_dir().join(".config"));
-    Ok(config.join("Antigravity").join("app_storage.json"))
+    config.join("Antigravity")
 }
 
-fn user_data_dir(args: &[String]) -> Option<PathBuf> {
+pub(crate) fn user_data_dir(args: &[String]) -> Option<PathBuf> {
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         if let Some(value) = arg.strip_prefix("--user-data-dir=") {
@@ -99,7 +105,11 @@ fn read_storage(path: &Path) -> Result<Value> {
 fn write_storage(path: &Path, value: &Value) -> Result<()> {
     // Shared atomic writer: exclusive temp, cleanup on error, dir fsync.
     // Preserve the app file's existing permissions when there is one.
+    #[cfg(windows)]
+    let mode = 0o600;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+    #[cfg(unix)]
     let mode = fs::metadata(path)
         .map(|meta| meta.permissions().mode() & 0o777)
         .unwrap_or(0o600);

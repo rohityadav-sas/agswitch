@@ -785,7 +785,9 @@ pub fn print_switch(outcome: &SwitchOutcome) {
         );
         return;
     }
-    let note = if !outcome.app_was_running {
+    let note = if outcome.ide_running && !outcome.app_was_running {
+        "IDE account verified"
+    } else if !outcome.app_was_running {
         "applies on next launch"
     } else if outcome.hot_swap {
         if outcome.ui_reloaded {
@@ -811,6 +813,9 @@ pub fn print_switch(outcome: &SwitchOutcome) {
 }
 
 pub fn terminal_width() -> usize {
+    #[cfg(windows)]
+    use crate::windows::console_size as ioctl_size;
+    #[cfg(unix)]
     fn ioctl_size() -> Option<(usize, usize)> {
         let mut size: libc::winsize = unsafe { std::mem::zeroed() };
         let rc = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut size) };
@@ -832,10 +837,17 @@ pub fn terminal_width() -> usize {
 }
 
 pub fn terminal_height() -> Option<usize> {
-    let mut size: libc::winsize = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut size) };
-    if rc == 0 && size.ws_row > 0 {
-        return Some(size.ws_row as usize);
+    #[cfg(windows)]
+    if let Some((_, rows)) = crate::windows::console_size() {
+        return Some(rows);
+    }
+    #[cfg(unix)]
+    {
+        let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut size) };
+        if rc == 0 && size.ws_row > 0 {
+            return Some(size.ws_row as usize);
+        }
     }
     std::env::var("LINES")
         .ok()

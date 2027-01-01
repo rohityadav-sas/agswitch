@@ -158,12 +158,14 @@ ag remove work --yes   # skip the confirmation prompt
 `ag remove` resolves the account the same way as switching and asks for
 confirmation unless `-y`/`--yes` is passed. Non-interactive shells require
 `-y`. Switch away from the active account before removing it. Removal clears the account’s cached data.
-Removing an account deletes its saved credential from the keyring and its entry
+Removing an account deletes its saved credential from the vault and its entry
 from the local account list.
 
 ## Switching behavior
 
-The active Google credential lives in the keyring item
+On Windows, the active credential is the generic Credential Manager item `gemini:antigravity-unified`. Saved accounts use Windows DPAPI as described below.
+
+On Linux, the active Google credential lives in the keyring item
 `service=gemini, username=antigravity`. Each saved account's credential lives
 in its own keyring entry (`service=agswitch, username=account:<email>`).
 Order and credential hashes live in `~/.local/share/agswitch/accounts.json`,
@@ -196,14 +198,15 @@ account again. If startup, verification or saving fails after the keyring change
 
 A completed switch prints `✓ <email> · <seconds>` with a note such as
 `window refreshed`, `switched in place`, `LS restarted`, or `keyring updated`.
-Switching to the account that is already active prints `✓ <email> already
-active` and does nothing.
+Selecting the active account updates its saved credential and usage metadata
+without restarting the application.
 
 Before reloading the window, `ag` marks the target account as having seen
 Antigravity's post-onboarding terms modal in its `app_storage.json`. This is
 equivalent to clicking Continue with both optional boxes unchecked and keeps
 the modal from appearing on every switch. Write failures print a one-time
-warning to stderr.
+warning to stderr. Set `"skip_onboarding": false` in the configuration to
+let the desktop handle the modal itself.
 
 ## Updating
 
@@ -211,8 +214,8 @@ warning to stderr.
 ag update           # download, verify, and install the latest release
 ```
 
-`ag update` finds the latest GitHub release, downloads the single
-`ag-linux-x86_64` asset, verifies it against `SHA256SUMS`, and replaces the
+`ag update` finds the latest GitHub release, downloads the matching
+`ag-linux-x86_64` or `ag-windows-x86_64.exe` asset, verifies it against `SHA256SUMS`, and replaces the
 running executable. Accounts, config, and cached quota data are left alone. It
 refuses corrupt downloads and fails cleanly when the install directory is not
 writable. Note the checksum file is unsigned and served from the same
@@ -252,19 +255,96 @@ release itself.
   switch still completes (`switched in place`).
 - **`ag next` used old quota order:** it sorts from the cached table. Run `ag`
   or `ag -r` first to refresh.
-- **`ag update` cannot write the binary:** reinstall with `install.sh` or run
+- **`ag update` cannot write the binary:** reinstall in a user-writable directory or run
   `ag update` with permission to write the install directory.
-- **Antigravity not found:** `ag` looks at `/usr/bin/antigravity-app` and
+- **Antigravity not found on Linux:** `ag` looks at `/usr/bin/antigravity-app` and
   `/opt/antigravity-app/antigravity`; set `AGSWITCH_APP_BINARY` to override.
 
 ## Platform support
 
-Linux x86_64 is the only supported platform. Windows support has been
-removed entirely (source, CI, and release assets); binaries from historical
-releases may still exist but are unsupported. ARM64 is not a release target
-either; build from source if you need another platform.
+Linux and Windows x86_64 are release targets. On Windows use a current
+Windows 10 or 11 installation with the system `curl.exe`, Windows PowerShell
+and the unified-session version of Antigravity Desktop. Run as an ordinary
+user in the same session as the app, including on Remote Desktop.
 
-## Files
+The default executable is `%LOCALAPPDATA%\Programs\Antigravity\Antigravity.exe`
+or `%ProgramFiles%\Antigravity\Antigravity.exe`. For a custom installation,
+set `$env:AGSWITCH_APP_BINARY` to the full path of the desktop executable.
+The language server is located under `resources\bin\language_server.exe`.
+
+| Windows path | Purpose |
+| --- | --- |
+| `%APPDATA%\agswitch\config.json` | Configuration and optional OAuth overrides |
+| `%LOCALAPPDATA%\agswitch` | Account metadata, quota cache, restart history and lock |
+| `%LOCALAPPDATA%\agswitch\vault` | Per-user DPAPI-encrypted credentials and index backup |
+| `%APPDATA%\Antigravity` | Antigravity profile unless overridden by its launch arguments |
+| `%USERPROFILE%\.gemini\antigravity-unified-session` | Empty marker that tells the desktop to load the unified credential |
+
+If a previously saved account can read quota but the desktop cannot load
+the account, run `ag add` again and select that same address. The Windows
+login requests the unified API permission needed by Antigravity Desktop.
+
+The vault belongs to the Windows user who saved it. Copying the directory
+to another machine is not a supported way to transfer accounts.
+
+### Antigravity IDE on Windows
+
+For a custom IDE installation set
+`$env:AGSWITCH_IDE_BINARY` to the full path of `Antigravity IDE.exe`.
+
+With the IDE open, run `ag next`. The CLI asks the IDE's
+`%USERPROFILE%\.gemini\bin\agy.exe` backend to reread the credential
+and checks its reported email. No separate extension is needed. On IDE 2.10.0,
+the built-in panel rerenders when its display settings change. To trigger
+that event, ag temporarily sets `antigravity.showInstanceHeader` in the
+IDE user data directory's `User/settings.json` for about half a second.
+It locks out other writers and restores the original bytes, or deletes the
+temporary file if none existed. An abrupt process termination during that
+interval could leave the display setting in place. The panel reloads, so
+finish any drafts there first. The IDE window stays open.
+
+The CLI returns after verifying the backend email and saving the switch.
+With the default `skip_onboarding` setting, a short-lived background process
+uses Windows UI Automation to check the signed-in label and dismiss
+**Before you get started** in the Agent and Settings views. The dialog may
+appear briefly. The helper only presses Continue when it recognizes the
+English dialog and both optional boxes are unchecked. A later switch cancels
+the old helper. The helper may retry the display setting once for 1.2 seconds
+if the label is stale and `ui_reload` is enabled.
+
+Keep the IDE panel and status bar visible. Set `"skip_onboarding": false`
+in the existing version 1 configuration to handle onboarding manually.
+With a locked file, a different settings
+profile or an incompatible IDE build, the label may stay stale. Run the same
+account number again to retry. Set `ui_reload` to false to disable the
+settings change and panel refresh.
+
+### Windows tests
+
+Run `cargo test --locked` for the isolated switch test. It uses synthetic
+accounts and a temporary Credential Manager target. To check a real desktop,
+sign in, close Antigravity and run
+`cargo test --locked windows_desktop_smoke -- --ignored`. This opens the app,
+checks the signed-in identity through the language server, restarts it,
+checks again and closes it.
+
+To test real accounts, save them with `ag add`, check that `ag -r`
+shows at least two healthy accounts and close Antigravity. The following
+opt-in test cycles through all saved accounts with `ag next`, then
+switches while closed and checks the next launch. It checks the desktop
+identity, Credential Manager and live quota after each switch and attempts
+to restore the starting account before exiting.
+Leave Antigravity IDE open during this test to
+also check its original backend PID, identity, live quota and panel
+refresh errors. Check the visible status bar separately.
+
+```powershell
+cargo build --locked --release
+$env:AG_TEST_EXE = (Resolve-Path .\target\release\ag.exe).Path
+cargo test --locked windows_live_roundtrip -- --ignored --nocapture
+```
+
+## Linux files
 
 | Path | Purpose |
 | --- | --- |

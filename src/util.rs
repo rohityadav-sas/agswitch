@@ -1,3 +1,5 @@
+#[cfg(windows)]
+pub use crate::windows::*;
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -9,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+#[cfg(unix)]
 pub const APP_BINARY: &str = "/usr/bin/antigravity-app";
 
 pub const SIGTERM: i32 = 15;
@@ -104,9 +107,11 @@ pub fn pad_left_visible(s: &str, width: usize) -> String {
     let w = visible_width(s);
     format!("{}{s}", " ".repeat(width.saturating_sub(w)))
 }
+#[cfg(unix)]
 pub const APP_FALLBACK_BINARY: &str = "/opt/antigravity-app/antigravity";
 pub const DAEMON_DIR_REL: &str = ".gemini/antigravity/daemon";
 
+#[cfg(unix)]
 fn xdg_dir(var: &str, fallback_rel: &str) -> PathBuf {
     // Per the XDG spec, relative (or empty) values are invalid and ignored.
     std::env::var_os(var)
@@ -116,6 +121,7 @@ fn xdg_dir(var: &str, fallback_rel: &str) -> PathBuf {
         .unwrap_or_else(|| home_dir().join(fallback_rel))
 }
 
+#[cfg(unix)]
 pub fn home_dir() -> PathBuf {
     if let Some(v) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
         let path = PathBuf::from(v);
@@ -131,6 +137,7 @@ pub fn home_dir() -> PathBuf {
     PathBuf::from(".")
 }
 
+#[cfg(unix)]
 fn passwd_home() -> Option<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
     unsafe {
@@ -153,14 +160,17 @@ fn passwd_home() -> Option<PathBuf> {
     }
 }
 
+#[cfg(unix)]
 pub fn config_dir() -> PathBuf {
     xdg_dir("XDG_CONFIG_HOME", ".config").join("agswitch")
 }
 
+#[cfg(unix)]
 pub fn cache_dir() -> PathBuf {
     xdg_dir("XDG_CACHE_HOME", ".cache").join("agswitch")
 }
 
+#[cfg(unix)]
 pub fn data_dir() -> PathBuf {
     xdg_dir("XDG_DATA_HOME", ".local/share").join("agswitch")
 }
@@ -192,6 +202,7 @@ pub fn daemon_dir() -> PathBuf {
 pub fn ensure_layout() -> Result<()> {
     // Cheap per-process cache: the three dirs only change if the environment
     // changes mid-process (tests), so key the cache on the resolved paths.
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::sync::Mutex;
     static ENSURED: Mutex<Option<(PathBuf, PathBuf, PathBuf)>> = Mutex::new(None);
@@ -204,6 +215,7 @@ pub fn ensure_layout() -> Result<()> {
     }
     for dir in [&dirs.0, &dirs.1, &dirs.2] {
         fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        #[cfg(unix)]
         let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
     }
     let mut cached = ENSURED.lock().unwrap_or_else(|e| e.into_inner());
@@ -261,6 +273,7 @@ pub fn now_rfc3339() -> String {
     format_rfc3339(dur.as_secs() as i64, dur.subsec_nanos())
 }
 
+#[cfg(unix)]
 pub fn fill_random(buf: &mut [u8]) -> Result<()> {
     // Fail closed: OAuth state/PKCE material must never degrade to a
     // predictable PRNG when the system RNG is unavailable.
@@ -286,10 +299,12 @@ pub fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 }
 
 pub fn write_atomic(path: &Path, data: &[u8], mode: u32) -> Result<()> {
+    #[cfg(unix)]
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
+        #[cfg(unix)]
         let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
     }
     // Exclusive-create temp under a per-process counter + pid: never follow a
@@ -299,12 +314,17 @@ pub fn write_atomic(path: &Path, data: &[u8], mode: u32) -> Result<()> {
     let tmp = path.with_extension(format!("tmp.{}-{n}", std::process::id()));
     let write_result = (|| -> Result<()> {
         let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true).mode(mode);
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(mode);
+        #[cfg(windows)]
+        let _ = mode;
         let mut file = opts.open(&tmp)?;
         file.write_all(data)?;
         file.sync_all()?;
         drop(file);
         fs::rename(&tmp, path)?;
+        #[cfg(unix)]
         let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
         Ok(())
     })();
@@ -433,9 +453,18 @@ pub fn app_version() -> String {
             if let Some(v) = daemon_ls_version() {
                 return v;
             }
+            #[cfg(windows)]
+            if let Ok(path) = app_binary_path()
+                && let Some(root) = path.parent()
+                && let Some(v) = asar_package_version(&root.join("resources/app.asar"))
+            {
+                return v;
+            }
+            #[cfg(unix)]
             if let Some(v) = rpm_version() {
                 return v;
             }
+            #[cfg(unix)]
             if let Some(v) =
                 asar_package_version(Path::new("/opt/antigravity-app/resources/app.asar"))
             {
@@ -458,6 +487,7 @@ pub fn daemon_ls_version() -> Option<String> {
     None
 }
 
+#[cfg(unix)]
 fn rpm_version() -> Option<String> {
     let out = Command::new("rpm")
         .args(["-q", "--qf", "%{VERSION}", "antigravity-app"])
@@ -488,7 +518,10 @@ fn asar_package_version(path: &Path) -> Option<String> {
     }
     let json: serde_json::Value = serde_json::from_slice(&header[8..8 + json_len]).ok()?;
     let entry = find_asar_entry(&json, "package.json")?;
-    let size: u64 = entry.get("size")?.as_str()?.parse().ok()?;
+    let size: u64 = entry
+        .get("size")?
+        .as_u64()
+        .or_else(|| entry.get("size")?.as_str()?.parse().ok())?;
     let offset: u64 = entry.get("offset")?.as_str()?.parse().ok()?;
     if size > 1024 * 1024 {
         return None;
@@ -587,6 +620,7 @@ pub fn current_daemon() -> Option<DaemonInfo> {
 /// Guard against PID reuse: a stale hub file whose pid now belongs to an
 /// unrelated process must not be trusted. When the cmdline is unreadable
 /// (permissions), fall back to liveness alone.
+#[cfg(unix)]
 fn pid_looks_like_ls(pid: u32) -> bool {
     match proc_cmdline(pid) {
         Some(args) => args
@@ -596,6 +630,7 @@ fn pid_looks_like_ls(pid: u32) -> bool {
     }
 }
 
+#[cfg(unix)]
 pub fn pid_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
@@ -646,6 +681,7 @@ pub fn wait_for_new_daemon_excluding(excluded: &[u32], timeout: Duration) -> Res
     )
 }
 
+#[cfg(unix)]
 fn proc_cmdline(pid: u32) -> Option<Vec<String>> {
     let bytes = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
     let args: Vec<String> = bytes
@@ -656,6 +692,7 @@ fn proc_cmdline(pid: u32) -> Option<Vec<String>> {
     if args.is_empty() { None } else { Some(args) }
 }
 
+#[cfg(unix)]
 fn all_pids() -> Vec<u32> {
     fs::read_dir("/proc")
         .ok()
@@ -666,6 +703,7 @@ fn all_pids() -> Vec<u32> {
         .collect()
 }
 
+#[cfg(unix)]
 pub fn find_app_pids() -> Vec<u32> {
     let mut out = Vec::new();
     for pid in all_pids() {
@@ -714,6 +752,7 @@ pub fn find_app_pid() -> Option<u32> {
 /// preserve flags such as `--remote-debugging-port`. Real argv is preferred
 /// (arguments may contain spaces); Electron sometimes exposes the whole
 /// command line as one argv entry, which we then split on whitespace.
+#[cfg(unix)]
 pub fn app_args(pid: u32) -> Vec<String> {
     let Some(args) = proc_cmdline(pid) else {
         return Vec::new();
@@ -782,6 +821,7 @@ pub fn terminate_app(timeout: Duration) -> bool {
     remaining.is_empty()
 }
 
+#[cfg(unix)]
 pub fn find_ls_pid() -> Option<u32> {
     if let Some(d) = current_daemon() {
         return Some(d.pid);
@@ -803,6 +843,7 @@ pub fn find_ls_pid() -> Option<u32> {
     None
 }
 
+#[cfg(unix)]
 pub fn find_ls_binary() -> Option<PathBuf> {
     for pid in all_pids() {
         let Some(args) = proc_cmdline(pid) else {
@@ -822,6 +863,7 @@ pub fn find_ls_binary() -> Option<PathBuf> {
     None
 }
 
+#[cfg(unix)]
 pub fn send_signal(pid: u32, sig: i32) {
     if pid > 0 {
         unsafe {
@@ -830,6 +872,7 @@ pub fn send_signal(pid: u32, sig: i32) {
     }
 }
 
+#[cfg(unix)]
 fn app_binary_path() -> Result<PathBuf> {
     if let Some(path) = std::env::var_os("AGSWITCH_APP_BINARY") {
         let path = PathBuf::from(path);
@@ -853,6 +896,12 @@ pub fn launch_app_with_args(extra_args: &[String]) -> Result<u32> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000200);
+    }
+    #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         unsafe {
@@ -895,10 +944,12 @@ pub fn interrupted() -> bool {
     INTERRUPTED.load(Ordering::SeqCst)
 }
 
+#[cfg(unix)]
 extern "C" fn on_sigint(_sig: libc::c_int) {
     INTERRUPTED.store(true, Ordering::SeqCst);
 }
 
+#[cfg(unix)]
 pub fn install_sigint_handler() {
     unsafe {
         let handler: extern "C" fn(libc::c_int) = on_sigint;
@@ -910,11 +961,15 @@ pub fn lock_exclusive() -> Result<File> {
     ensure_layout()?;
     let mut options = OpenOptions::new();
     options.create(true).truncate(false).write(true);
+    #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
     let file = options.open(lock_path())?;
+    #[cfg(windows)]
+    lock_file(&file)?;
+    #[cfg(unix)]
     {
         use std::os::unix::io::AsRawFd;
         loop {

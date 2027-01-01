@@ -61,6 +61,7 @@ pub struct SwitchOutcome {
     pub hot_swap: bool,
     pub ui_reloaded: bool,
     pub app_was_running: bool,
+    pub ide_running: bool,
     pub already_active: bool,
     pub duration_ms: u128,
 }
@@ -891,8 +892,11 @@ fn handle_onboarding_write(result: Result<bool>, state: &mut State, email: &str)
     }
 }
 
-/// Always mark onboarding as accepted on switch so Antigravity skips the terms modal.
-fn mark_onboarding(state: &mut State, email: &str, args: &[String]) {
+/// Honor the profile preference on every switching path.
+fn mark_onboarding(config: &Config, state: &mut State, email: &str, args: &[String]) {
+    if !config.skip_onboarding {
+        return;
+    }
     let _ = handle_onboarding_write(crate::onboarding::mark_accepted(email, args), state, email);
 }
 
@@ -1032,6 +1036,8 @@ pub fn switch_to(
         .unwrap_or(false);
 
     if already_active {
+        let ide = crate::ide::Ide::discover(config.ui_reload);
+        ide.notify();
         // Still do the housekeeping a real switch would: repair a stale
         // onboarding modal, snapshot the active credential into the vault if
         // Antigravity rotated it, and refresh usage metadata. This makes
@@ -1039,18 +1045,21 @@ pub fn switch_to(
         let mut state = store::load_state()?;
         let app_pid = util::find_app_pid();
         let app_args = app_pid.map(util::app_args).unwrap_or_default();
-        mark_onboarding(&mut state, &target_email, &app_args);
+        mark_onboarding(config, &mut state, &target_email, &app_args);
         if let Some(cred) = &active
             && vault.accounts[idx].credential != cred.value
         {
             vault.accounts[idx].set_credential(cred);
         }
+        ide.verify(&target_email)?;
         finish_switch(&mut vault, &mut state, &target_email)?;
+        ide.after_switch(config);
         return Ok(SwitchOutcome {
             email: target_email,
             restarted: false,
             hot_swap: false,
             ui_reloaded: false,
+            ide_running: ide.running(),
             app_was_running: app_pid.is_some(),
             already_active: true,
             duration_ms: started.elapsed().as_millis(),
@@ -1157,19 +1166,34 @@ pub fn switch_to(
         stamp("vault saved");
     }
 
+    let ide = crate::ide::Ide::discover(config.ui_reload);
     with_switch_rollback(
-        || store::write_active_credential(&target),
-        || restore_previous(active.as_ref(), app_pid.is_some(), &app_args),
+        || {
+            store::write_active_credential(&target)?;
+            ide.notify();
+            Ok(())
+        },
+        || {
+            if config.skip_onboarding
+                && let Some(email) = active_email.as_deref()
+            {
+                let _ = crate::onboarding::mark_accepted(email, &app_args);
+            }
+            restore_previous(active.as_ref(), app_pid.is_some(), &app_args, &ide)
+        },
         |apply, mark_touched| {
             if app_pid.is_none() {
-                mark_onboarding(&mut state, &target_email, &app_args);
                 apply()?;
+                mark_onboarding(config, &mut state, &target_email, &app_args);
+                ide.verify(&target_email)?;
                 finish_switch(&mut vault, &mut state, &target_email)?;
+                ide.after_switch(config);
                 return Ok(SwitchOutcome {
                     email: target_email,
                     restarted: false,
                     hot_swap: false,
                     ui_reloaded: false,
+                    ide_running: ide.running(),
                     app_was_running: false,
                     already_active: false,
                     duration_ms: started.elapsed().as_millis(),
@@ -1183,8 +1207,10 @@ pub fn switch_to(
                 match fast_swap(d, active.as_ref(), apply, &target_email, mark_touched) {
                     Ok(()) => {
                         stamp("hot swap verified");
-                        mark_onboarding(&mut state, &target_email, &app_args);
+                        mark_onboarding(config, &mut state, &target_email, &app_args);
+                        ide.verify(&target_email)?;
                         finish_switch(&mut vault, &mut state, &target_email)?;
+                        ide.after_switch(config);
                         let ui_reloaded = if config.ui_reload {
                             match cdp::app_port(&app_args) {
                                 Some(port) => {
@@ -1214,6 +1240,7 @@ pub fn switch_to(
                             restarted: false,
                             hot_swap: true,
                             ui_reloaded,
+                            ide_running: ide.running(),
                             app_was_running: true,
                             already_active: false,
                             duration_ms: started.elapsed().as_millis(),
@@ -1230,7 +1257,7 @@ pub fn switch_to(
                 }
             }
 
-            mark_onboarding(&mut state, &target_email, &app_args);
+            mark_onboarding(config, &mut state, &target_email, &app_args);
             let restart_log = store::load_restarts();
             let recent = store::recent_kills(&restart_log);
             let old_ls = daemon.as_ref().map(|d| d.pid).or_else(util::find_ls_pid);
@@ -1298,7 +1325,9 @@ pub fn switch_to(
                 .context("the switch could not be verified")?;
             stamp("account verified");
 
+            ide.verify(&target_email)?;
             finish_switch(&mut vault, &mut state, &target_email)?;
+            ide.after_switch(config);
             restore_route(&route, &app_args, new_daemon.http_port);
             stamp("finished");
             Ok(SwitchOutcome {
@@ -1306,6 +1335,7 @@ pub fn switch_to(
                 restarted: true,
                 hot_swap: false,
                 ui_reloaded: true,
+                ide_running: ide.running(),
                 app_was_running: true,
                 already_active: false,
                 duration_ms: started.elapsed().as_millis(),
@@ -1585,7 +1615,7 @@ pub fn complete_account_verification(
         })?;
     }
     let app_args = util::find_app_pid().map(util::app_args).unwrap_or_default();
-    mark_onboarding(&mut state, email, &app_args);
+    mark_onboarding(config, &mut state, email, &app_args);
     state.last_active = Some(email.to_string());
     store::save_state(&state)?;
     finish_in_app_sign_in(email, config, &app_args, progress);
@@ -1788,6 +1818,14 @@ fn full_restart(
 }
 
 fn verify_active(daemon: &DaemonInfo, expected_email: &str) -> Result<()> {
+    verify_active_with_timeout(daemon, expected_email, Duration::from_secs(8))
+}
+
+fn verify_active_with_timeout(
+    daemon: &DaemonInfo,
+    expected_email: &str,
+    identity_timeout: Duration,
+) -> Result<()> {
     let timing = std::env::var_os("AGSWITCH_TIMING").is_some();
     let started = Instant::now();
     // A freshly (re)started LS may take seconds to answer its first
@@ -1832,7 +1870,7 @@ fn verify_active(daemon: &DaemonInfo, expected_email: &str) -> Result<()> {
         // plausibly still initializing — allow up to 25s. Once it answers,
         // 8s of wrong/no identity is conclusive.
         let give_up = match first_ok {
-            Some(t) => t.elapsed() >= Duration::from_secs(8),
+            Some(t) => t.elapsed() >= identity_timeout,
             None => started.elapsed() >= Duration::from_secs(25),
         };
         if give_up {
@@ -1840,9 +1878,7 @@ fn verify_active(daemon: &DaemonInfo, expected_email: &str) -> Result<()> {
         }
         std::thread::sleep(Duration::from_millis(30));
     }
-    if client.has_auth_token().unwrap_or(false) && last.is_empty() {
-        return Ok(());
-    }
+    // A token alone cannot tell us which account the restarted app loaded.
     bail!(
         "Antigravity reports '{}' instead of '{}'",
         if last.is_empty() { "no account" } else { &last },
@@ -1854,6 +1890,7 @@ fn restore_previous(
     previous: Option<&Credential>,
     app_was_running: bool,
     app_args: &[String],
+    ide: &crate::ide::Ide,
 ) -> Result<()> {
     let daemon = util::current_daemon();
     let old_ls_pid = daemon.as_ref().map(|d| d.pid);
@@ -1868,6 +1905,7 @@ fn restore_previous(
         Some(cred) => store::write_active_credential(cred)?,
         None => store::delete_active_credential()?,
     }
+    ide.notify();
     if app_was_running {
         // The failed switch may have closed the app or killed its language
         // server. Relaunch if needed, wait for the server, and verify the
@@ -1884,6 +1922,9 @@ fn restore_previous(
             verify_active(&new_daemon, &email)
                 .context("the restored credential could not be verified")?;
         }
+    }
+    if let Some(email) = previous.and_then(|c| c.email()) {
+        ide.verify(&email)?;
     }
     Ok(())
 }
@@ -1934,7 +1975,7 @@ fn remove_confirmed(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -2236,7 +2277,7 @@ mod tests {
         assert!(next_account_email(&views, SortBy::Quota, SortOrder::Desc, true).is_err());
     }
 
-    fn mock_language_server(
+    pub(crate) fn mock_language_server(
         requests: Vec<(&'static str, &'static str, Value)>,
     ) -> (DaemonInfo, std::thread::JoinHandle<()>) {
         use std::io::{BufRead, BufReader, Read, Write};
@@ -2279,6 +2320,24 @@ mod tests {
             }
         });
         (daemon, server)
+    }
+
+    #[test]
+    fn restart_requires_an_exact_account_identity() {
+        for (user, accepted) in [
+            (serde_json::json!({}), false),
+            (serde_json::json!({"email":"wrong@ag.test"}), false),
+            (serde_json::json!({"email":"RIGHT@ag.test"}), true),
+        ] {
+            let (daemon, server) = mock_language_server(vec![(
+                "GetUserStatus",
+                "{}",
+                serde_json::json!({"userStatus":user}),
+            )]);
+            let result = verify_active_with_timeout(&daemon, "right@ag.test", Duration::ZERO);
+            server.join().unwrap();
+            assert_eq!(result.is_ok(), accepted);
+        }
     }
 
     #[test]
@@ -2459,4 +2518,162 @@ mod tests {
         }
         Ok(())
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "requires a signed-in, closed Antigravity desktop app"]
+fn windows_desktop_smoke() -> Result<()> {
+    ensure_closed()?;
+    fn ensure_closed() -> Result<()> {
+        if util::find_app_pid().is_some() || util::find_ls_pid().is_some() {
+            bail!("close Antigravity before running this test");
+        }
+        Ok(())
+    }
+    let email = store::read_active_credential()?
+        .and_then(|c| c.email())
+        .context("sign into Antigravity first")?;
+    util::launch_app_with_args(&[])?;
+    let result = (|| -> Result<()> {
+        let daemon = util::wait_for_new_daemon(0, Duration::from_secs(45))?;
+        verify_active(&daemon, &email)?;
+        let pid = util::find_app_pid().context("desktop process missing")?;
+        let args = util::app_args(pid);
+        let fresh = full_restart(&mut || Ok(()), pid, &args, &|_| {}, &|| {})?;
+        verify_active(&fresh, &email)?;
+        anyhow::ensure!(fresh.pid != daemon.pid);
+        Ok(())
+    })();
+    anyhow::ensure!(util::terminate_app(Duration::from_secs(8)));
+    result
+}
+
+/// Run only against an explicitly selected release build and real accounts.
+/// Keep email addresses, token material and application output out of test logs.
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "requires AG_TEST_EXE, two signed-in accounts and a closed desktop"]
+fn windows_live_roundtrip() -> Result<()> {
+    use anyhow::ensure;
+    let binary = std::env::var_os("AG_TEST_EXE").context("set AG_TEST_EXE to ag.exe")?;
+    ensure!(
+        util::find_app_pid().is_none() && util::find_ls_pid().is_none(),
+        "close the desktop first"
+    );
+    let original = store::read_active_credential()?.context("no active credential")?;
+    let email = original.email().context("missing identity")?;
+    let vault = store::read_vault()?;
+    ensure!(
+        vault.accounts.len() >= 2,
+        "expected at least two saved accounts"
+    );
+    let first = exact_index(&vault, &email)?;
+    let other = (first + 1) % vault.accounts.len();
+    let hubs = crate::windows::ide_daemons();
+    let check = |idx: usize| -> Result<()> {
+        let expected = &vault.accounts[idx].email;
+        for hub in &hubs {
+            ensure!(util::pid_alive(hub.pid), "IDE backend exited");
+            let client = LsClient::new(hub)?;
+            let status = client.get_user_status()?;
+            ensure!(
+                crate::model::ls_email(&status).is_some_and(|v| v.eq_ignore_ascii_case(expected)),
+                "IDE identity mismatch"
+            );
+            client.quota(true)?;
+            eprintln!(
+                "IDE hub {} confirmed account {} and quota",
+                hub.pid,
+                idx + 1
+            );
+        }
+        let daemon = util::current_daemon().context("no live server")?;
+        verify_active(&daemon, expected)?;
+        let session = LocalSession::load(&daemon).context("no session")?;
+        ensure!(
+            expected.eq_ignore_ascii_case(&session.email),
+            "desktop identity mismatch"
+        );
+        session.client.quota(true)?;
+        let active = store::read_active_credential()?.context("missing credential")?;
+        ensure!(
+            active
+                .email()
+                .is_some_and(|v| v.eq_ignore_ascii_case(expected)),
+            "Credential Manager mismatch"
+        );
+        eprintln!(
+            "account {} confirmed in desktop, credential store and quota RPC",
+            idx + 1
+        );
+        Ok(())
+    };
+    let switch = |arg: &str| -> Result<()> {
+        let out = std::process::Command::new(&binary).arg(arg).output()?;
+        let log = format!(
+            "{} {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        for note in [
+            "switched in place",
+            "window refreshed",
+            "LS restarted",
+            "applies on next launch",
+            "restored the previous account",
+        ] {
+            if log.contains(note) {
+                eprintln!("{note}");
+            }
+        }
+        ensure!(out.status.success(), "CLI switch failed");
+        ensure!(
+            !log.contains("IDE status may be stale"),
+            "panel refresh failed"
+        );
+        Ok(())
+    };
+    let launch = || -> Result<()> {
+        util::launch_app_with_args(&[])?;
+        util::wait_for_new_daemon(0, Duration::from_secs(45))?;
+        Ok(())
+    };
+    let close = || -> Result<()> {
+        ensure!(
+            util::terminate_app(Duration::from_secs(8)),
+            "desktop still running"
+        );
+        if let Some(pid) = util::find_ls_pid() {
+            ensure!(
+                util::wait_pid_gone(pid, Duration::from_secs(10)),
+                "server still running"
+            );
+        }
+        Ok(())
+    };
+    let result = (|| -> Result<()> {
+        launch()?;
+        check(first)?;
+        for offset in 1..=vault.accounts.len() {
+            switch("next")?;
+            check((first + offset) % vault.accounts.len())?;
+        }
+        close()?;
+        switch(&(other + 1).to_string())?;
+        launch()?;
+        check(other)?;
+        switch(&(first + 1).to_string())?;
+        check(first)
+    })();
+    close()?;
+    if !store::read_active_credential()?
+        .and_then(|c| c.email())
+        .is_some_and(|e| e.eq_ignore_ascii_case(&email))
+        && switch(&(first + 1).to_string()).is_err()
+    {
+        store::write_active_credential(&original)?;
+        bail!("restored original credential after CLI error");
+    }
+    result
 }

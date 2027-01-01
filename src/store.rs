@@ -10,6 +10,9 @@ use crate::model::{
 use crate::util;
 
 pub const ACTIVE_SERVICE: &str = "gemini";
+#[cfg(windows)]
+pub const ACTIVE_USER: &str = "antigravity-unified";
+#[cfg(unix)]
 pub const ACTIVE_USER: &str = "antigravity";
 pub const VAULT_SERVICE: &str = "agswitch";
 /// The pre-1.2 single-blob entry holding every credential. Read once during
@@ -27,6 +30,7 @@ const INDEX_VERSION: u32 = 2;
 /// Uses the exact same attributes (`service`, `username`), default collection,
 /// and `keyring:{user}@{service}` label as `keyring = "4"` so existing entries
 /// remain 100% readable and writable without migration.
+#[cfg(unix)]
 mod secret_store {
     use anyhow::{Context, Result, anyhow, bail};
     use std::ffi::{CStr, CString, c_char, c_int, c_void};
@@ -312,6 +316,9 @@ mod secret_store {
     }
 }
 
+#[cfg(windows)]
+#[path = "windows_store.rs"]
+mod secret_store;
 pub fn read_active_credential() -> Result<Option<Credential>> {
     match secret_store::get(ACTIVE_SERVICE, ACTIVE_USER)
         .context("reading the Antigravity keyring item")?

@@ -1,6 +1,6 @@
-# Build and test on Linux. Pushing a new Cargo.toml version to main creates the
-# matching v<version> release automatically, as does pushing a v* tag.
-# Official releases are Linux x86_64 only.
+# Build and test on Linux and Windows. Pushing a new Cargo.toml version to main creates the
+# matching v<version> release automatically.
+# Official releases are Linux and Windows x86_64.
 name: ci
 
 on:
@@ -76,6 +76,30 @@ jobs:
       - name: Build
         run: cargo build --locked --release
 
+  windows:
+    name: Windows x86_64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: Smoke test and package
+        run: |
+          ./target/release/ag.exe --version
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./target/release/ag.exe --cached --json
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Copy-Item target/release/ag.exe ag-windows-x86_64.exe
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ag-windows-x86_64
+          path: ag-windows-x86_64.exe
+
   msrv:
     name: MSRV (1.88)
     runs-on: ubuntu-latest
@@ -146,7 +170,7 @@ jobs:
 
   release:
     name: Publish release
-    needs: [version, linux, msrv, audit, build-linux]
+    needs: [version, linux, windows, msrv, audit, build-linux]
     if: needs.version.outputs.release == 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -162,8 +186,10 @@ jobs:
       - name: Checksums
         run: |
           cd dist
-          sha256sum ag-* > SHA256SUMS
-          cat SHA256SUMS
+          test -s ag-linux-x86_64
+          test -s ag-windows-x86_64.exe
+          sha256sum ag-linux-x86_64 ag-windows-x86_64.exe > SHA256SUMS
+          sha256sum --check SHA256SUMS
 
       - name: Create release
         env:
@@ -171,7 +197,7 @@ jobs:
           TAG: ${{ needs.version.outputs.tag }}
         run: |
           scripts/release-notes.sh "$TAG" > "$RUNNER_TEMP/release-notes.md"
-          gh release create "$TAG" dist/* \
+          gh release create "$TAG" dist/ag-linux-x86_64 dist/ag-windows-x86_64.exe dist/SHA256SUMS \
             --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
             --title "$TAG" \

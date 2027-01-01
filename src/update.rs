@@ -1,6 +1,6 @@
 //! Self-update from GitHub Releases.
 //!
-//! Official releases contain one raw Linux x86_64 binary (`ag-linux-x86_64`)
+//! Official releases contain raw Linux and Windows x86_64 binaries
 //! and a `SHA256SUMS` file. The download is verified before it replaces the
 //! running executable.
 //!
@@ -30,6 +30,7 @@ pub struct UpdateOutcome {
 /// This platform's release asset, e.g. `ag-linux-x86_64`.
 pub fn asset_name() -> Option<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "x86_64") => Some("ag-windows-x86_64.exe"),
         ("linux", "x86_64") => Some("ag-linux-x86_64"),
         _ => None,
     }
@@ -188,6 +189,7 @@ fn executable_path() -> Result<std::path::PathBuf> {
 /// and a random suffix, so a pre-planted symlink or another process's file
 /// at a predictable temp path is never followed or truncated.
 fn exclusive_temp(dir: &Path, prefix: &str) -> Result<std::path::PathBuf> {
+    #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt;
     for _ in 0..16 {
         let mut suffix = [0u8; 8];
@@ -195,7 +197,9 @@ fn exclusive_temp(dir: &Path, prefix: &str) -> Result<std::path::PathBuf> {
         let hex: String = suffix.iter().map(|b| format!("{b:02x}")).collect();
         let path = dir.join(format!(".{prefix}-{}-{hex}", std::process::id()));
         let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true).mode(0o600);
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
         match opts.open(&path) {
             Ok(_file) => return Ok(path),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -214,7 +218,7 @@ fn ensure_writable(exe: &Path) -> Result<()> {
         .context("the ag executable has no parent directory")?;
     let probe = exclusive_temp(dir, "ag-update-probe").with_context(|| {
         format!(
-            "cannot write to {}; reinstall with install.sh or run the update \
+            "cannot write to {}; reinstall in a user-writable directory or run the update \
              with enough permissions",
             dir.display()
         )
@@ -252,7 +256,7 @@ fn download(url: &str, path: &Path) -> Result<()> {
 /// Check for and install the latest release if newer than the current version.
 pub fn run() -> Result<UpdateOutcome> {
     let asset = asset_name().context(
-        "self-update is only supported on Linux x86_64. \
+        "self-update is only supported on Linux and Windows x86_64. \
          Build from source for other platforms.",
     )?;
     let tag = latest_tag()?;
@@ -301,6 +305,7 @@ pub fn run() -> Result<UpdateOutcome> {
             "checksum mismatch, refusing to install a corrupted download"
         );
 
+        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&temp, fs::Permissions::from_mode(0o755))
@@ -309,6 +314,9 @@ pub fn run() -> Result<UpdateOutcome> {
 
         // `temp` lives in the same directory as `exe`, so rename(2) atomically
         // replaces the running binary.
+        #[cfg(windows)]
+        crate::windows::replace_exe(&temp, &exe)?;
+        #[cfg(unix)]
         fs::rename(&temp, &exe).context("replacing the running executable")?;
         if let Ok(dir_file) = File::open(dir) {
             let _ = dir_file.sync_all();
@@ -369,6 +377,8 @@ mod tests {
 
     #[test]
     fn asset_matches_the_platform() {
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        assert_eq!(asset_name(), Some("ag-windows-x86_64.exe"));
         if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
             assert_eq!(asset_name(), Some("ag-linux-x86_64"));
         }

@@ -6,6 +6,7 @@ use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -16,7 +17,11 @@ use crate::util::{self, Styled};
 
 const CLIENT_ID_SUFFIX: &str = ".apps.googleusercontent.com";
 const CLIENT_SECRET_PREFIX: &str = "GOCSPX-";
-const CONSUMER_CLIENT_PROJECT: &str = "1071006060591-";
+#[cfg(unix)]
+const CLIENT_PROJECT: &str = "1071006060591-";
+// Antigravity Desktop 2.43 uses Unified Google Login for the Windows credential.
+#[cfg(windows)]
+const CLIENT_PROJECT: &str = "884354919052-";
 static CLIENT_ID_CACHE: OnceLock<Option<String>> = OnceLock::new();
 static CLIENT_SECRET_CACHE: OnceLock<Option<String>> = OnceLock::new();
 const UA: &str = concat!("agswitch/", env!("CARGO_PKG_VERSION"));
@@ -25,6 +30,16 @@ const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const USERINFO_URL: &str = "https://www.googleapis.com/oauth2/v2/userinfo";
 const CALLBACK_PATH: &str = "/auth/callback";
 
+// The Windows unified client requires flexible-api for the desktop to
+// load the active user. OpenID email identifies the account being saved.
+#[cfg(windows)]
+pub const SCOPES: &[&str] = &[
+    "https://www.googleapis.com/auth/flexible-api",
+    "openid",
+    "email",
+];
+
+#[cfg(unix)]
 pub const SCOPES: &[&str] = &[
     "https://www.googleapis.com/auth/cloud-platform",
     "https://www.googleapis.com/auth/userinfo.email",
@@ -71,7 +86,7 @@ pub fn detected_client_id() -> Option<String> {
             detected_tokens()
                 .0
                 .iter()
-                .find(|client| client.starts_with(CONSUMER_CLIENT_PROJECT))
+                .find(|client| client.starts_with(CLIENT_PROJECT))
                 .cloned()
         })
         .clone()
@@ -152,6 +167,7 @@ fn ls_binary_candidates() -> Vec<PathBuf> {
     if let Some(path) = std::env::var_os("AGSWITCH_LS_BINARY") {
         push(PathBuf::from(path));
     }
+    #[cfg(unix)]
     push(PathBuf::from(
         "/opt/antigravity-app/resources/bin/language_server",
     ));
@@ -326,6 +342,9 @@ fn encode_form(pairs: &[(&str, &str)]) -> String {
     out
 }
 
+#[cfg(windows)]
+pub use crate::windows::open_browser;
+#[cfg(unix)]
 pub fn open_browser(url: &str) -> bool {
     Command::new("xdg-open")
         .arg(url)
@@ -464,7 +483,7 @@ pub fn add_account(
     if client_id.is_empty() || client_secret.is_empty() {
         bail!(
             "could not detect Antigravity's OAuth client. Set client_id and client_secret \
-             in ~/.config/agswitch/config.json, or set AGSWITCH_CLIENT_ID and \
+             in the agswitch config, or set AGSWITCH_CLIENT_ID and \
              AGSWITCH_CLIENT_SECRET."
         );
     }
@@ -522,6 +541,10 @@ pub fn add_account(
         "auth_method": "consumer",
         "id_token_email": ""
     }))?;
+    #[cfg(windows)]
+    {
+        credential.value["unified"] = true.into();
+    }
     let (email_from_token, name_from_token) = credential
         .set_tokens(
             &token.access_token,

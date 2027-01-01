@@ -49,6 +49,7 @@ pub fn request(
     if !url.starts_with("https://") {
         bail!("unsupported URL scheme (only http:// loopback and https:// are allowed)");
     }
+    #[cfg(unix)]
     if let Some(lib) = libcurl::lib() {
         let mut sink = libcurl::Sink::Mem(Vec::new());
         let (status, location, retry_after) = libcurl::perform(
@@ -85,6 +86,7 @@ pub fn download(
     if !url.starts_with("https://") {
         bail!("unsupported URL scheme for download (https:// only)");
     }
+    #[cfg(unix)]
     if let Some(lib) = libcurl::lib() {
         // O_NOFOLLOW: refuse to write through a planted symlink at `path`.
         use std::os::unix::fs::OpenOptionsExt;
@@ -109,6 +111,7 @@ pub fn download(
 
 // ---------------------------------------------------------------- libcurl --
 
+#[cfg(unix)]
 mod libcurl {
     use anyhow::{Context, Result, bail};
     use std::ffi::{CStr, CString, c_char, c_int, c_long, c_void};
@@ -463,15 +466,17 @@ fn cfg_quote(s: &str) -> String {
 fn run_curl(cfg: &str) -> Result<std::process::Output> {
     // `-q` first: ignore any user ~/.curlrc (it could disable TLS checks or
     // inject proxies/headers into credential-bearing requests).
-    let missing_msg = "HTTPS needs libcurl (libcurl.so.4 or libcurl-gnutls.so.4) or the `curl` \
-                       command, and neither is available";
-    let mut child = Command::new("curl")
+    #[cfg(windows)]
+    let curl = crate::windows::system_binary("curl.exe")?;
+    #[cfg(unix)]
+    let curl = "curl";
+    let mut child = Command::new(curl)
         .args(["-q", "-K", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .context(missing_msg)?;
+        .context("HTTPS requires curl")?;
     child
         .stdin
         .take()
@@ -822,6 +827,7 @@ mod tests {
     /// `AG_TEST_SONAME=libcurl-gnutls.so.4 cargo test -- --ignored net_libcurl`
     #[test]
     #[ignore]
+    #[cfg(unix)]
     fn net_libcurl_soname() {
         let ua = [("User-Agent", "ag-test")];
         let name = std::env::var("AG_TEST_SONAME").unwrap_or("libcurl.so.4".into());

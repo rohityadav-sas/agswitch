@@ -2,6 +2,7 @@ mod accounts;
 mod auth;
 mod cdp;
 mod http;
+mod ide;
 mod model;
 mod onboarding;
 mod quota;
@@ -10,6 +11,8 @@ mod store;
 mod ui;
 mod update;
 mod util;
+#[cfg(windows)]
+mod windows;
 
 use anyhow::{Context, Result, bail};
 use std::io::{self, IsTerminal, Write};
@@ -412,10 +415,22 @@ fn parse_update(args: &[String]) -> std::result::Result<Cli, ParseExit> {
 fn color_allowed(stream_tty: bool) -> bool {
     stream_tty
         && std::env::var_os("NO_COLOR").is_none()
-        && !std::env::var_os("TERM").is_some_and(|v| v == "dumb")
+        && std::env::var_os("TERM").is_none_or(|v| v != "dumb")
 }
 
 fn main() {
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("--ide-onboarding-worker"))
+    {
+        if windows::onboarding_worker().is_err() {
+            std::process::exit(1);
+        }
+        return;
+    }
+    #[cfg(windows)]
+    windows::enable_console();
+    #[cfg(unix)]
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
