@@ -8,7 +8,13 @@ mod onboarding;
 mod quota;
 mod render;
 mod store;
+mod transfer;
 mod ui;
+#[cfg(target_os = "linux")]
+mod uninstall;
+#[cfg(windows)]
+#[path = "windows_uninstall.rs"]
+mod uninstall;
 mod update;
 mod util;
 #[cfg(windows)]
@@ -21,7 +27,9 @@ use accounts::SwitchTarget;
 use model::{SortBy, SortOrder};
 use util::Styled;
 
-const HELP_MAIN: &str = "\
+macro_rules! main_help {
+    ($platform_commands:literal) => {
+        concat!("\
 Fast account switcher and quota viewer for Antigravity
 
 Usage: ag [OPTIONS] [ACCOUNT]
@@ -31,7 +39,11 @@ Commands:
   next    Switch to the next account in order
   add     Add a Google account
   remove  Remove a saved account [aliases: rm]
-  update  Update ag to the latest release
+  export  Save accounts to an encrypted file
+  import  Merge accounts from an encrypted file
+  update  Update ag to the latest release",
+        $platform_commands,
+        "
 
 Arguments:
   [ACCOUNT]  Account to switch to: number, email, or unique email prefix
@@ -60,7 +72,14 @@ Examples:
   ag add                add a Google account
   ag add -m             add multiple accounts (q to finish)
   ag remove 2           remove account 2 (alias: rm)
-  ag update             update ag to the latest release";
+  ag update             update ag to the latest release")
+    };
+}
+
+#[cfg(any(target_os = "linux", windows))]
+const HELP_MAIN: &str = main_help!("\n  uninstall  Remove ag (use --purge to delete saved data)");
+#[cfg(not(any(target_os = "linux", windows)))]
+const HELP_MAIN: &str = main_help!("");
 
 const HELP_NEXT: &str = "\
 Switch to the next account in order
@@ -116,10 +135,25 @@ struct Cli {
 }
 
 enum Command {
-    Next { ready: bool },
-    Add { many: bool },
-    Remove { account: String, yes: bool },
+    Next {
+        ready: bool,
+    },
+    Add {
+        many: bool,
+    },
+    Remove {
+        account: String,
+        yes: bool,
+    },
+    Export(String),
+    Import(String),
     Update,
+    #[cfg(any(target_os = "linux", windows))]
+    Uninstall {
+        purge: bool,
+        #[cfg(windows)]
+        yes: bool,
+    },
 }
 
 enum ParseExit {
@@ -195,13 +229,22 @@ impl Cli {
                 "next" => return Self::parse_listing(&args[1..], true),
                 "add" => return parse_add(&args[1..]),
                 "remove" | "rm" => return parse_remove(&args[1..]),
+                #[cfg(target_os = "linux")]
+                "uninstall" => return parse_uninstall(&args[1..]),
+                #[cfg(windows)]
+                "uninstall" => return uninstall::parse(&args[1..]),
+                "export" | "import" => return parse_transfer(first, &args[1..]),
                 "update" => return parse_update(&args[1..]),
                 "help" => {
                     let text = match args.get(1).map(String::as_str) {
                         Some("next") => HELP_NEXT,
                         Some("add") => HELP_ADD,
                         Some("remove" | "rm") => HELP_REMOVE,
+                        Some("export") => transfer::EXPORT_HELP,
+                        Some("import") => transfer::IMPORT_HELP,
                         Some("update") => HELP_UPDATE,
+                        #[cfg(any(target_os = "linux", windows))]
+                        Some("uninstall") => uninstall::HELP,
                         None => HELP_MAIN,
                         Some(topic) => {
                             return Err(ParseExit::Error(format!(
@@ -398,6 +441,46 @@ fn parse_remove(args: &[String]) -> std::result::Result<Cli, ParseExit> {
     })
 }
 
+fn parse_transfer(command: &str, args: &[String]) -> std::result::Result<Cli, ParseExit> {
+    let export = command == "export";
+    let path = match args {
+        [] => "ag-accounts.agx".to_owned(),
+        [arg] if matches!(arg.as_str(), "-h" | "--help") => {
+            return Err(ParseExit::Help(if export {
+                transfer::EXPORT_HELP
+            } else {
+                transfer::IMPORT_HELP
+            }));
+        }
+        [arg] if !arg.starts_with('-') && !arg.is_empty() => arg.clone(),
+        _ => return Err(ParseExit::Error(format!("usage: ag {command} [FILE]"))),
+    };
+    Ok(Cli {
+        command: Some(if export {
+            Command::Export(path)
+        } else {
+            Command::Import(path)
+        }),
+        ..Cli::default()
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn parse_uninstall(args: &[String]) -> std::result::Result<Cli, ParseExit> {
+    let mut purge = false;
+    for arg in args {
+        match arg.as_str() {
+            "-h" | "--help" => return Err(ParseExit::Help(uninstall::HELP)),
+            "--purge" if !purge => purge = true,
+            other => return Err(ParseExit::Error(format!("unexpected argument '{other}'"))),
+        }
+    }
+    Ok(Cli {
+        command: Some(Command::Uninstall { purge }),
+        ..Cli::default()
+    })
+}
+
 fn parse_update(args: &[String]) -> std::result::Result<Cli, ParseExit> {
     // Every arm returns, so checking the first argument decides the outcome.
     if let Some(arg) = args.first() {
@@ -477,7 +560,13 @@ fn run(mut cli: Cli) -> Result<()> {
             }
             Command::Add { many } => cmd_add(many),
             Command::Remove { account, yes } => cmd_remove(&account, yes),
+            Command::Export(path) => transfer::export(path.as_ref()),
+            Command::Import(path) => transfer::import(path.as_ref()),
             Command::Update => cmd_update(),
+            #[cfg(target_os = "linux")]
+            Command::Uninstall { purge } => uninstall::run(purge),
+            #[cfg(windows)]
+            Command::Uninstall { purge, yes } => uninstall::run(purge, yes),
         };
     }
 

@@ -1,6 +1,6 @@
 //! The built-in panel rerenders on showInstanceHeader configuration
 //! changes. Only touch the end of the object, under a file lock,
-//! and restore it before returning to account verification.
+//! and restore it before the switch completes.
 #[cfg(windows)]
 use super::{app_args, ide_servers, roaming};
 use anyhow::{Context, Result, ensure};

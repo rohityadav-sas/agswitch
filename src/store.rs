@@ -280,10 +280,47 @@ mod secret_store {
     }
 
     pub fn delete(service: &str, user: &str) -> Result<()> {
+        clear(service, Some(user))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn purge_vault() -> Result<()> {
+        // The service attribute covers the index, legacy vault and orphaned
+        // credentials even if both account indexes were lost. The running
+        // Antigravity session has a different service and must survive.
+        clear(super::VAULT_SERVICE, None)?;
+        // libsecret can silently skip locked items. Check object paths only,
+        // without reading passwords, where the GLib command is available.
+        let result = Command::new("gdbus")
+            .args([
+                "call",
+                "--session",
+                "--dest",
+                "org.freedesktop.secrets",
+                "--object-path",
+                "/org/freedesktop/secrets",
+                "--method",
+                "org.freedesktop.Secret.Service.SearchItems",
+                &format!("{{'service':'{}'}}", super::VAULT_SERVICE),
+            ])
+            .output();
+        match result {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+            Ok(out) if !out.status.success() => bail!("could not verify keyring cleanup"),
+            Ok(out) if out.stdout.contains(&b'/') => {
+                bail!("some agswitch entries remain; unlock the keyring and retry")
+            }
+            Ok(_) => Ok(()),
+        }
+    }
+
+    fn clear(service: &str, user: Option<&str>) -> Result<()> {
         if let Some(lib) = libsecret() {
             let c_service = CString::new(service)?;
-            let c_user = CString::new(user)?;
+            let c_user = user.map(CString::new).transpose()?;
             let mut err: *mut GError = ptr::null_mut();
+            // A null attribute name terminates libsecret's variadic list.
             unsafe {
                 (lib.clear)(
                     schema(),
@@ -291,8 +328,12 @@ mod secret_store {
                     &mut err,
                     c"service".as_ptr(),
                     c_service.as_ptr(),
-                    c"username".as_ptr(),
-                    c_user.as_ptr(),
+                    if c_user.is_some() {
+                        c"username".as_ptr()
+                    } else {
+                        ptr::null()
+                    },
+                    c_user.as_ref().map_or(ptr::null(), |name| name.as_ptr()),
                     ptr::null::<c_char>(),
                 );
             }
@@ -301,20 +342,27 @@ mod secret_store {
             }
             return Ok(());
         }
-
+        let mut attrs = vec!["service", service];
+        if let Some(name) = user {
+            attrs.extend(["username", name]);
+        }
         let output = Command::new("secret-tool")
-            .args(["clear", "service", service, "username", user])
+            .arg("clear")
+            .args(attrs)
             .output()
             .context("neither libsecret-1.so.0 nor secret-tool is available")?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            if !stderr.trim().is_empty() {
+            if !stderr.trim().is_empty() || output.status.code() != Some(1) {
                 bail!("secret-tool clear failed: {}", stderr.trim());
             }
         }
         Ok(())
     }
 }
+
+#[cfg(target_os = "linux")]
+pub use secret_store::purge_vault;
 
 #[cfg(windows)]
 #[path = "windows_store.rs"]
@@ -745,6 +793,28 @@ pub(crate) fn write_vault_locked(vault: &Vault) -> Result<()> {
         if !current.contains(key) {
             delete_account_credential(key);
         }
+    }
+    Ok(())
+}
+
+/// Commit an append-only import under the switch lock. Credentials are
+/// written before the index, so undo new entries if a later write fails.
+/// An orphaned credential may be the only surviving copy of a login.
+pub fn write_import_locked(vault: &Vault, added: usize) -> Result<()> {
+    let new = &vault.accounts[vault.accounts.len() - added..];
+    for account in new {
+        if secret_store::get(VAULT_SERVICE, &account_user(&account.email))?.is_some() {
+            bail!(
+                "unindexed credential for {} already exists; refusing to overwrite it",
+                account.email
+            );
+        }
+    }
+    if let Err(error) = write_vault_locked(vault) {
+        for account in new {
+            delete_account_credential(&account.email);
+        }
+        return Err(error);
     }
     Ok(())
 }

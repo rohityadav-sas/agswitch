@@ -14,6 +14,8 @@ mod platform;
 #[cfg(windows)]
 use crate::windows as platform;
 
+pub(crate) use platform::ide_daemons;
+
 pub struct Ide {
     hubs: Vec<DaemonInfo>,
     refresh_panel: bool,
@@ -22,7 +24,7 @@ pub struct Ide {
 impl Ide {
     pub fn discover(refresh_panel: bool) -> Self {
         Self {
-            hubs: platform::ide_daemons(),
+            hubs: ide_daemons(),
             refresh_panel,
         }
     }
@@ -40,12 +42,6 @@ impl Ide {
                 let _ = client.has_auth_token();
             }
         }
-        if self.refresh_panel
-            && self.running()
-            && let Err(e) = platform::refresh_ide(&self.hubs)
-        {
-            eprintln!("warning: IDE status may be stale: {e:#}");
-        }
     }
 
     pub fn after_switch(&self, config: &crate::model::Config, email: &str) {
@@ -59,20 +55,44 @@ impl Ide {
     }
 
     pub fn verify(&self, email: &str) -> Result<()> {
-        for d in &self.hubs {
-            if !util::pid_alive(d.pid) {
-                continue;
-            }
-            let client = LsClient::with_timeout(d, Duration::from_secs(2))?;
-            confirm(&client, email, Duration::from_secs(12))
-                .context("Antigravity IDE did not confirm the account")?;
+        if !self.running() {
+            return Ok(());
         }
-        Ok(())
+        // Wait for the settings file to be restored before returning, including
+        // on failure. Independent hubs can pick up the credential concurrently.
+        std::thread::scope(|scope| {
+            if self.refresh_panel {
+                scope.spawn(|| {
+                    if let Err(e) = platform::refresh_ide(&self.hubs) {
+                        eprintln!("warning: IDE status may be stale: {e:#}");
+                    }
+                });
+            }
+            let checks: Vec<_> = self
+                .hubs
+                .iter()
+                .filter(|d| util::pid_alive(d.pid))
+                .map(|d| {
+                    scope.spawn(move || {
+                        let client = LsClient::with_timeout(d, Duration::from_secs(4))?;
+                        confirm(&client, email, Duration::from_secs(12))
+                            .context("Antigravity IDE did not confirm the account")
+                    })
+                })
+                .collect();
+            for check in checks {
+                check
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("IDE verification thread failed"))??;
+            }
+            Ok(())
+        })
     }
 }
 
 fn confirm(client: &LsClient, email: &str, timeout: Duration) -> Result<()> {
     let start = Instant::now();
+    let mut last_notify = start;
     loop {
         if util::interrupted() {
             bail!("interrupted by user");
@@ -85,8 +105,13 @@ fn confirm(client: &LsClient, email: &str, timeout: Duration) -> Result<()> {
         if start.elapsed() >= timeout {
             bail!("no matching identity from IDE");
         }
-        std::thread::sleep(Duration::from_millis(100));
-        let _ = client.has_auth_token();
+        // A successful wake-up still leaves the old identity visible while
+        // the IDE fetches status. Avoid repeating the token RPC on every poll.
+        std::thread::sleep(Duration::from_millis(60));
+        if last_notify.elapsed() >= Duration::from_secs(1) {
+            let _ = client.has_auth_token();
+            last_notify = Instant::now();
+        }
     }
 }
 
@@ -106,7 +131,27 @@ mod tests {
     }
 
     #[test]
-    fn ide_rereads_token_until_identity_matches() {
+    fn verifies_every_running_ide_hub() {
+        let hub = || {
+            mock_language_server(vec![(
+                "GetUserStatus",
+                "{}",
+                json!({"userStatus":{"email":"a@test.dev"}}),
+            )])
+        };
+        let (first, first_server) = hub();
+        let (second, second_server) = hub();
+        let ide = Ide {
+            hubs: vec![first, second],
+            refresh_panel: false,
+        };
+        ide.verify("A@test.dev").unwrap();
+        first_server.join().unwrap();
+        second_server.join().unwrap();
+    }
+
+    #[test]
+    fn ide_wakes_once_and_checks_identity_until_it_matches() {
         let (hub, server) = mock_language_server(vec![
             ("HasAuthToken", "{}", json!({"hasToken":true})),
             (
@@ -114,7 +159,6 @@ mod tests {
                 "{}",
                 json!({"userStatus":{"email":"other@test.dev"}}),
             ),
-            ("HasAuthToken", "{}", json!({"hasToken":true})),
             (
                 "GetUserStatus",
                 "{}",

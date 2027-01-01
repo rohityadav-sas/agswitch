@@ -1,5 +1,33 @@
 # Changelog
 
+## 3.6.0 - 2027-01-01
+
+### Added
+
+- Transfer saved accounts between PCs with passphrase-encrypted `ag export`
+  and `ag import` backups. Import skips existing accounts and leaves the
+  active login unchanged.
+- Remove the CLI on Linux and Windows with `ag uninstall`. Saved accounts
+  and configuration are kept by default. Use `--purge` to remove them too.
+
+### Changed
+
+- IDE switches now refresh the panel while verifying each running IDE
+  backend in parallel. The CLI still waits for the expected account before
+  reporting success.
+- When Google returns only per-model limits, `ag` checks a second Cloud Code
+  endpoint for weekly and five-hour usage without creating token files.
+
+### Fixed
+
+- Check the active IDE account before and after reading live usage to avoid
+  assigning limits to the wrong account during a switch.
+- Label per-model availability as `MODEL MIN` when usage windows are missing.
+  Keep five-hour limits separate from weekly limits and skip invalid readings
+  instead of showing full quota.
+- Keep quota groups visible when hiding uncommon groups would leave an
+  account with no displayed limits or exclude it from quota sorting.
+
 ## 3.5.1 - 2027-01-01
 
 ### Added

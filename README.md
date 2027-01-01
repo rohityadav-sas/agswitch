@@ -47,7 +47,7 @@ Open Antigravity Desktop or, on Windows, Antigravity IDE once. Run `ag add` to s
 ```sh
 ag add          # add a Google account
 ag add -m       # add several accounts in a row (press q to finish)
-ag              # see weekly and 5-hour quota for every saved account
+ag              # see available weekly and 5-hour limits for saved accounts
 ag 2            # switch by number, email, or unique email prefix
 ag next         # switch to the next account in order
 ag next --ready # skip exhausted accounts and those needing sign-in
@@ -56,7 +56,10 @@ ag --json       # output the account list as JSON
 ag -s           # sort by highest available quota (--asc for lowest)
 ag -r           # force refresh every account's quota
 ag remove 2     # remove a saved account
+ag export       # create an encrypted ag-accounts.agx backup
+ag import       # merge saved accounts from ag-accounts.agx
 ag update       # update ag to the latest release
+ag uninstall    # keeps saved accounts and configuration unless you add --purge
 ```
 
 See the [usage guide](docs/USAGE.md) for every command and troubleshooting.

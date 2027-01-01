@@ -10,6 +10,8 @@ use crate::util::{DaemonInfo, arch_name, os_name};
 pub const DEFAULT_PROJECT: &str = "aicode-consumers";
 const BASE: &str = "https://daily-cloudcode-pa.googleapis.com/v1internal";
 
+const QUOTA_FALLBACK: &str = "https://cloudcode-pa.googleapis.com/v1internal";
+
 fn extract_api_error(body: &str) -> String {
     if let Ok(value) = serde_json::from_str::<Value>(body)
         && let Some(msg) = value
@@ -105,7 +107,13 @@ impl ApiClient {
         )
     }
 
-    fn call(&self, path: &str, cred: &Credential, body: Value) -> Result<Value, QuotaError> {
+    fn call(
+        &self,
+        base: &str,
+        path: &str,
+        cred: &Credential,
+        body: Value,
+    ) -> Result<Value, QuotaError> {
         let token = cred.access_token().ok_or(QuotaError::Unauthorized)?;
         let ua = self.user_agent(cred.auth_method());
         let body_str = serde_json::to_string(&body)
@@ -117,14 +125,14 @@ impl ApiClient {
         loop {
             let r = crate::http::request(
                 "POST",
-                &format!("{BASE}:{path}"),
+                &format!("{base}:{path}"),
                 &[
                     ("Authorization", &format!("Bearer {token}")),
                     ("User-Agent", &ua),
                     ("Content-Type", "application/json"),
                 ],
                 Some(body_str.as_str()),
-                Duration::from_secs(30),
+                Duration::from_secs(if base == BASE { 30 } else { 3 }),
             )
             .map_err(|e| QuotaError::Other(format!("request to {path} failed: {e}")))?;
             let (status, text) = (r.status, r.body);
@@ -140,7 +148,7 @@ impl ApiClient {
                 }
                 return Err(QuotaError::Forbidden(extract_api_error(&text)));
             }
-            if (status == 429 || status >= 500) && attempt < 2 {
+            if base == BASE && (status == 429 || status >= 500) && attempt < 2 {
                 let backoff = r.retry_after.unwrap_or(1u64 << attempt).min(20);
                 // Interruptible sleep: Ctrl-C must not wait out the backoff.
                 let deadline = std::time::Instant::now() + Duration::from_secs(backoff.max(1));
@@ -166,6 +174,7 @@ impl ApiClient {
 
     pub fn load_code_assist(&self, cred: &Credential) -> Result<Value, QuotaError> {
         self.call(
+            BASE,
             "loadCodeAssist",
             cred,
             json!({"metadata": {"ideType": "ANTIGRAVITY"}}),
@@ -173,14 +182,38 @@ impl ApiClient {
     }
 
     pub fn quota(&self, cred: &Credential, project: Option<&str>) -> Result<QuotaData, QuotaError> {
-        let value = self.call(
-            "retrieveUserQuotaSummary",
-            cred,
-            json!({"project": project.unwrap_or(DEFAULT_PROJECT)}),
-        )?;
-        let root = value.get("response").unwrap_or(&value);
-        QuotaData::from_api(root).map_err(|e| QuotaError::Other(e.to_string()))
+        let fetch = |base: &str| {
+            let value = self.call(
+                base,
+                "retrieveUserQuotaSummary",
+                cred,
+                json!({"project": project.unwrap_or(DEFAULT_PROJECT)}),
+            )?;
+            QuotaData::from_api(value.get("response").unwrap_or(&value))
+                .map_err(|e| QuotaError::Other(e.to_string()))
+        };
+        let quota = fetch(BASE)?;
+        // Request the same project on Google's standard endpoint only for
+        // model-only responses. No subprocess or on-disk token profile.
+        Ok(prefer_limits(quota, || fetch(QUOTA_FALLBACK)))
     }
+}
+
+fn prefer_limits(
+    model: QuotaData,
+    fallback: impl FnOnce() -> Result<QuotaData, QuotaError>,
+) -> QuotaData {
+    if model.model_only()
+        && !util::interrupted()
+        && let Ok(q) = fallback()
+        && q.groups
+            .iter()
+            .flat_map(|g| &g.buckets)
+            .any(|b| matches!(b.period(), Some("weekly" | "5h")))
+    {
+        return q;
+    }
+    model
 }
 
 pub struct LsClient {
@@ -245,11 +278,7 @@ impl LsClient {
     pub fn quota(&self, force: bool) -> Result<QuotaData> {
         let v = self.rpc("RetrieveUserQuotaSummary", json!({"forceRefresh": force}))?;
         let root = v.get("response").unwrap_or(&v);
-        let quota = QuotaData::from_api(root)?;
-        if !quota.groups.iter().any(|g| !g.buckets.is_empty()) {
-            bail!("language server returned no quota buckets");
-        }
-        Ok(quota)
+        QuotaData::from_api(root)
     }
 
     pub fn auth_logout(&self) -> Result<()> {
@@ -261,6 +290,43 @@ impl LsClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fallback_requires_real_windows_and_skips_complete_results() {
+        let quota = |id: &str| {
+            QuotaData::from_api(&json!({"groups":[{
+                "displayName":"All Models","buckets":[{"bucketId":id,"remainingFraction":0.93}]
+            }]}))
+            .unwrap()
+        };
+        for id in ["gemini-weekly", "3p-5h"] {
+            let windows = prefer_limits(quota("carbon"), || Ok(quota(id)));
+            let unchanged = prefer_limits(windows, || panic!("redundant fallback"));
+            assert_eq!(unchanged.groups[0].buckets[0].id, id);
+        }
+        for fallback in [Ok(quota("other-model")), Err(QuotaError::Unauthorized)] {
+            let result = prefer_limits(quota("carbon"), || fallback);
+            assert_eq!(result.groups[0].buckets[0].id, "carbon");
+        }
+    }
+
+    #[test]
+    fn unknown_fractions_cannot_become_full_quota() {
+        for b in [
+            json!({}),
+            json!({"remainingFraction":null}),
+            json!({"remainingFraction":-1}),
+            json!({"remainingFraction":1.01}),
+        ] {
+            assert!(QuotaData::from_api(&json!({"groups":[{"buckets":[b]}]})).is_err());
+        }
+        let zero = QuotaData::from_api(&json!({"groups":[{"buckets":[
+            {"remainingFraction":0}, {"resetTime":"2027-01-01T01:00:00Z"}
+        ]}]}))
+        .unwrap();
+        assert_eq!(zero.groups[0].buckets.len(), 2);
+        assert!(zero.groups[0].buckets.iter().all(|b| b.remaining == 0.0));
+    }
 
     #[test]
     fn extracts_validation_url_from_403_body() {

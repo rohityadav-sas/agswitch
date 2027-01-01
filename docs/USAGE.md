@@ -32,7 +32,7 @@ in the `#` column, and are never reinterpreted as text matches.
    #  ACCOUNT (gmail.com)       WEEKLY                      5H
   ──────────────────────────────────────────────────────────────
 ○  1  alice                     ▰▰▱▱▱▱▱▱▱▱  17% · 1d 7h     100%
-○  2  work                      ▱▱▱▱▱▱▱▱▱▱   0% · 3d 18h
+○  2  work                      ▱▱▱▱▱▱▱▱▱▱   0% · 3d 18h    —
 ●  3  carol                     ▰▰▰▰▰▱▱▱▱▱  46% · 5d 11h    100%
 ○  4  sideproject               ▰▰▰▰▰▰▰▰▱▱  83% · 4d 2h     100%
 ○ 21  long.address.for.demos    ▰▱▱▱▱▱▱▱▱▱   9% · 16h 17m    100%
@@ -47,17 +47,22 @@ in the `#` column, and are never reinterpreted as text matches.
   below 20%. A reset countdown such as `· 1d 7h` appears when the window is not
   full and its reset time is known; an exhausted window shows its countdown in
   red.
-- Rows without a five-hour bucket end after the weekly column, as `work` does
-  above. `—` means an account has no quota data for a visible group.
+- `—` marks a missing window or group. A five-hour value always stays
+  in its own column. Compact rows label the windows `wk` and `5h`.
+- If Google returns only individual model limits, `ag` asks Google's other
+  Cloud Code endpoint for the same project's usage. If neither reports
+  windows, `MODEL MIN` shows the lowest reported model percentage. This
+  refresh runs in memory without switching accounts or creating token files.
 - The most common email domain appears once in the header
   (`ACCOUNT (gmail.com)`) when at least two visible accounts share it. Those
   accounts show only their local part; accounts on other domains keep the full
   address.
 - Quota groups that appear on fewer than half of accounts with quota data are
-  hidden to keep the table compact. If this would hide every group, all groups appear.
+  hidden to keep the table compact. If that would leave a row empty, its
+  groups stay visible.
 - When the table is wider than the terminal, `ag` switches to compact rows
   automatically: a 6-cell bar and percentage, the group named once in the
-  header, and short reset hints such as `0% 3d` for exhausted accounts.
+  header, and short reset hints such as `0% wk 3d` for exhausted accounts.
 - In the table, accounts with errors get a red `!` after the address. When
   quota is unavailable, the error replaces the quota cells; compact rows mark
   it with `✗`. When a refresh fails and cached quota is available, the row
@@ -102,10 +107,13 @@ Use `ag --cached --json` for offline scripts or `ag -r --json` to force a refres
 
 In a terminal, `ag` displays the last saved quota snapshot before opening
 the keyring. The active marker can change once the current account is known.
-Rows refresh after one minute (`cache_ttl_secs` in the config, default `60`).
+Rows normally refresh after one minute (`cache_ttl_secs` in the config,
+default `60`). When Antigravity IDE reports the same signed-in account,
+`ag` checks its View Usage backend for that account even inside this minute.
+Use `ag --cached` to skip live checks.
 
-For the active account, `ag` first asks Antigravity’s running language server
-for quota. A normal request can reuse the server’s cache. If the server is
+For the active account, `ag` prefers a matching IDE backend and otherwise
+looks for the desktop language server. A normal request can reuse the server’s cache. If the server is
 unavailable, reports a different account, or returns no usable quota, `ag`
 queries the cloud directly. Other accounts refresh through the cloud in
 parallel. Automatic refreshes use up to eight workers. `ag -r` (or
@@ -160,6 +168,46 @@ confirmation unless `-y`/`--yes` is passed. Non-interactive shells require
 `-y`. Switch away from the active account before removing it. Removal clears the account’s cached data.
 Removing an account deletes its saved credential from the vault and its entry
 from the local account list.
+
+## Moving saved accounts to another PC
+
+Install a version of `ag` that supports account transfer on both PCs.
+On the source PC, open a terminal in a private folder and run
+
+```sh
+ag export
+```
+
+Enter a strong, unique passphrase of at least 12 characters twice. The
+prompt hides your input. Keep the passphrase in a password manager.
+There is no recovery option if you lose it. The command creates
+`ag-accounts.agx` in the current folder and refuses to overwrite a file.
+You can also specify a path, for example `ag export "my accounts.agx"`.
+
+Move the encrypted file to the destination PC. Keep the passphrase separate.
+From the folder containing the file, run
+
+```sh
+ag import
+ag --cached
+```
+
+Use `ag import "my accounts.agx"` for a custom filename. Only import a
+backup you trust. The file contains reusable sign-in credentials. Anyone
+with both the file and the passphrase may be able to use the accounts.
+Delete extra copies once you have verified the transfer.
+
+- The archive includes saved account identities, ordering and credentials.
+  It excludes configuration, OAuth client overrides and quota cache.
+  Export stops if a saved account lacks a usable refresh credential.
+- Import appends accounts in backup order and skips emails already saved
+  on the destination. It leaves the current Antigravity login unchanged.
+  Run `ag -r` to refresh quotas, then switch as usual.
+- The destination uses its own system credential store. If you configured
+  a custom OAuth client, configure the same client there. Google can
+  expire or revoke access. Use `ag add` to sign in again when needed.
+- The version 1 format uses Argon2id with a random salt and
+  XChaCha20-Poly1305 authenticated encryption. Backups are limited to 16 MiB.
 
 ## Switching behavior
 
@@ -223,6 +271,38 @@ release: it guarantees integrity against corruption/mixed transfers, while
 authenticity rests on the TLS connection to GitHub and control of the
 release itself.
 
+## Uninstalling on Linux
+
+Run `ag uninstall` to remove the executable you invoked and its matching
+`agswitch` link. Saved accounts, configuration and cached quotas stay
+available for a later installation. Other copies on your PATH are left alone.
+
+Use `ag uninstall --purge` **instead** to permanently remove all agswitch
+keyring entries and the entire `agswitch` directories under the Linux
+configuration, data and cache roots. This includes settings shared by other
+copies of `ag`. The [Linux files](#linux-files) table shows the defaults.
+The command respects `XDG_CONFIG_HOME`, `XDG_DATA_HOME` and `XDG_CACHE_HOME`.
+
+Run it as the account that installed `ag`, with your desktop keyring
+unlocked. If keyring cleanup fails, the executable stays available for
+a retry. Neither command removes Antigravity, signs you out of it, or
+revokes your Google account permissions.
+
+## Uninstalling on Windows
+
+Run `ag uninstall` to remove the copy you invoked. Reinstalling restores
+access to the saved accounts, settings and cached quotas for that Windows
+user. The command also handles the old `agswitch.exe` alias and update
+backups in the same folder. Open a new terminal to pick up user PATH changes.
+Shared directories and unrelated files stay in place.
+
+To permanently delete agswitch data for this Windows user, run
+`ag uninstall --purge` and confirm. This deletes the encrypted vault,
+saved account index, config, cache and legacy agswitch credentials.
+Other agswitch installations for the same user share this data.
+For unattended removal, use `ag uninstall --purge --yes`.
+Neither command removes Antigravity, signs it out or revokes Google access.
+
 ## Flags and subcommands
 
 | Flag / command | Meaning |
@@ -236,6 +316,9 @@ release itself.
 | `add [-m]` | Add one account, or several in a row |
 | `remove <ACCOUNT> [-y]` | Remove a saved account (alias `rm`) |
 | `update` | Install the latest release |
+| `export [FILE]` | Create an encrypted backup of saved accounts |
+| `import [FILE]` | Merge saved accounts from an encrypted backup |
+| `uninstall [--purge]` | Remove this installation. Windows also accepts `-y` or `--yes` to skip purge confirmation. |
 
 ## Troubleshooting
 

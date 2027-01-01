@@ -668,7 +668,44 @@ pub struct AccountView {
     pub refreshing: bool,
 }
 
+impl QuotaBucket {
+    pub fn period(&self) -> Option<&str> {
+        if let Some(w) = self.window.as_deref().filter(|w| !w.is_empty()) {
+            return Some(w);
+        }
+        let name = self.name.to_ascii_lowercase();
+        if self.id.ends_with("-weekly") || name.contains("weekly") {
+            Some("weekly")
+        } else if self.id.ends_with("-5h")
+            || matches!(name.as_str(), "5h" | "five hour")
+            || ["5-hour", "5 hour", "five hour"]
+                .iter()
+                .any(|s| name.contains(s))
+        {
+            Some("5h")
+        } else {
+            None
+        }
+    }
+}
+
+impl QuotaGroup {
+    pub fn model_only(&self) -> bool {
+        self.name.eq_ignore_ascii_case("All Models")
+            && !self.buckets.is_empty()
+            && self.buckets.iter().all(|b| b.period().is_none())
+    }
+}
+
 impl QuotaData {
+    pub fn model_only(&self) -> bool {
+        self.groups.iter().any(QuotaGroup::model_only)
+            && self
+                .groups
+                .iter()
+                .all(|g| g.buckets.is_empty() || g.model_only())
+    }
+
     pub fn from_api(value: &Value) -> Result<Self> {
         let groups = value
             .get("groups")
@@ -708,10 +745,15 @@ impl QuotaData {
                     .get("resetTime")
                     .and_then(Value::as_str)
                     .map(str::to_string);
-                let remaining = b
-                    .get("remainingFraction")
-                    .and_then(Value::as_f64)
-                    .unwrap_or_else(|| if reset_time.is_some() { 0.0 } else { 1.0 });
+                let remaining = match b.get("remainingFraction") {
+                    Some(v) => match v.as_f64() {
+                        Some(f) if (0.0..=1.0).contains(&f) => f,
+                        _ => continue,
+                    },
+                    // Proto JSON can omit a zero fraction on exhausted buckets.
+                    None if reset_time.is_some() => 0.0,
+                    None => continue,
+                };
                 buckets.push(QuotaBucket {
                     id,
                     name,
@@ -720,12 +762,16 @@ impl QuotaData {
                     reset_time,
                 });
             }
+            if buckets.is_empty() {
+                continue;
+            }
             out.push(QuotaGroup {
                 name,
                 description,
                 buckets,
             });
         }
+        anyhow::ensure!(!out.is_empty(), "no usable quota buckets");
         Ok(Self { groups: out })
     }
 }

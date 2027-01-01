@@ -24,6 +24,7 @@ pub struct AppContext {
 }
 
 struct LocalSession {
+    is_ide: bool,
     client: LsClient,
     status: Value,
     email: String,
@@ -35,17 +36,42 @@ impl LocalSession {
         let status = client.get_user_status().ok()?;
         let email = ls_email(&status)?;
         Some(Self {
+            is_ide: false,
             client,
             status,
             email,
         })
     }
 
+    // The IDE's View Usage panel queries its own hub. Its result can differ
+    // from the direct cloud response, especially just after a request.
+    // Never infer the active account from an unrelated IDE window.
+    fn matching_ide(hubs: &[DaemonInfo], expected: &str) -> Option<Self> {
+        let mut session = hubs
+            .iter()
+            .filter_map(Self::load)
+            .find(|ls| ls.email.eq_ignore_ascii_case(expected))?;
+        session.is_ide = true;
+        Some(session)
+    }
+
+    fn live_ide_account(&self, email: &str) -> bool {
+        self.is_ide && self.email.eq_ignore_ascii_case(email)
+    }
+
     fn quota_for(&self, job: &Job, force: bool) -> Option<QuotaData> {
         if !self.email.eq_ignore_ascii_case(&job.email) || !job.credential.belongs_to(&job.email) {
             return None;
         }
-        self.client.quota(force).ok()
+        let quota = self.client.quota(force).ok()?;
+        // A panel can switch accounts while the quota request is in flight.
+        // Quota responses carry no identity of their own.
+        if self.is_ide
+            && !ls_email(&self.client.get_user_status().ok()?)?.eq_ignore_ascii_case(&job.email)
+        {
+            return None;
+        }
+        Some(quota)
     }
 }
 
@@ -91,19 +117,21 @@ pub fn load_context() -> Result<AppContext> {
     let config = store::load_config()?;
     let active = store::read_active_credential()?;
     let credential_email = active.as_ref().and_then(|c| c.email());
-    // Overlap the single status RPC with loading the saved keyring entries.
-    let (mut vault, session) =
-        if let Some(daemon) = active.as_ref().and_then(|_| util::current_daemon()) {
-            std::thread::scope(|scope| -> Result<_> {
-                let session = scope.spawn(|| LocalSession::load(&daemon));
-                let vault = store::read_vault()?;
-                // A panicked status worker degrades to "no session";
-                // release builds abort on panic, so never expect() here.
-                Ok((vault, session.join().ok().flatten()))
-            })?
-        } else {
-            (store::read_vault()?, None)
-        };
+    // Keep IDE discovery separate from desktop restart/kill logic.
+    let (mut vault, session) = if active.is_some() {
+        std::thread::scope(|scope| -> Result<_> {
+            let session = scope.spawn(|| {
+                credential_email
+                    .as_deref()
+                    .and_then(|email| LocalSession::matching_ide(&crate::ide::ide_daemons(), email))
+                    .or_else(|| util::current_daemon().as_ref().and_then(LocalSession::load))
+            });
+            let vault = store::read_vault()?;
+            Ok((vault, session.join().ok().flatten()))
+        })?
+    } else {
+        (store::read_vault()?, None)
+    };
     let mut state = store::load_state()?;
     let reported_email = session.as_ref().map(|ls| ls.email.clone());
     let (active_email, identity_mismatch) = active_identity(
@@ -321,6 +349,7 @@ enum RefreshResult {
 fn refresh_job(job: Job, ctx: &AppContext, force: bool, api: &ApiClient) -> RefreshResult {
     if let Some(ls) = &ctx.session
         && let Some(quota) = ls.quota_for(&job, force)
+        && !quota.model_only()
     {
         return RefreshResult::Local(quota, util::now_ts());
     }
@@ -528,8 +557,8 @@ fn refresh_workers(jobs: usize, force: bool) -> usize {
 }
 
 /// Optimistically show cached views and stream quota updates as each account
-/// finishes fetching in parallel. Accounts refreshed within the 1-minute TTL
-/// are served directly from cache unless `force` is true.
+/// finishes fetching in parallel. Inside the TTL, check only the active
+/// IDE account against its hub. Forced refreshes ask for fresh data for all.
 pub fn refresh_views_streaming<F>(
     ctx: &AppContext,
     force: bool,
@@ -552,6 +581,10 @@ where
         .filter_map(|account| {
             let cache = snapshot_state.get_cache(&account.email);
             let stale = force
+                || ctx
+                    .session
+                    .as_ref()
+                    .is_some_and(|ls| ls.live_ide_account(&account.email))
                 || cache
                     .and_then(|c| c.fetched_at)
                     .map(|ts| now - ts >= ttl)
@@ -2421,6 +2454,44 @@ pub(crate) mod tests {
             parse_pick(&accounts, &candidates, "spam"),
             Pick::Invalid
         ));
+    }
+
+    #[test]
+    fn ide_quota_uses_matching_hub_and_rejects_mid_request_switch() {
+        let status = |email| serde_json::json!({"userStatus":{"email":email}});
+        let quota = serde_json::json!({"response":{"groups":[{"displayName":"Gemini Models",
+            "buckets":[{"bucketId":"gemini-weekly","window":"weekly","remainingFraction":0.9896464}]}]}});
+        let (other, wrong_server) =
+            mock_language_server(vec![("GetUserStatus", "{}", status("a@test.dev.au"))]);
+        let (hub, server) = mock_language_server(vec![
+            ("GetUserStatus", "{}", status("A@test.dev")),
+            (
+                "RetrieveUserQuotaSummary",
+                r#"{"forceRefresh":false}"#,
+                quota.clone(),
+            ),
+            ("GetUserStatus", "{}", status("a@test.dev")),
+            (
+                "RetrieveUserQuotaSummary",
+                r#"{"forceRefresh":true}"#,
+                quota,
+            ),
+            ("GetUserStatus", "{}", status("other@test.dev")),
+        ]);
+        let ls = LocalSession::matching_ide(&[other, hub], "a@test.dev").unwrap();
+        let job = Job {
+            email: "a@test.dev".into(),
+            credential: saved("a@test.dev").credential().unwrap(),
+            cached_tier: None,
+            tier_fetched_at: None,
+        };
+        assert!(ls.live_ide_account(&job.email));
+        assert!(!ls.live_ide_account("other@test.dev"));
+        let fresh = ls.quota_for(&job, false).unwrap();
+        assert_eq!(util::pct(fresh.groups[0].buckets[0].remaining), 99);
+        assert!(ls.quota_for(&job, true).is_none());
+        wrong_server.join().unwrap();
+        server.join().unwrap();
     }
 
     #[test]

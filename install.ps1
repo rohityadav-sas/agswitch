@@ -34,6 +34,11 @@
 
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
     if (($userPath -split ';') -notcontains $bin) {
+        # Remember that this installer added a custom directory to PATH.
+        $marker = Join-Path $bin '.agswitch-path'
+        if (!(Test-Path -LiteralPath $marker)) {
+            [IO.File]::WriteAllText($marker, 'agswitch-v1')
+        }
         [Environment]::SetEnvironmentVariable('Path', ("$userPath;$bin").TrimStart(';'), 'User')
     }
     if (($env:Path -split ';') -notcontains $bin) { $env:Path = "$bin;$env:Path" }

@@ -37,7 +37,7 @@ pub fn home_dir() -> PathBuf {
 pub fn roaming() -> PathBuf {
     absolute("APPDATA").unwrap_or_else(|| home_dir().join("AppData/Roaming"))
 }
-fn local() -> PathBuf {
+pub(crate) fn local() -> PathBuf {
     absolute("LOCALAPPDATA").unwrap_or_else(|| home_dir().join("AppData/Local"))
 }
 pub fn config_dir() -> PathBuf {

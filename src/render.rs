@@ -32,28 +32,13 @@ fn level_text(text: &str, level: Level) -> String {
     }
 }
 
-fn bucket_key(bucket: &QuotaBucket) -> String {
-    let raw = match bucket.window.as_deref() {
-        Some("weekly") => "wk".to_string(),
-        Some("5h") => "5h".to_string(),
-        Some(other) => other.to_string(),
-        None => bucket_short(&bucket.name),
-    };
-    util::truncate_display(&raw, 3)
-}
+const MODEL_MIN: &str = "Model min";
 
-fn bucket_short(name: &str) -> String {
-    let lower = name.to_lowercase();
-    if lower.contains("weekly") {
-        "wk".into()
-    } else if lower.contains("5-hour") || lower.contains("5 hour") || lower.contains("five hour") {
-        "5h".into()
-    } else {
-        name.to_string()
+fn group_short(group: &QuotaGroup) -> String {
+    let name = &group.name;
+    if group.model_only() {
+        return MODEL_MIN.into();
     }
-}
-
-fn group_short(name: &str) -> String {
     let lower = name.to_lowercase();
     if lower.starts_with("gemini") {
         "Gemini".into()
@@ -124,14 +109,14 @@ fn group_info(group: &QuotaGroup) -> GroupInfo<'_> {
     let mut five = None;
     let mut extras = Vec::new();
     for bucket in &group.buckets {
-        match bucket_key(bucket).as_str() {
-            "wk" => weekly = Some(bucket),
-            "5h" => five = Some(bucket),
+        match bucket.period() {
+            Some("weekly") => weekly = Some(bucket),
+            Some("5h") => five = Some(bucket),
             _ => extras.push(bucket),
         }
     }
     GroupInfo {
-        name: group_short(&group.name),
+        name: group_short(group),
         weekly,
         five,
         extras,
@@ -152,6 +137,16 @@ fn groups_of(view: &AccountView) -> Vec<GroupInfo<'_>> {
         .unwrap_or_default()
 }
 
+fn primary_bucket<'a>(group: &GroupInfo<'a>) -> Option<&'a QuotaBucket> {
+    group.weekly.or(group.five).or_else(|| {
+        group
+            .extras
+            .iter()
+            .copied()
+            .min_by(|a, b| a.remaining.total_cmp(&b.remaining))
+    })
+}
+
 fn group_score(group: &GroupInfo<'_>) -> u8 {
     // Rank by the windows the table actually displays (weekly + 5H). Extra
     // buckets must not drag an otherwise healthy account to rank 0.
@@ -161,6 +156,7 @@ fn group_score(group: &GroupInfo<'_>) -> u8 {
         .chain(group.five)
         .map(bucket_pct)
         .min()
+        .or_else(|| primary_bucket(group).map(bucket_pct))
         .unwrap_or(100)
 }
 
@@ -265,10 +261,9 @@ fn account_width(views: &[&AccountView], common: Option<&str>) -> usize {
 }
 
 fn has_five_bucket(views: &[&AccountView], group_name: &str, cache: &GroupCache<'_>) -> bool {
-    views.iter().any(|v| {
-        find_group_cached(cache, v, group_name)
-            .is_some_and(|g| g.weekly.is_some() && g.five.is_some())
-    })
+    views
+        .iter()
+        .any(|v| find_group_cached(cache, v, group_name).is_some_and(|g| g.five.is_some()))
 }
 
 fn weekly_width(views: &[&AccountView], group_name: &str, cache: &GroupCache<'_>) -> usize {
@@ -286,7 +281,7 @@ pub fn visible_group_names(views: &[&AccountView]) -> Vec<String> {
     for quota in views.iter().filter_map(|v| v.quota.as_ref()) {
         total += 1;
         for group in quota.groups.iter().filter(|g| !g.buckets.is_empty()) {
-            let name = group_short(&group.name);
+            let name = group_short(group);
             if let Some((_, count, last)) = counts
                 .iter_mut()
                 .find(|(n, _, _)| n.eq_ignore_ascii_case(&name))
@@ -300,10 +295,24 @@ pub fn visible_group_names(views: &[&AccountView]) -> Vec<String> {
             }
         }
     }
-    let show_all = counts.iter().all(|(_, count, _)| count * 2 < total);
+    // Keep every group of accounts that would otherwise have no visible
+    // quota. Compare against the original majority, independent of row order.
+    let mut required = Vec::new();
+    for view in views {
+        let groups = groups_of(view);
+        if !groups.iter().any(|g| {
+            counts
+                .iter()
+                .any(|(name, count, _)| *count * 2 >= total && name.eq_ignore_ascii_case(&g.name))
+        }) {
+            required.extend(groups.into_iter().map(|g| g.name));
+        }
+    }
     let mut shown: Vec<(String, usize)> = counts
         .into_iter()
-        .filter(|(_, count, _)| show_all || count * 2 >= total)
+        .filter(|(name, count, _)| {
+            count * 2 >= total || required.iter().any(|n| n.eq_ignore_ascii_case(name))
+        })
         .map(|(name, count, _)| (name, count))
         .collect();
     // Stable column order across live frames: frequency desc, then name.
@@ -348,10 +357,10 @@ fn primary_cell(group: Option<&GroupInfo<'_>>) -> String {
     let Some(group) = group else {
         return "—".dimmed();
     };
-    let primary = group
-        .weekly
-        .or(group.five)
-        .or_else(|| group.extras.first().copied());
+    if group.weekly.is_none() && group.five.is_some() {
+        return "—".dimmed();
+    }
+    let primary = primary_bucket(group);
     let pct = primary.map(bucket_pct).unwrap_or(100);
     let pct_text = level_text(&format!("{pct:>3}%"), Level::from_pct(pct));
     let reset = primary.map(format_reset_dot).unwrap_or_default();
@@ -362,9 +371,6 @@ fn five_cell(group: Option<&GroupInfo<'_>>) -> String {
     let Some(group) = group else {
         return String::new();
     };
-    if group.weekly.is_none() {
-        return String::new();
-    }
     let Some(five) = group.five else {
         return String::new();
     };
@@ -377,10 +383,16 @@ fn five_cell(group: Option<&GroupInfo<'_>>) -> String {
 fn cell_content(group: Option<&GroupInfo<'_>>) -> String {
     let base = primary_cell(group);
     let five = five_cell(group);
-    if five.is_empty() {
-        base
+    if group.is_some_and(|g| g.weekly.is_some()) {
+        if five.is_empty() {
+            format!("{base} wk")
+        } else {
+            format!("{base} wk  {five} 5h")
+        }
+    } else if !five.is_empty() {
+        format!("{five} 5h")
     } else {
-        format!("{base}  {five}")
+        base
     }
 }
 
@@ -466,7 +478,18 @@ fn table_lines(
                 "5H".bold()
             ));
         } else {
-            header.push_str(&util::pad_display("WEEKLY", ww).bold());
+            let label = if names[0] == MODEL_MIN {
+                "MODEL MIN"
+            } else if shown
+                .iter()
+                .filter_map(|v| find_group_cached(cache, v, &names[0]))
+                .all(|g| g.weekly.is_some())
+            {
+                "WEEKLY"
+            } else {
+                "REMAINING"
+            };
+            header.push_str(&util::pad_display(label, ww).bold());
         }
     } else {
         for (index, name) in names.iter().enumerate() {
@@ -514,7 +537,12 @@ fn table_lines(
             let group = find_group_cached(cache, view, &names[0]);
             let weekly = primary_cell(group);
             let five = if show_five {
-                five_cell(group)
+                let five = five_cell(group);
+                if five.is_empty() {
+                    "—".dimmed()
+                } else {
+                    five
+                }
             } else {
                 String::new()
             };
@@ -595,6 +623,25 @@ fn compact_cell(group: &GroupInfo<'_>, with_name: bool) -> String {
     } else {
         format!("{} {}", bar(pct, 6), level)
     };
+    if let (Some(weekly), Some(five)) = (group.weekly, group.five) {
+        let wk = bucket_pct(weekly);
+        let h = bucket_pct(five);
+        let values = format!(
+            "{} wk {} 5h",
+            level_text(&format!("{wk}%"), Level::from_pct(wk)),
+            level_text(&format!("{h}%"), Level::from_pct(h))
+        );
+        cell = if with_name {
+            format!("{} {values}", group.name.dimmed())
+        } else {
+            values
+        };
+    }
+    if group.weekly.is_none() && group.five.is_some() {
+        cell.push_str(" 5h");
+    } else if group.weekly.is_some() && group.five.is_none() {
+        cell.push_str(" wk");
+    }
     if pct == 0
         && let Some(reset) = zero_reset(group)
     {
@@ -989,6 +1036,67 @@ mod tests {
     }
 
     #[test]
+    fn ide_weekly_survives_a_majority_of_model_only_responses() {
+        let mut model = view(1, "a@test.dev", 1.0);
+        model.quota = Some(
+            QuotaData::from_api(&serde_json::json!({"groups":[{
+                "displayName":"All Models", "buckets":[
+                    {"bucketId":"carbon","remainingFraction":1.0},
+                    {"bucketId":"hydrogen","remainingFraction":0.65}
+                ]
+            }]}))
+            .unwrap(),
+        );
+        let mut other = model.clone();
+        other.number = 2;
+        let weekly = view_groups(3, "c@test.dev", &[("Gemini", 0.9896464), ("Claude", 0.42)]);
+        let refs = [&model, &other, &weekly];
+        let cache = build_group_cache(&refs);
+        let single = table_lines(&refs[..2], 0, &cache).join("\n");
+        assert!(single.contains("MODEL MIN") && !single.contains("WEEKLY"));
+        for lines in [
+            table_lines(&refs, 0, &cache),
+            compact_lines(&refs, true, 0, &cache),
+        ] {
+            let text = lines.join("\n");
+            assert!(
+                text.contains("42%")
+                    && text.contains("99%")
+                    && text.contains("65%")
+                    && !text.contains("100%"),
+                "{text}"
+            );
+        }
+        assert_eq!(
+            quota_rank(&model, &visible_group_names(&refs)).unwrap().0,
+            65
+        );
+    }
+
+    #[test]
+    fn five_only_is_never_displayed_as_weekly() {
+        let mut five = view(1, "five@test.dev", 0.37);
+        five.quota = Some(QuotaData::from_api(&serde_json::json!({"groups":[{
+            "displayName":"Gemini", "buckets":[{"bucketId":"gemini-5h","remainingFraction":0.37}]
+        }]})).unwrap());
+        let weekly = view(2, "week@test.dev", 0.93);
+        let refs = [&five, &weekly];
+        let cache = build_group_cache(&refs);
+        let lines = table_lines(&refs, 0, &cache);
+        assert!(
+            lines[2].contains("—") && lines[2].ends_with("37%"),
+            "{lines:?}"
+        );
+        assert_eq!(
+            util::visible_width(lines[2].split("37%").next().unwrap()),
+            util::visible_width(lines[0].split("5H").next().unwrap())
+        );
+        assert!(lines[3].contains("93%") && lines[3].ends_with("—"));
+        let compact = compact_lines(&refs, true, 0, &cache).join("\n");
+        assert!(compact.contains("37% 5h") && compact.contains("93% wk"));
+    }
+
+    #[test]
     fn sparse_groups_are_hidden() {
         let views = vec![
             view(1, "alice@gmail.com", 0.5),
@@ -1058,7 +1166,22 @@ mod tests {
         assert!(text.contains("ACCOUNT (gmail.com)"));
         assert!(text.contains("│ Gemini"));
         assert_eq!(text.matches("Gemini").count(), 1);
-        assert!(text.contains("0% 4d"));
+        assert!(text.contains("0% wk 4d"));
+    }
+
+    #[test]
+    fn starter_weekly_quota_matches_ide_usage() {
+        let mut views = vec![view(1, "starter@test.dev", 0.9896464)];
+        set_reset(
+            &mut views,
+            util::format_rfc3339(util::now_ts() + 6 * 86400 + 37800, 0),
+        );
+        let visible: Vec<_> = views.iter().collect();
+        let cache = build_group_cache(&visible);
+        let table = table_lines(&visible, 0, &cache).join("\n");
+        assert!(table.contains("99%") && table.contains("6d 10h"), "{table}");
+        let compact = compact_lines(&visible, true, 0, &cache).join("\n");
+        assert!(compact.contains("99%"), "{compact}");
     }
 
     #[test]
@@ -1111,6 +1234,11 @@ mod tests {
         assert!(pro_text.contains("5H"));
         assert!(pro_text.contains("75% · 3d 2"));
         assert!(pro_text.contains("90% · 12m"));
+        let mixed = [&views[0], &pro_views[0]];
+        let cache = build_group_cache(&mixed);
+        assert!(table_lines(&mixed, 0, &cache)[2].contains("—"));
+        let compact = compact_lines(&mixed, true, 0, &cache).join("\n");
+        assert!(compact.contains("75% wk 90% 5h"), "{compact}");
     }
 
     #[test]
