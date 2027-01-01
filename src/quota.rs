@@ -107,6 +107,26 @@ impl ApiClient {
         )
     }
 
+    fn headers<'a>(
+        cred: &Credential,
+        authorization: &'a str,
+        ua: &'a str,
+    ) -> Vec<(&'static str, &'a str)> {
+        let mut headers = vec![
+            ("Authorization", authorization),
+            ("User-Agent", ua),
+            ("Content-Type", "application/json"),
+        ];
+        // Unified consumer sessions otherwise get model availability instead
+        // of the IDE's shared weekly and five-hour windows on both hosts.
+        if cred.value.get("unified").and_then(Value::as_bool) == Some(true)
+            && cred.auth_method() == "consumer"
+        {
+            headers.push(("X-Aicode-Account-Track", "consumer"));
+        }
+        headers
+    }
+
     fn call(
         &self,
         base: &str,
@@ -116,6 +136,8 @@ impl ApiClient {
     ) -> Result<Value, QuotaError> {
         let token = cred.access_token().ok_or(QuotaError::Unauthorized)?;
         let ua = self.user_agent(cred.auth_method());
+        let authorization = format!("Bearer {token}");
+        let headers = Self::headers(cred, &authorization, &ua);
         let body_str = serde_json::to_string(&body)
             .map_err(|e| QuotaError::Other(format!("serializing {path} request: {e}")))?;
         // Retry transient failures (429/5xx) with backoff, honoring
@@ -126,11 +148,7 @@ impl ApiClient {
             let r = crate::http::request(
                 "POST",
                 &format!("{base}:{path}"),
-                &[
-                    ("Authorization", &format!("Bearer {token}")),
-                    ("User-Agent", &ua),
-                    ("Content-Type", "application/json"),
-                ],
+                &headers,
                 Some(body_str.as_str()),
                 Duration::from_secs(if base == BASE { 30 } else { 3 }),
             )
@@ -290,6 +308,51 @@ impl LsClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_unified_consumer_requests_set_account_track() {
+        for (unified, method, expected) in [
+            (Some(true), Some("consumer"), true),
+            (Some(true), None, true),
+            (Some(false), Some("consumer"), false),
+            (None, Some("consumer"), false),
+            (Some(true), Some("business"), false),
+        ] {
+            let mut value = json!({"token":{}});
+            if let Some(flag) = unified {
+                value["unified"] = flag.into();
+            }
+            if let Some(name) = method {
+                value["auth_method"] = name.into();
+            }
+            let cred = Credential::from_value(value).unwrap();
+            let headers = ApiClient::headers(&cred, "Bearer test", "ag-test");
+            assert_eq!(
+                headers.contains(&("X-Aicode-Account-Track", "consumer")),
+                expected
+            );
+            assert!(headers.contains(&("Authorization", "Bearer test")));
+        }
+    }
+
+    #[test]
+    fn unified_session_keeps_account_track_after_token_refresh() {
+        let mut cred = Credential::from_value(json!({
+            "unified":true, "auth_method":"consumer",
+            "token":{"access_token":"old","refresh_token":"fixture"}
+        }))
+        .unwrap();
+        cred.set_tokens("new", 3600, None, None);
+        let headers = ApiClient::headers(&cred, "Bearer new", "ag-test");
+        assert_eq!(
+            headers
+                .iter()
+                .filter(|(key, _)| *key == "X-Aicode-Account-Track")
+                .count(),
+            1
+        );
+        assert!(headers.contains(&("X-Aicode-Account-Track", "consumer")));
+    }
 
     #[test]
     fn fallback_requires_real_windows_and_skips_complete_results() {

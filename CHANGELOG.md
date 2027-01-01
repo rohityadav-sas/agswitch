@@ -1,5 +1,13 @@
 # Changelog
 
+## 3.6.1 - 2027-01-01
+
+### Fixed
+
+- Fixed missing weekly and five-hour limits for inactive accounts on Windows.
+  For unified consumer sign-ins, `ag` now sends the account track header
+  Google needs to return these limits without switching accounts.
+
 ## 3.6.0 - 2027-01-01
 
 ### Added
