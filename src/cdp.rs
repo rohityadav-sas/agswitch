@@ -106,6 +106,42 @@ fn targets(port: u16) -> Result<Vec<Value>> {
     serde_json::from_str(&text).context("parsing Antigravity's DevTools targets")
 }
 
+fn desktop_target(targets: &[Value], hub: u16) -> Option<&str> {
+    let origin = format!("http://127.0.0.1:{hub}/");
+    page_targets(targets).into_iter().find_map(|t| {
+        t["url"]
+            .as_str()?
+            .starts_with(&origin)
+            .then_some(t["webSocketDebuggerUrl"].as_str()?)
+    })
+}
+
+/// Notify the live desktop even if its on-disk onboarding marker already
+/// matches. Never send account data to an arbitrary DevTools page.
+pub fn publish_onboarding(port: u16, hub: u16, changes: &Value) -> Result<()> {
+    let pages = targets(port)?;
+    let url = desktop_target(&pages, hub).context("no matching desktop window")?;
+    let (mut stream, deadline) = ws_open(url)?;
+    let deadline = deadline.min(Instant::now() + Duration::from_secs(1));
+    let expression = format!(
+        "location.origin === 'http://127.0.0.1:{hub}' && window.nativeStorage.updateItems({changes}).then(() => true)"
+    );
+    let payload = serde_json::json!({
+        "id": 1, "method": "Runtime.evaluate",
+        "params": {"expression": expression, "awaitPromise": true, "returnByValue": true}
+    });
+    ws_send(&mut stream, &payload.to_string(), deadline)?;
+    let reply: Value = serde_json::from_str(&ws_recv(&mut stream, deadline)?)?;
+    if reply
+        .pointer("/result/result/value")
+        .and_then(Value::as_bool)
+        != Some(true)
+    {
+        bail!("desktop storage update unavailable");
+    }
+    Ok(())
+}
+
 /// Ask the Antigravity window to reload its renderer, leaving the app and its
 /// language server running.
 pub fn reload_renderer(port: u16) -> Result<()> {
@@ -478,4 +514,22 @@ pub fn wait_onboarding_cleared(port: u16, timeout: Duration) -> bool {
         std::thread::sleep(Duration::from_secs(2));
     }
     !onboarding_visible(port)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn onboarding_only_targets_the_running_desktop_origin() {
+        let mut pages = vec![
+            json!({"type":"page","url":"http://127.0.0.1:12345/","webSocketDebuggerUrl":"other"}),
+            json!({"type":"page","url":"https://example.org/http://127.0.0.1:1234/","webSocketDebuggerUrl":"external"}),
+            json!({"type":"worker","url":"http://127.0.0.1:1234/","webSocketDebuggerUrl":"worker"}),
+        ];
+        assert_eq!(desktop_target(&pages, 1234), None);
+        pages.push(json!({"type":"page","url":"http://127.0.0.1:1234/chat","webSocketDebuggerUrl":"desktop"}));
+        assert_eq!(desktop_target(&pages, 1234), Some("desktop"));
+    }
 }

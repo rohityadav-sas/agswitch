@@ -242,11 +242,23 @@ release itself.
 - **Saved account needs sign-in:** run `ag add` and choose the same Google
   account. It recognizes the existing account and refreshes its credentials in
   place. The table marks accounts with errors using `!`.
-- **OAuth client not detected:** `ag` reads Antigravity's Google OAuth client
-  from the installed language server binary. If detection fails, set
-  `client_id` and `client_secret` in `~/.config/agswitch/config.json`, or set
-  `AGSWITCH_CLIENT_ID` and `AGSWITCH_CLIENT_SECRET`. `AGSWITCH_LS_BINARY` can
-  point at a different language server binary.
+- **OAuth client not detected**. On Windows, open the IDE and allow the backend
+  installation to finish. Since v3.5.1, `ag` checks an explicit
+  `AGSWITCH_LS_BINARY` path first, then Desktop's `language_server.exe`, then
+  `%USERPROFILE%\.gemini\bin\agy.exe`. If you use v3.5.0 or a custom install,
+  point PowerShell at the installed backend and retry in the same terminal.
+
+  ```powershell
+  $backend = "$HOME\.gemini\bin\agy.exe"
+  if (Test-Path -LiteralPath $backend -PathType Leaf) {
+      $env:AGSWITCH_LS_BINARY = $backend
+      ag add
+  }
+  ```
+
+  For a custom Desktop install, use the full path of `language_server.exe`
+  instead. You can also configure your own `client_id` and `client_secret`
+  or set `AGSWITCH_CLIENT_ID` and `AGSWITCH_CLIENT_SECRET`.
 - **Google did not return a refresh token:** remove ag's access at
   `myaccount.google.com/permissions` and try `ag add` again.
 - **Window label is stale after switching:** launch Antigravity with
@@ -264,10 +276,17 @@ release itself.
 
 Linux and Windows x86_64 are release targets. On Windows use a current
 Windows 10 or 11 installation with the system `curl.exe`, Windows PowerShell
-and the unified-session version of Antigravity Desktop. Run as an ordinary
+and Antigravity Desktop with unified login or Antigravity IDE. Run as an ordinary
 user in the same session as the app, including on Remote Desktop.
 
-The default executable is `%LOCALAPPDATA%\Programs\Antigravity\Antigravity.exe`
+The [Windows installer](../install.ps1) installs the latest `ag.exe` in
+`%LOCALAPPDATA%\Programs\agswitch` and updates your user PATH. Set
+`$env:AGSWITCH_INSTALL_DIR` to choose a different folder. For a manual install,
+download `ag-windows-x86_64.exe` and `SHA256SUMS` from the [latest release](https://github.com/rohityadav-sas/agswitch/releases/latest).
+Check `Get-FileHash .\ag-windows-x86_64.exe` against the Windows entry,
+rename the binary to `ag.exe` and place it on your PATH.
+
+The default Desktop executable is `%LOCALAPPDATA%\Programs\Antigravity\Antigravity.exe`
 or `%ProgramFiles%\Antigravity\Antigravity.exe`. For a custom installation,
 set `$env:AGSWITCH_APP_BINARY` to the full path of the desktop executable.
 The language server is located under `resources\bin\language_server.exe`.
@@ -287,31 +306,50 @@ login requests the unified API permission needed by Antigravity Desktop.
 The vault belongs to the Windows user who saved it. Copying the directory
 to another machine is not a supported way to transfer accounts.
 
-### Antigravity IDE on Windows
+### Antigravity IDE on Linux and Windows
 
-For a custom IDE installation set
-`$env:AGSWITCH_IDE_BINARY` to the full path of `Antigravity IDE.exe`.
+With the IDE open, run `ag next`. The CLI asks each IDE backend to reread
+the shared session and checks its reported email before completing the
+switch. This works with or without the desktop app running. No separate
+extension is needed.
 
-With the IDE open, run `ag next`. The CLI asks the IDE's
-`%USERPROFILE%\.gemini\bin\agy.exe` backend to reread the credential
-and checks its reported email. No separate extension is needed. On IDE 2.10.0,
-the built-in panel rerenders when its display settings change. To trigger
-that event, ag temporarily sets `antigravity.showInstanceHeader` in the
-IDE user data directory's `User/settings.json` for about half a second.
-It locks out other writers and restores the original bytes, or deletes the
-temporary file if none existed. An abrupt process termination during that
-interval could leave the display setting in place. The panel reloads, so
-finish any drafts there first. The IDE window stays open.
+On Linux, `ag` looks for `~/.gemini/bin/agy` running as a hub under
+`antigravity-ide`. Standalone CLI hubs are ignored. For a renamed IDE binary
+set `AGSWITCH_IDE_BINARY` to its absolute executable path. On Windows set
+`$env:AGSWITCH_IDE_BINARY` to the full path of `Antigravity IDE.exe` for a
+custom installation.
 
-The CLI returns after verifying the backend email and saving the switch.
-With the default `skip_onboarding` setting, a short-lived background process
-uses Windows UI Automation to check the signed-in label and dismiss
-**Before you get started** in the Agent and Settings views. The dialog may
-appear briefly. The helper only presses Continue when it recognizes the
-English dialog and both optional boxes are unchecked. A later switch cancels
-the old helper. The helper may retry the display setting once for 1.2 seconds
-if the label is stale and `ui_reload` is enabled.
+On IDE 2.10.0, changing `antigravity.showInstanceHeader` rerenders the
+built-in panel. To trigger this, `ag` temporarily changes the active IDE
+profile's `User/settings.json` for about half a second. It restores the
+original bytes or removes the temporary file if none existed. Windows locks
+out other writers. Linux uses an advisory lock and skips restoration if it
+detects a concurrent edit or replacement. An abrupt exit during refresh can
+leave the display setting in place. Finish panel drafts before switching.
+The IDE window stays open.
 
+With the default `skip_onboarding` setting, a background helper looks for
+**Before you get started** in the verified IDE's Agent and Settings views.
+It only presses Continue when the signed-in label matches the requested
+account, the English dialog is recognized and both optional boxes are
+unchecked. A later switch cancels the previous helper.
+
+- **Linux** uses AT-SPI through `/usr/bin/python3`, PyGObject and the Atspi
+  2.0 bindings. If the IDE is missing from the accessibility tree, close
+  it and launch it with the following command. This enables accessibility
+  for that process without changing the desktop's global settings.
+
+  ```sh
+  env -u NO_AT_BRIDGE ACCESSIBILITY_ENABLED=1 GTK_MODULES=atk-bridge antigravity-ide --force-renderer-accessibility
+  ```
+
+  If accessibility is unavailable, dismiss the dialog manually. To check
+  a signed-in IDE from a source checkout without switching accounts, run
+  `cargo test --locked linux_ide_smoke -- --ignored`.
+- **Windows** uses UI Automation and may retry the display change once for
+  1.2 seconds if the label is stale and `ui_reload` is enabled.
+
+Wait for the Agent panel and signed-in status label to load before switching.
 Keep the IDE panel and status bar visible. Set `"skip_onboarding": false`
 in the existing version 1 configuration to handle onboarding manually.
 With a locked file, a different settings

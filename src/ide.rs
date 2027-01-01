@@ -8,24 +8,21 @@ use crate::{
 use anyhow::{Context, Result, bail};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+#[path = "linux_ide.rs"]
+mod platform;
+#[cfg(windows)]
+use crate::windows as platform;
+
 pub struct Ide {
     hubs: Vec<DaemonInfo>,
-    #[cfg(windows)]
     refresh_panel: bool,
 }
 
 impl Ide {
     pub fn discover(refresh_panel: bool) -> Self {
-        #[cfg(windows)]
-        let hubs = crate::windows::ide_daemons();
-        #[cfg(not(windows))]
-        let hubs = {
-            let _ = refresh_panel;
-            Vec::new()
-        };
         Self {
-            hubs,
-            #[cfg(windows)]
+            hubs: platform::ide_daemons(),
             refresh_panel,
         }
     }
@@ -38,28 +35,23 @@ impl Ide {
     // after a credential write are handled by verify, inside rollback.
     pub fn notify(&self) {
         for d in &self.hubs {
-            #[cfg(windows)]
-            crate::windows::cancel_onboarding(d.pid);
+            platform::cancel_onboarding(d.pid);
             if let Ok(client) = LsClient::with_timeout(d, Duration::from_millis(500)) {
                 let _ = client.has_auth_token();
             }
         }
-        #[cfg(windows)]
         if self.refresh_panel
             && self.running()
-            && let Err(e) = crate::windows::refresh_ide(&self.hubs)
+            && let Err(e) = platform::refresh_ide(&self.hubs)
         {
             eprintln!("warning: IDE status may be stale: {e:#}");
         }
     }
 
-    pub fn after_switch(&self, config: &crate::model::Config) {
-        #[cfg(not(windows))]
-        let _ = config;
-        #[cfg(windows)]
+    pub fn after_switch(&self, config: &crate::model::Config, email: &str) {
         if config.skip_onboarding {
             for hub in &self.hubs {
-                if let Err(e) = crate::windows::start_onboarding(hub.pid) {
+                if let Err(e) = platform::start_onboarding(hub, email) {
                     eprintln!("warning: could not start IDE onboarding helper: {e:#}");
                 }
             }
@@ -131,7 +123,6 @@ mod tests {
         ]);
         let ide = Ide {
             hubs: vec![hub],
-            #[cfg(windows)]
             refresh_panel: false,
         };
         ide.notify();

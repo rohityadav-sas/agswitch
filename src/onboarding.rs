@@ -16,36 +16,43 @@ use std::path::{Path, PathBuf};
 /// notice instead of repeating it on every switch.
 pub fn mark_accepted(email: &str, args: &[String]) -> Result<bool> {
     let path = storage_path(args)?;
-    let mut root = read_storage(&path)?;
+    update_marker(&path, email, |changes| {
+        let Some(hub) = crate::util::current_daemon() else {
+            return false;
+        };
+        let Some(port) = crate::cdp::app_port(args) else {
+            return false;
+        };
+        crate::cdp::publish_onboarding(port, hub.http_port, changes).is_ok()
+    })
+}
+
+const USER: &str = "agy.onboarding.lastLoginUsername";
+const TOS: &str = "agy.onboarding.lastLoginIsGcpTos";
+
+fn update_marker(path: &Path, email: &str, publish: impl FnOnce(&Value) -> bool) -> Result<bool> {
+    let mut root = read_storage(path)?;
     let object = root
         .as_object_mut()
         .context("Antigravity's app_storage.json is not a JSON object")?;
-    let email_matches = object
-        .get("agy.onboarding.lastLoginUsername")
+    // The renderer compares both fields exactly. Keep an existing enterprise
+    // terms type and use the consumer default only for missing/invalid data.
+    let tos = object
+        .get(TOS)
         .and_then(Value::as_str)
-        .is_some_and(|saved| saved.eq_ignore_ascii_case(email));
-    // The app compares the stored TOS type too. Consumer accounts use
-    // "false"; enterprise/GCP accounts keep their own non-empty string
-    // value. Anything else (missing, null, boolean, empty) is garbage left
-    // by another writer and must be repaired, not treated as accepted:
-    // mere key presence previously made the modal reappear forever.
-    let tos_key = "agy.onboarding.lastLoginIsGcpTos";
-    let tos_ok = matches!(
-        object.get(tos_key),
-        Some(Value::String(s)) if !s.is_empty()
-    );
-    if email_matches && tos_ok {
-        return Ok(false);
+        .filter(|s| !s.is_empty())
+        .unwrap_or("false");
+    let changes = serde_json::json!({(USER): email, (TOS): tos});
+    let changed =
+        object.get(USER) != Some(&changes[USER]) || object.get(TOS) != Some(&changes[TOS]);
+    // Even a matching file can leave a running renderer with a stale cache.
+    // The native API serializes writes with the app and broadcasts the change.
+    if !publish(&changes) && changed {
+        object.insert(USER.into(), changes[USER].clone());
+        object.insert(TOS.into(), changes[TOS].clone());
+        write_storage(path, &root)?;
     }
-    object.insert(
-        "agy.onboarding.lastLoginUsername".into(),
-        Value::String(email.to_string()),
-    );
-    if !tos_ok {
-        object.insert(tos_key.into(), Value::String("false".into()));
-    }
-    write_storage(&path, &root)?;
-    Ok(true)
+    Ok(changed)
 }
 
 fn storage_path(args: &[String]) -> Result<PathBuf> {
@@ -116,4 +123,45 @@ fn write_storage(path: &Path, value: &Value) -> Result<()> {
     let mut data = serde_json::to_vec_pretty(value).context("serializing app_storage.json")?;
     data.push(b'\n');
     crate::util::write_atomic(path, &data, mode)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn matching_file_still_broadcasts_both_markers() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("agswitch-marker-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let path = dir.join("app_storage.json");
+        let mut data = json!({(USER):"a@example.org",(TOS):"true","telemetry":false});
+        fs::write(&path, data.to_string())?;
+        let mut published = false;
+        assert!(!update_marker(&path, "a@example.org", |changes| {
+            assert_eq!(changes, &json!({(USER):"a@example.org",(TOS):"true"}));
+            published = true;
+            true
+        })?);
+        assert!(published);
+        assert!(update_marker(&path, "A@example.org", |_| false)?);
+        data[USER] = json!("A@example.org");
+        assert_eq!(read_storage(&path)?, data);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn unavailable_bridge_falls_back_to_file() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("agswitch-offline-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let path = dir.join("app_storage.json");
+        assert!(update_marker(&path, "b@example.org", |_| false)?);
+        assert_eq!(
+            read_storage(&path)?,
+            json!({(USER):"b@example.org",(TOS):"false"})
+        );
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
 }

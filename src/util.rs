@@ -476,15 +476,10 @@ pub fn app_version() -> String {
 }
 
 pub fn daemon_ls_version() -> Option<String> {
-    for d in daemon_files() {
-        if let Ok(bytes) = fs::read(&d)
-            && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes)
-            && let Some(ver) = v.get("lsVersion").and_then(|x| x.as_str())
-        {
-            return Some(ver.to_string());
-        }
-    }
-    None
+    // A newer IDE discovery file may advertise a different backend version.
+    current_daemon()
+        .map(|hub| hub.ls_version)
+        .filter(|v| !v.is_empty())
 }
 
 #[cfg(unix)]
@@ -617,17 +612,14 @@ pub fn current_daemon() -> Option<DaemonInfo> {
     None
 }
 
-/// Guard against PID reuse: a stale hub file whose pid now belongs to an
-/// unrelated process must not be trusted. When the cmdline is unreadable
-/// (permissions), fall back to liveness alone.
+// IDE and CLI agy hubs share this directory with the desktop server.
+// Never use either for desktop verification or restart.
 #[cfg(unix)]
 fn pid_looks_like_ls(pid: u32) -> bool {
-    match proc_cmdline(pid) {
-        Some(args) => args
-            .iter()
-            .any(|arg| arg.contains("language_server") || arg.contains("antigravity")),
-        None => true,
-    }
+    fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|path| {
+        path.file_name()
+            .is_some_and(|name| name.as_encoded_bytes().starts_with(b"language_server"))
+    })
 }
 
 #[cfg(unix)]
@@ -682,7 +674,7 @@ pub fn wait_for_new_daemon_excluding(excluded: &[u32], timeout: Duration) -> Res
 }
 
 #[cfg(unix)]
-fn proc_cmdline(pid: u32) -> Option<Vec<String>> {
+pub(crate) fn proc_cmdline(pid: u32) -> Option<Vec<String>> {
     let bytes = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
     let args: Vec<String> = bytes
         .split(|b| *b == 0)

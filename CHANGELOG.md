@@ -1,5 +1,26 @@
 # Changelog
 
+## 3.5.1 - 2027-01-01
+
+### Added
+
+- Linux switches now verify the running Antigravity IDE backend and refresh
+  its panel. An optional AT-SPI helper dismisses the recognized onboarding
+  dialog when both choices are unchecked.
+- A PowerShell installer for Windows x64 that checks the release checksum and adds `ag` to your user PATH.
+
+### Fixed
+
+- Desktop switches now notify the running app of onboarding changes, even
+  when the saved account already matches. This fixes a stale dialog after
+  switching back to a previous account.
+- Linux distinguishes the desktop language server from IDE and CLI hubs.
+- Windows `ag add` and token refresh now detect the IDE backend when
+  Antigravity Desktop is missing or lacks a compatible OAuth client.
+- OAuth discovery keeps each backend's configuration together and continues
+  past incompatible installations. Windows errors now explain how to locate
+  the backend.
+
 ## 3.5.0 - 2027-01-01
 
 ### Added

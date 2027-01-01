@@ -241,8 +241,11 @@ fn ide_paths() -> Vec<PathBuf> {
         .chain(absolute("AGSWITCH_IDE_BINARY"))
         .collect()
 }
+pub fn ide_backend_path() -> PathBuf {
+    home_dir().join(".gemini/bin/agy.exe")
+}
 fn ide_servers() -> Vec<(u32, u32)> {
-    let exe = home_dir().join(".gemini/bin/agy.exe");
+    let exe = ide_backend_path();
     let mut servers = processes(&exe);
     if servers.is_empty() {
         return Vec::new();
@@ -339,7 +342,8 @@ pub fn cancel_onboarding(pid: u32) {
     let _ = fs::remove_file(job_path(pid));
 }
 
-pub fn start_onboarding(pid: u32) -> Result<()> {
+pub fn start_onboarding(hub: &crate::util::DaemonInfo, _email: &str) -> Result<()> {
+    let pid = hub.pid;
     use std::os::windows::ffi::OsStrExt;
     let mut nonce = [0; 16];
     fill_random(&mut nonce)?;

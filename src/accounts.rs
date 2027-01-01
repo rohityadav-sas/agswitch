@@ -1053,7 +1053,7 @@ pub fn switch_to(
         }
         ide.verify(&target_email)?;
         finish_switch(&mut vault, &mut state, &target_email)?;
-        ide.after_switch(config);
+        ide.after_switch(config, &target_email);
         return Ok(SwitchOutcome {
             email: target_email,
             restarted: false,
@@ -1187,7 +1187,7 @@ pub fn switch_to(
                 mark_onboarding(config, &mut state, &target_email, &app_args);
                 ide.verify(&target_email)?;
                 finish_switch(&mut vault, &mut state, &target_email)?;
-                ide.after_switch(config);
+                ide.after_switch(config, &target_email);
                 return Ok(SwitchOutcome {
                     email: target_email,
                     restarted: false,
@@ -1210,7 +1210,7 @@ pub fn switch_to(
                         mark_onboarding(config, &mut state, &target_email, &app_args);
                         ide.verify(&target_email)?;
                         finish_switch(&mut vault, &mut state, &target_email)?;
-                        ide.after_switch(config);
+                        ide.after_switch(config, &target_email);
                         let ui_reloaded = if config.ui_reload {
                             match cdp::app_port(&app_args) {
                                 Some(port) => {
@@ -1327,7 +1327,7 @@ pub fn switch_to(
 
             ide.verify(&target_email)?;
             finish_switch(&mut vault, &mut state, &target_email)?;
-            ide.after_switch(config);
+            ide.after_switch(config, &target_email);
             restore_route(&route, &app_args, new_daemon.http_port);
             stamp("finished");
             Ok(SwitchOutcome {

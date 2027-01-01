@@ -1,16 +1,19 @@
 //! The built-in panel rerenders on showInstanceHeader configuration
-//! changes. Only touch the end of the object, under a Windows sharing
-//! lock, and restore it before returning to account verification.
+//! changes. Only touch the end of the object, under a file lock,
+//! and restore it before returning to account verification.
+#[cfg(windows)]
 use super::{app_args, ide_servers, roaming};
 use anyhow::{Context, Result, ensure};
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
 use std::{
     collections::HashSet,
     fs::OpenOptions,
     io::{Read, Seek, SeekFrom, Write},
-    os::windows::fs::OpenOptionsExt,
     path::Path,
     time::Duration,
 };
+#[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
 };
@@ -21,14 +24,25 @@ pub fn refresh_ide(hubs: &[crate::util::DaemonInfo]) -> Result<()> {
 
 pub(super) fn refresh_for(hubs: &[crate::util::DaemonInfo], hold: Duration) -> Result<()> {
     let mut seen = HashSet::new();
-    for (pid, parent) in ide_servers() {
+    #[cfg(windows)]
+    let servers = ide_servers();
+    #[cfg(unix)]
+    let servers = hubs
+        .iter()
+        .filter_map(|hub| super::host(hub).map(|pid| (hub.pid, pid)));
+    for (pid, parent) in servers {
         if !hubs.iter().any(|d| d.pid == pid) {
             continue;
         }
-        let args = app_args(parent);
-        ensure!(!args.is_empty(), "cannot identify the IDE profile");
-        let root = crate::onboarding::user_data_dir(&args)
-            .unwrap_or_else(|| roaming().join("Antigravity IDE"));
+        #[cfg(unix)]
+        let root = super::profile(parent)?;
+        #[cfg(windows)]
+        let root = {
+            let args = app_args(parent);
+            ensure!(!args.is_empty(), "cannot identify the IDE profile");
+            crate::onboarding::user_data_dir(&args)
+                .unwrap_or_else(|| roaming().join("Antigravity IDE"))
+        };
         ensure!(root.is_absolute(), "ambiguous IDE profile");
         let path = root.join("User/settings.json");
         if seen.insert(path.clone()) {
@@ -94,18 +108,54 @@ fn suffix(data: &[u8]) -> Result<(usize, String)> {
 }
 
 fn pulse(path: &Path, hold: Duration) -> Result<()> {
+    // Allow the IDE file watcher to debounce even on a busy desktop.
+    with_header_change(path, || std::thread::sleep(hold))
+}
+
+fn with_header_change(path: &Path, refresh: impl FnOnce()) -> Result<()> {
+    #[cfg(windows)]
     let mut options = OpenOptions::new();
+    #[cfg(windows)]
     options
         .read(true)
         .write(true)
         .share_mode(FILE_SHARE_READ)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    #[cfg(windows)]
     let mut file = match options.open(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => options
             .create_new(true)
             .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
             .open(path)?,
         other => other?,
+    };
+    #[cfg(unix)]
+    let (mut file, created) = {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let mut options = OpenOptions::new();
+        options
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        let (file, created) = match options.open(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                (options.create_new(true).open(path)?, true)
+            }
+            other => (other?, false),
+        };
+        let meta = file.metadata()?;
+        ensure!(
+            meta.nlink() == 1 && meta.uid() == unsafe { libc::geteuid() },
+            "unexpected settings owner or link"
+        );
+        // SAFETY: the file owns a valid descriptor throughout this call.
+        use std::os::fd::AsRawFd;
+        ensure!(
+            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
+            "settings file busy"
+        );
+        (file, created)
     };
     let meta = file.metadata()?;
     ensure!(
@@ -124,10 +174,31 @@ fn pulse(path: &Path, hold: Duration) -> Result<()> {
         file.seek(SeekFrom::Start(offset as u64))?;
         file.write_all(tail.as_bytes())?;
         file.sync_data()?;
-        // Allow the IDE file watcher to debounce even on a busy desktop.
-        std::thread::sleep(hold);
+        refresh();
         Ok(())
     })();
+    #[cfg(unix)]
+    if result.is_ok() {
+        // Linux locks are advisory. Preserve edits and atomic replacements.
+        use std::os::unix::fs::MetadataExt;
+        let current = std::fs::symlink_metadata(path)?;
+        ensure!(
+            current.dev() == meta.dev() && current.ino() == meta.ino(),
+            "settings replaced during refresh"
+        );
+        file.rewind()?;
+        let mut contents = Vec::new();
+        (&mut file)
+            .take(original.len() as u64 + tail.len() as u64 + 1)
+            .read_to_end(&mut contents)?;
+        ensure!(
+            contents.strip_prefix(&original[..offset]) == Some(tail.as_bytes()),
+            "settings edited during refresh"
+        );
+        if created {
+            return Ok(std::fs::remove_file(path)?);
+        }
+    }
     file.seek(SeekFrom::Start(offset as u64))?;
     file.write_all(&original[offset..])?;
     file.set_len(original.len() as u64)?;
@@ -164,6 +235,39 @@ mod tests {
         assert!(suffix(b"[]").is_err());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn refresh_preserves_concurrent_edits_and_rejects_links() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("agswitch-edit-test-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let path = dir.join("settings.json");
+        let edit = br#"{"editor.fontSize":16}"#;
+        for replace in [false, true] {
+            let result = with_header_change(&path, || {
+                assert!(
+                    fs::read_to_string(&path)
+                        .unwrap()
+                        .contains("showInstanceHeader")
+                );
+                if replace {
+                    let temp = dir.join("new");
+                    fs::write(&temp, edit).unwrap();
+                    fs::rename(temp, &path).unwrap();
+                } else {
+                    fs::write(&path, edit).unwrap();
+                }
+            });
+            assert!(result.is_err());
+            assert_eq!(fs::read(&path)?, edit);
+        }
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&path, &link)?;
+        assert!(pulse(&link, Duration::ZERO).is_err());
+        assert_eq!(fs::read(&path)?, edit);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
     #[test]
     fn refresh_restores_existing_or_absent_file_and_respects_writer() -> Result<()> {
         let dir =
@@ -175,6 +279,11 @@ mod tests {
         let contents = b"// settings\r\n{\"editor.fontSize\": 14,}\r\n";
         fs::write(&path, contents)?;
         let writer = OpenOptions::new().write(true).open(&path)?;
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            assert_eq!(unsafe { libc::flock(writer.as_raw_fd(), libc::LOCK_EX) }, 0);
+        }
         assert!(pulse(&path, Duration::ZERO).is_err());
         drop(writer);
         pulse(&path, Duration::ZERO)?;

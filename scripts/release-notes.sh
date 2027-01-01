@@ -31,9 +31,9 @@ curl -fsSL https://raw.githubusercontent.com/rohityadav-sas/agswitch/main/instal
 
 **Windows (x86_64)**
 
-Download `ag-windows-x86_64.exe` and `SHA256SUMS`. Compare the result of
-`Get-FileHash .\ag-windows-x86_64.exe` with the Windows entry, then rename
-the binary to `ag.exe` and put it on your user PATH.
+```powershell
+irm https://raw.githubusercontent.com/rohityadav-sas/agswitch/main/install.ps1 | iex
+```
 
 You can also run `ag update` to replace an existing install in place.
 

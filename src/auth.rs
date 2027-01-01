@@ -55,29 +55,34 @@ pub const SCOPES: &[&str] = &[
 /// (it can be hundreds of MiB) and cached for the process lifetime.
 fn detected_tokens() -> &'static (Vec<String>, Vec<String>) {
     static CACHE: OnceLock<(Vec<String>, Vec<String>)> = OnceLock::new();
-    CACHE.get_or_init(|| {
-        let mut ids = Vec::new();
+    CACHE.get_or_init(|| detect_from(ls_binary_candidates()))
+}
+
+fn detect_from(paths: impl IntoIterator<Item = PathBuf>) -> (Vec<String>, Vec<String>) {
+    let mut partial = None;
+    for path in paths {
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        let ids = scan_binary(&bytes, CLIENT_ID_SUFFIX, true);
         let mut secrets = Vec::new();
-        for path in ls_binary_candidates() {
-            let Ok(bytes) = std::fs::read(&path) else {
-                continue;
-            };
-            for token in scan_binary(&bytes, CLIENT_ID_SUFFIX, true) {
-                if !ids.contains(&token) {
-                    ids.push(token);
-                }
-            }
-            for token in scan_binary(&bytes, CLIENT_SECRET_PREFIX, false) {
-                if !secrets.contains(&token) {
-                    secrets.push(token);
-                }
-            }
-            if !ids.is_empty() && !secrets.is_empty() {
-                break;
+        for token in scan_binary(&bytes, CLIENT_SECRET_PREFIX, false) {
+            if !secrets.contains(&token) {
+                secrets.push(token);
             }
         }
-        (ids, secrets)
-    })
+        // A different project's client must not mask the next installation.
+        // Keep candidates from a single build together, including their order.
+        let matches = ids.iter().any(|id| id.starts_with(CLIENT_PROJECT));
+        if matches && !secrets.is_empty() {
+            return (ids, secrets);
+        }
+        // A user may explicitly supply just one half of the configuration.
+        if matches || (partial.is_none() && !secrets.is_empty()) {
+            partial = Some((ids, secrets));
+        }
+    }
+    partial.unwrap_or_default()
 }
 
 pub fn detected_client_id() -> Option<String> {
@@ -174,6 +179,10 @@ fn ls_binary_candidates() -> Vec<PathBuf> {
     if let Some(path) = util::find_ls_binary() {
         push(path);
     }
+    // IDE-only Windows installs have no Desktop executable. Keep this
+    // separate from process discovery: agy must never be stopped as Desktop.
+    #[cfg(windows)]
+    push(crate::windows::ide_backend_path());
     out
 }
 
@@ -355,15 +364,25 @@ pub fn open_browser(url: &str) -> bool {
         .is_ok()
 }
 
+fn missing_client() -> &'static str {
+    #[cfg(windows)]
+    {
+        if !ls_binary_candidates().iter().any(|path| path.is_file()) {
+            return "could not detect Antigravity's OAuth client: no backend found. Open Antigravity IDE once to install %USERPROFILE%\\.gemini\\bin\\agy.exe, or install Antigravity Desktop. For a custom location, set AGSWITCH_LS_BINARY to the backend executable.";
+        }
+        "could not detect Antigravity's OAuth client in the installed backend. Update Antigravity or set AGSWITCH_LS_BINARY to a compatible agy.exe or language_server.exe. You can also set AGSWITCH_CLIENT_ID and AGSWITCH_CLIENT_SECRET."
+    }
+    #[cfg(unix)]
+    {
+        "could not detect Antigravity's OAuth client. Set client_id and client_secret in the agswitch config, or set AGSWITCH_CLIENT_ID and AGSWITCH_CLIENT_SECRET."
+    }
+}
+
 pub fn refresh_token(config: &crate::model::Config, refresh_token: &str) -> RefreshOutcome {
     let id = config.oauth_client_id();
     let candidates = token_secret_candidates(config);
     if id.is_empty() || candidates.is_empty() {
-        return RefreshOutcome::Error(
-            "could not detect Antigravity's OAuth client. Set client_id and client_secret \
-             in the agswitch config, or set AGSWITCH_CLIENT_ID and AGSWITCH_CLIENT_SECRET."
-                .into(),
-        );
+        return RefreshOutcome::Error(missing_client().into());
     }
     let mut last_error = String::new();
     for secret in &candidates {
@@ -478,14 +497,19 @@ pub fn add_account(
     email_hint: Option<&str>,
     show_ui: bool,
 ) -> Result<SavedAccount> {
+    add_with_browser(config, email_hint, show_ui, open_browser)
+}
+
+fn add_with_browser(
+    config: &crate::model::Config,
+    email_hint: Option<&str>,
+    show_ui: bool,
+    open_browser: impl FnOnce(&str) -> bool,
+) -> Result<SavedAccount> {
     let client_id = config.oauth_client_id();
     let client_secret = config.oauth_client_secret();
     if client_id.is_empty() || client_secret.is_empty() {
-        bail!(
-            "could not detect Antigravity's OAuth client. Set client_id and client_secret \
-             in the agswitch config, or set AGSWITCH_CLIENT_ID and \
-             AGSWITCH_CLIENT_SECRET."
-        );
+        bail!(missing_client());
     }
     let listener = TcpListener::bind(("127.0.0.1", 0)).context("starting local OAuth callback")?;
     listener.set_nonblocking(true)?;
@@ -759,7 +783,7 @@ fn exchange_code(
     let id = config.oauth_client_id();
     let candidates = token_secret_candidates(config);
     if id.is_empty() || candidates.is_empty() {
-        bail!("could not detect Antigravity's OAuth client");
+        bail!(missing_client());
     }
     let mut last_error = String::new();
     let mut text = String::new();
@@ -847,6 +871,93 @@ fn fetch_userinfo(access_token: &str) -> Result<UserInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detection_skips_incomplete_or_unrelated_backends() {
+        let root = std::env::temp_dir().join(format!("agswitch-oauth-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let desktop = root.join("language_server.exe");
+        let ide = root.join("agy.exe");
+        let id = format!("{CLIENT_PROJECT}test{CLIENT_ID_SUFFIX}");
+        let dummy = format!("{CLIENT_SECRET_PREFIX}{}", "a".repeat(28));
+        let other = format!("{CLIENT_SECRET_PREFIX}{}", "b".repeat(28));
+        std::fs::write(&ide, format!("{id}\0{dummy}")).unwrap();
+        let detect = || detect_from([desktop.clone(), ide.clone()]);
+        assert_eq!(detect().1, std::slice::from_ref(&dummy));
+        std::fs::write(&desktop, format!("999999-test{CLIENT_ID_SUFFIX}\0{other}")).unwrap();
+        assert_eq!(detect(), (vec![id.clone()], vec![dummy.clone()]));
+        std::fs::write(&desktop, &id).unwrap();
+        assert_eq!(detect().1, [dummy]);
+        std::fs::write(&desktop, format!("{id}\0{other}")).unwrap();
+        assert_eq!(detect().1, [other]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires installed IDE backend and no Desktop or OAuth overrides"]
+    fn windows_ide_only_add() {
+        assert!(util::find_ls_binary().is_none());
+        assert_eq!(ls_binary_candidates(), [crate::windows::ide_backend_path()]);
+        let config = crate::model::Config::default();
+        // Exercise ag add through callback validation. Simulate cancelling
+        // consent without opening a browser or saving a real account.
+        let result = add_with_browser(&config, None, false, |url| {
+            assert!(url.starts_with(AUTH_URL));
+            let param = |key: &str| {
+                let query = url.split_once('?').unwrap().1;
+                let (_, value) = query
+                    .split('&')
+                    .filter_map(|p| p.split_once('='))
+                    .find(|(k, _)| *k == key)
+                    .unwrap();
+                percent_decode(value)
+            };
+            assert!(param("client_id").starts_with(CLIENT_PROJECT));
+            let redirect = param("redirect_uri");
+            let addr = redirect
+                .strip_prefix("http://")
+                .unwrap()
+                .strip_suffix(CALLBACK_PATH)
+                .unwrap();
+            let mut stream = TcpStream::connect(addr).unwrap();
+            write!(
+                stream,
+                "GET {CALLBACK_PATH}?error=access_denied&state={} HTTP/1.1\r\nHost: {addr}\r\n\r\n",
+                param("state")
+            )
+            .unwrap();
+            true
+        });
+        assert_eq!(
+            result.err().unwrap().to_string(),
+            "Google sign-in failed: access_denied"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires installed Antigravity Desktop and IDE backends"]
+    fn windows_ide_oauth_compatibility() {
+        let desktop = util::find_ls_binary().expect("Desktop backend");
+        let ide = crate::windows::ide_backend_path();
+        assert!(ide.is_file());
+        let (ids, secrets) = detect_from([desktop]);
+        let (ide_ids, ide_secrets) = detect_from([ide]);
+        let client = ids
+            .iter()
+            .find(|v| v.starts_with(CLIENT_PROJECT))
+            .expect("Desktop OAuth client");
+        assert!(
+            ide_ids.iter().any(|v| v == client),
+            "IDE lacks the Desktop client"
+        );
+        assert!(!ide_secrets.is_empty(), "IDE lacks client configuration");
+        assert!(
+            secrets.iter().any(|v| ide_secrets.contains(v)),
+            "no shared configuration"
+        );
+    }
 
     #[test]
     fn waits_for_matching_oauth_callback() {
