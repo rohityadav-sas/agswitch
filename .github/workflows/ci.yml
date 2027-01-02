@@ -29,18 +29,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Validate version files
-        run: scripts/check-version.sh
-
       - id: check
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
-            tag="$GITHUB_REF_NAME"
-          else
-            tag="v$(scripts/version.sh)"
-          fi
+          tag="v$(scripts/version.sh)"
           scripts/check-version.sh "$tag"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
@@ -87,10 +80,20 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
-      - run: cargo build --release --locked
       - name: Reject silent downloads in Windows PowerShell
         shell: powershell
         run: ./scripts/test-windows-startup.ps1
+
+  build-windows:
+    name: Build Windows x86_64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked
       - name: Smoke test and package
         run: |
           # The hosted runner has developer DLLs that can hide loader failures.
@@ -125,9 +128,22 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: rustsec/audit-check@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+      # Install the official binary. The audit still fetches current advisories
+      # and checks Cargo.lock on every run.
+      - name: Install verified cargo-audit binary
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          version=0.23.0
+          sha256=b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59
+          package="cargo-audit-x86_64-unknown-linux-gnu-v$version"
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v$version/$package.tgz" -o audit.tgz
+          echo "$sha256  audit.tgz" | sha256sum --check -
+          tar -xzf audit.tgz "$package/cargo-audit"
+          echo "$PWD/$package" >> "$GITHUB_PATH"
+      - name: Check dependencies against RustSec advisories
+        run: cargo audit --file Cargo.lock
 
   build-linux:
     name: Build Linux x86_64
@@ -181,7 +197,7 @@ jobs:
 
   release:
     name: Publish release
-    needs: [version, linux, windows, msrv, audit, build-linux]
+    needs: [version, linux, windows, msrv, audit, build-linux, build-windows]
     if: needs.version.outputs.release == 'true'
     runs-on: ubuntu-latest
     permissions:
