@@ -12,6 +12,10 @@ use anyhow::{Context, Result, bail};
 use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::process::{Command, Stdio};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 use std::time::Duration;
 
 pub struct Response {
@@ -121,6 +125,30 @@ pub fn download(
     if !url.starts_with("https://") {
         bail!("unsupported URL scheme for download (https:// only)");
     }
+    crate::ui::download_progress(path, |total| {
+        download_to_file(url, path, headers, timeout, total)
+    })
+}
+
+// Ignore redirect body lengths. A new response may also have no length.
+fn observe_header(line: &[u8], total: &AtomicU64) {
+    if line.starts_with(b"HTTP/") {
+        total.store(0, Ordering::Relaxed);
+    } else if let Ok(line) = std::str::from_utf8(line)
+        && let Some((key, value)) = line.split_once(':')
+        && key.eq_ignore_ascii_case("content-length")
+    {
+        total.store(value.trim().parse().unwrap_or(0), Ordering::Relaxed);
+    }
+}
+
+fn download_to_file(
+    url: &str,
+    path: &std::path::Path,
+    headers: &[(&str, &str)],
+    timeout: Duration,
+    total: Option<Arc<AtomicU64>>,
+) -> Result<()> {
     #[cfg(unix)]
     if let Some(lib) = libcurl::lib() {
         // O_NOFOLLOW: refuse to write through a planted symlink at `path`.
@@ -132,16 +160,16 @@ pub fn download(
             .custom_flags(libc::O_NOFOLLOW)
             .open(path)
             .with_context(|| format!("creating {}", path.display()))?;
-        let mut sink = libcurl::Sink::File(file, 0);
+        let mut sink = libcurl::Sink::File(file, 0, total);
         libcurl::perform(
             lib, "GET", url, headers, None, timeout, true, true, &mut sink,
         )?;
-        if let libcurl::Sink::File(f, _) = &mut sink {
+        if let libcurl::Sink::File(f, ..) = &mut sink {
             f.flush()?;
         }
         return Ok(());
     }
-    cli_download(url, path, headers, timeout)
+    cli_download(url, path, headers, timeout, total)
 }
 
 // ---------------------------------------------------------------- libcurl --
@@ -258,7 +286,7 @@ mod libcurl {
 
     pub enum Sink {
         Mem(Vec<u8>),
-        File(std::fs::File, u64),
+        File(std::fs::File, u64, Option<std::sync::Arc<super::AtomicU64>>),
     }
 
     extern "C" fn write_cb(
@@ -287,7 +315,7 @@ mod libcurl {
                 v.extend_from_slice(data);
                 n
             }
-            Sink::File(f, written) => {
+            Sink::File(f, written, _) => {
                 if *written + n as u64 > MAX_FILE_BODY {
                     return 0;
                 }
@@ -302,7 +330,7 @@ mod libcurl {
     }
 
     /// Raw response headers, scanned afterwards for `Retry-After`.
-    pub struct HeaderSink(pub Vec<u8>);
+    struct HeaderSink(Vec<u8>, Option<std::sync::Arc<super::AtomicU64>>);
 
     extern "C" fn header_cb(
         ptr: *const c_char,
@@ -324,6 +352,9 @@ mod libcurl {
         let sink = unsafe { &mut *user.cast::<HeaderSink>() };
         if sink.0.len().saturating_add(n) > 64 * 1024 || sink.0.try_reserve(n).is_err() {
             return 0;
+        }
+        if let Some(total) = &sink.1 {
+            super::observe_header(data, total);
         }
         sink.0.extend_from_slice(data);
         n
@@ -402,7 +433,13 @@ mod libcurl {
             rc |= (lib.setopt)(h, OPT_HTTPHEADER, list);
             rc |= (lib.setopt)(h, OPT_WRITEFUNCTION, write_cb as *const c_void);
             rc |= (lib.setopt)(h, OPT_WRITEDATA, sink as *mut Sink as *mut c_void);
-            let mut header_sink = HeaderSink(Vec::new());
+            let mut header_sink = HeaderSink(
+                Vec::new(),
+                match sink {
+                    Sink::File(_, _, total) => total.clone(),
+                    Sink::Mem(_) => None,
+                },
+            );
             rc |= (lib.setopt)(h, OPT_HEADERFUNCTION, header_cb as *const c_void);
             rc |= (lib.setopt)(
                 h,
@@ -498,7 +535,7 @@ fn cfg_quote(s: &str) -> String {
     o
 }
 
-fn run_curl(cfg: &str) -> Result<std::process::Output> {
+fn run_curl(cfg: &str, total: Option<Arc<AtomicU64>>) -> Result<std::process::Output> {
     // `-q` first: ignore any user ~/.curlrc (it could disable TLS checks or
     // inject proxies/headers into credential-bearing requests).
     #[cfg(windows)]
@@ -517,6 +554,20 @@ fn run_curl(cfg: &str) -> Result<std::process::Output> {
         .take()
         .context("curl stdin")?
         .write_all(cfg.as_bytes())?;
+    if let Some(total) = total {
+        // curl writes only headers to stdout, and streams the asset to disk.
+        // Drain both pipes concurrently, including on failed redirects.
+        let stdout = child.stdout.take().context("curl stdout")?;
+        return std::thread::scope(|scope| {
+            scope.spawn(move || {
+                use std::io::{BufRead, BufReader};
+                for line in BufReader::new(stdout).split(b'\n').map_while(Result::ok) {
+                    observe_header(&line, &total);
+                }
+            });
+            Ok(child.wait_with_output()?)
+        });
+    }
     Ok(child.wait_with_output()?)
 }
 
@@ -555,7 +606,7 @@ fn cli_request(
             cfg.push_str(&format!("data-raw = {}\n", cfg_quote(b)));
         }
     }
-    let out = run_curl(&cfg)?;
+    let out = run_curl(&cfg, None)?;
     if !out.status.success() {
         // Transport failure: partial stdout must never be parsed as a
         // complete response. (We do not set `fail`, so HTTP error statuses
@@ -575,13 +626,17 @@ fn cli_download(
     path: &std::path::Path,
     headers: &[(&str, &str)],
     timeout: Duration,
+    total: Option<Arc<AtomicU64>>,
 ) -> Result<()> {
     let mut cfg = cli_common(url, headers, timeout);
     cfg.push_str(&format!(
         "fail\nlocation\nmax-redirs = 10\noutput = {}\n",
         cfg_quote(&path.to_string_lossy())
     ));
-    let out = run_curl(&cfg)?;
+    if total.is_some() {
+        cfg.push_str("no-buffer\ndump-header = \"-\"\n");
+    }
+    let out = run_curl(&cfg, total)?;
     if !out.status.success() {
         bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
     }
@@ -761,6 +816,17 @@ fn parse(raw: &[u8], dechunk_body: bool) -> Result<Response> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_discards_redirect_lengths() {
+        let total = AtomicU64::new(0);
+        observe_header(b"Content-Length: 123", &total);
+        assert_eq!(total.load(Ordering::Relaxed), 123);
+        observe_header(b"HTTP/2 200", &total);
+        assert_eq!(total.load(Ordering::Relaxed), 0);
+        observe_header(b"content-length: 54321\r\n", &total);
+        assert_eq!(total.load(Ordering::Relaxed), 54321);
+    }
     use std::net::TcpListener;
     use std::time::Instant;
 
@@ -928,6 +994,7 @@ mod tests {
             &dir,
             &ua,
             Duration::from_secs(30),
+            None,
         )
         .unwrap();
         assert!(std::fs::metadata(&dir).unwrap().len() > 100);
@@ -937,7 +1004,8 @@ mod tests {
                 "https://github.com/rohityadav-sas/agswitch/nope-404",
                 &dir,
                 &ua,
-                Duration::from_secs(30)
+                Duration::from_secs(30),
+                None
             )
             .is_err()
         );

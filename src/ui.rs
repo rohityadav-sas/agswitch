@@ -204,3 +204,124 @@ mod tests {
         assert_eq!(line, "⠙ Switching to rohit@gmail.com...  (2s)");
     }
 }
+
+fn transfer_size(bytes: u64) -> String {
+    match bytes {
+        0..=999 => format!("{bytes} B"),
+        1000..=999_999 => format!("{} KB", bytes / 1000),
+        _ => format!("{:.2} MB", bytes as f64 / 1_000_000.0),
+    }
+}
+
+fn transfer_line(
+    bytes: u64,
+    total: u64,
+    speed: u64,
+    frame: usize,
+    waiting: bool,
+    done: bool,
+    width: usize,
+) -> String {
+    let amount = transfer_size(bytes);
+    let rate = if waiting {
+        "waiting…".into()
+    } else {
+        format!("{}/s", transfer_size(speed))
+    };
+    let glyph = SPINNER_FRAMES[frame % SPINNER_FRAMES.len()];
+    if !done && (total == 0 || bytes > total) {
+        return if bytes == 0 {
+            format!("  {glyph} Connecting…")
+        } else {
+            format!("  {glyph} {amount}   {rate}")
+        };
+    }
+    let pct = if done {
+        100
+    } else {
+        (bytes.saturating_mul(100) / total).min(99)
+    };
+    let blocks = if width < 65 { 10 } else { 20 };
+    let filled = pct as usize * blocks / 100;
+    let bar = format!(
+        "{}{}",
+        "▰".repeat(filled).green(),
+        "▱".repeat(blocks - filled).dimmed()
+    );
+    let prefix = format!("  {bar}  {pct:>3}%");
+    if width < 51 {
+        return format!("{prefix}   {rate}");
+    }
+    format!("{prefix}   {amount} / {}   {rate}", transfer_size(total))
+}
+
+/// Use the real file size for both curl backends. Wake immediately at EOF
+/// so even a fast download gets a final frame without a polling delay.
+pub fn download_progress(
+    path: &std::path::Path,
+    transfer: impl FnOnce(Option<Arc<std::sync::atomic::AtomicU64>>) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    if dumb_terminal() || !io::stderr().is_terminal() || !io::stdout().is_terminal() {
+        return transfer(None);
+    }
+    let total = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let width = crate::render::terminal_width();
+    thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let size = total.clone();
+        scope.spawn(move || {
+            let started = Instant::now();
+            let mut last = started;
+            let mut prev = 0;
+            let mut done = false;
+            for frame in 0.. {
+                let bytes = std::fs::metadata(path).map_or(0, |m| m.len());
+                if bytes != prev {
+                    last = Instant::now();
+                    prev = bytes;
+                }
+                let speed = (bytes as f64 / started.elapsed().as_secs_f64().max(0.001)) as u64;
+                let line = transfer_line(
+                    bytes,
+                    if done {
+                        bytes
+                    } else {
+                        size.load(Ordering::Relaxed)
+                    },
+                    speed,
+                    frame,
+                    !done && last.elapsed() >= Duration::from_secs(3),
+                    done,
+                    width,
+                );
+                let _ = write!(io::stderr(), "\r\x1b[K{line}");
+                if done {
+                    let _ = writeln!(io::stderr());
+                    break;
+                }
+                match rx.recv_timeout(Duration::from_millis(150)) {
+                    Ok(true) => done = true,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    _ => {
+                        let _ = write!(io::stderr(), "\r\x1b[K");
+                        break;
+                    }
+                }
+            }
+        });
+        let result = transfer(Some(total));
+        let _ = tx.send(result.is_ok());
+        result
+    })
+}
+
+#[test]
+fn download_frames_handle_unknown_sizes_stalls_and_completion() {
+    let line = transfer_line(650000, 1000000, 128000, 0, false, false, 80);
+    assert_eq!(line.matches('▰').count(), 13);
+    assert!(line.contains("65%   650 KB / 1.00 MB   128 KB/s"));
+    assert!(!line.contains("ETA"));
+    assert!(!transfer_line(1234, 0, 20, 1, false, false, 80).contains('%'));
+    assert!(transfer_line(2000, 3000, 0, 2, true, false, 80).contains("waiting"));
+    assert!(transfer_line(100, 100, 200, 3, false, true, 80).contains("100%"));
+}

@@ -2,7 +2,10 @@
 $ErrorActionPreference = 'Stop'
 $root = Join-Path ([IO.Path]::GetTempPath()) ("ag startup " + [guid]::NewGuid())
 $previous = $env:AGSWITCH_INSTALL_DIR
+$previousTerm = $env:TERM
 try {
+    # Exercise the mocked, non-interactive download even from a console.
+    $env:TERM = "dumb"
     $env:AGSWITCH_INSTALL_DIR = Join-Path $root 'bin'
     [void][IO.Directory]::CreateDirectory($env:AGSWITCH_INSTALL_DIR)
     $fixture = Join-Path $root 'silent.exe'
@@ -32,6 +35,7 @@ try {
         throw 'Installer left temporary files behind.'
     }
 } finally {
+    $env:TERM = $previousTerm
     $env:AGSWITCH_INSTALL_DIR = $previous
     if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
 }

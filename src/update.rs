@@ -291,7 +291,7 @@ pub fn run() -> Result<UpdateOutcome> {
 
     let result = (|| -> Result<()> {
         let base = format!("https://github.com/{GITHUB_REPO}/releases/download/{tag}");
-        eprintln!("Downloading ag v{latest}...");
+        eprintln!("  Downloading ag v{latest}");
         download(&format!("{base}/{asset}"), &temp)?;
 
         let sums_resp = crate::http::request(

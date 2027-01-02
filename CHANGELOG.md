@@ -1,5 +1,15 @@
 # Changelog
 
+## 3.6.5 - 2027-01-02
+
+### Added
+
+- `ag update` and the Linux and Windows quick installers now show a live
+  download bar with percentage, bytes transferred, total size and speed.
+  If the server omits the file size, the display shows bytes and speed.
+- A spinner shows when the download is connecting, and a waiting message
+  appears if the transfer stalls. Redirected output skips the live display.
+
 ## 3.6.4 - 2027-01-02
 
 ### Fixed
