@@ -77,6 +77,23 @@ pub fn request(
     body: Option<&str>,
     timeout: Duration,
 ) -> Result<Response> {
+    request_inner(method, url, headers, body, timeout, false)
+}
+
+// Only updater requests opt into cancellation. Other commands may need to
+// complete a rollback after Ctrl+C.
+pub fn update_request(method: &str, url: &str, headers: &[(&str, &str)]) -> Result<Response> {
+    request_inner(method, url, headers, None, Duration::from_secs(60), true)
+}
+
+fn request_inner(
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<&str>,
+    timeout: Duration,
+    cancellable: bool,
+) -> Result<Response> {
     validate_headers(headers)?;
     #[cfg(test)]
     if let Some(response) = fixture::reply(url) {
@@ -99,7 +116,7 @@ pub fn request(
             body,
             timeout,
             method != "HEAD",
-            false,
+            cancellable,
             &mut sink,
         )?;
         let libcurl::Sink::Mem(bytes) = sink else {
@@ -112,7 +129,7 @@ pub fn request(
             retry_after,
         });
     }
-    cli_request(method, url, headers, body, timeout)
+    cli_request(method, url, headers, body, timeout, cancellable)
 }
 
 pub fn download(
@@ -191,7 +208,33 @@ mod libcurl {
     type SlistAppendFn = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void;
     type StrerrorFn = unsafe extern "C" fn(c_int) -> *const c_char;
 
+    type MultiHandle = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int;
+    type MultiPerform = unsafe extern "C" fn(*mut c_void, *mut c_int) -> c_int;
+    type MultiWait =
+        unsafe extern "C" fn(*mut c_void, *mut c_void, u32, c_int, *mut c_int) -> c_int;
+    type MultiRead = unsafe extern "C" fn(*mut c_void, *mut c_int) -> *const CurlMsg;
+
+    // CURLMsg from curl/multi.h. Only CURLMSG_DONE carries a result code.
+    #[repr(C)]
+    struct CurlMsg {
+        kind: c_int,
+        easy: *mut c_void,
+        data: MsgData,
+    }
+    #[repr(C)]
+    union MsgData {
+        result: c_int,
+        whatever: *mut c_void,
+    }
+
     pub struct Lib {
+        multi_init: InitFn,
+        multi_add: MultiHandle,
+        multi_remove: MultiHandle,
+        multi_perform: MultiPerform,
+        multi_wait: MultiWait,
+        multi_read: MultiRead,
+        multi_cleanup: PerformFn,
         init: InitFn,
         cleanup: HandleFn,
         reset: HandleFn,
@@ -270,6 +313,13 @@ mod libcurl {
         }
         let global_init = sym!("curl_global_init", GlobalInitFn);
         let lib = Lib {
+            multi_init: sym!("curl_multi_init", InitFn),
+            multi_add: sym!("curl_multi_add_handle", MultiHandle),
+            multi_remove: sym!("curl_multi_remove_handle", MultiHandle),
+            multi_perform: sym!("curl_multi_perform", MultiPerform),
+            multi_wait: sym!("curl_multi_wait", MultiWait),
+            multi_read: sym!("curl_multi_info_read", MultiRead),
+            multi_cleanup: sym!("curl_multi_cleanup", PerformFn),
             init: sym!("curl_easy_init", InitFn),
             cleanup: sym!("curl_easy_cleanup", HandleFn),
             reset: sym!("curl_easy_reset", HandleFn),
@@ -374,6 +424,51 @@ mod libcurl {
         found
     }
 
+    // curl_easy_perform can block during a stalled TLS handshake without
+    // invoking a progress callback. Drive one transfer in bounded waits so
+    // Ctrl+C can interrupt the handshake as well as the response body.
+    unsafe fn perform_update(lib: &Lib, easy: *mut c_void) -> c_int {
+        const CURLE_FAILED_INIT: c_int = 2;
+        const CURLE_ABORTED_BY_CALLBACK: c_int = 42;
+        const CURLMSG_DONE: c_int = 1;
+        // SAFETY: easy and its callback data stay live through removal. The
+        // result is copied before the multi handle releases its messages.
+        unsafe {
+            let multi = (lib.multi_init)();
+            if multi.is_null() {
+                return CURLE_FAILED_INIT;
+            }
+            if (lib.multi_add)(multi, easy) != 0 {
+                (lib.multi_cleanup)(multi);
+                return CURLE_FAILED_INIT;
+            }
+            let result = loop {
+                if crate::util::interrupted() {
+                    break CURLE_ABORTED_BY_CALLBACK;
+                }
+                let mut running = 0;
+                if (lib.multi_perform)(multi, &mut running) != 0 {
+                    break CURLE_FAILED_INIT;
+                }
+                if running == 0 {
+                    let mut left = 0;
+                    let msg = (lib.multi_read)(multi, &mut left);
+                    if msg.is_null() || (*msg).kind != CURLMSG_DONE {
+                        break CURLE_FAILED_INIT;
+                    }
+                    break (*msg).data.result;
+                }
+                let mut ready = 0;
+                if (lib.multi_wait)(multi, std::ptr::null_mut(), 0, 100, &mut ready) != 0 {
+                    break CURLE_FAILED_INIT;
+                }
+            };
+            (lib.multi_remove)(multi, easy);
+            (lib.multi_cleanup)(multi);
+            result
+        }
+    }
+
     /// Idle easy handles. A handle keeps its connection alive between requests, so
     /// the per-account refresh threads reuse each other's TLS sessions.
     struct Handle(*mut c_void);
@@ -393,7 +488,7 @@ mod libcurl {
         body: Option<&str>,
         timeout: Duration,
         follow: bool,
-        fail_on_error: bool,
+        cancellable: bool,
         sink: &mut Sink,
     ) -> Result<(u16, Option<String>, Option<u64>)> {
         let c_url = CString::new(url).context("invalid URL")?;
@@ -475,10 +570,16 @@ mod libcurl {
                 rc |= (lib.setopt)(h, OPT_FOLLOWLOCATION, 1 as c_long);
                 rc |= (lib.setopt)(h, OPT_MAXREDIRS, 10 as c_long);
             }
-            if fail_on_error {
+            if matches!(sink, Sink::File(..)) {
                 rc |= (lib.setopt)(h, OPT_FAILONERROR, 1 as c_long);
             }
-            let perform_rc = if rc == 0 { (lib.perform)(h) } else { -1 };
+            let perform_rc = if rc != 0 {
+                -1
+            } else if cancellable {
+                perform_update(lib, h)
+            } else {
+                (lib.perform)(h)
+            };
             if perform_rc != 0 {
                 let msg = if rc != 0 {
                     "this libcurl rejected a request option".to_string()
@@ -535,7 +636,11 @@ fn cfg_quote(s: &str) -> String {
     o
 }
 
-fn run_curl(cfg: &str, total: Option<Arc<AtomicU64>>) -> Result<std::process::Output> {
+fn run_curl(
+    cfg: &str,
+    total: Option<Arc<AtomicU64>>,
+    cancellable: bool,
+) -> Result<std::process::Output> {
     // `-q` first: ignore any user ~/.curlrc (it could disable TLS checks or
     // inject proxies/headers into credential-bearing requests).
     #[cfg(windows)]
@@ -554,21 +659,49 @@ fn run_curl(cfg: &str, total: Option<Arc<AtomicU64>>) -> Result<std::process::Ou
         .take()
         .context("curl stdin")?
         .write_all(cfg.as_bytes())?;
-    if let Some(total) = total {
-        // curl writes only headers to stdout, and streams the asset to disk.
-        // Drain both pipes concurrently, including on failed redirects.
-        let stdout = child.stdout.take().context("curl stdout")?;
-        return std::thread::scope(|scope| {
-            scope.spawn(move || {
-                use std::io::{BufRead, BufReader};
-                for line in BufReader::new(stdout).split(b'\n').map_while(Result::ok) {
-                    observe_header(&line, &total);
-                }
-            });
-            Ok(child.wait_with_output()?)
-        });
+    if !cancellable {
+        return Ok(child.wait_with_output()?);
     }
-    Ok(child.wait_with_output()?)
+
+    // Keep ownership of curl so Ctrl+C can stop it even if the console
+    // signal only reached ag. Drain both pipes while waiting to avoid stalls.
+    let mut stdout = child.stdout.take().context("curl stdout")?;
+    let mut stderr = child.stderr.take().context("curl stderr")?;
+    let mut output = Vec::new();
+    let mut errors = Vec::new();
+    let status = std::thread::scope(|scope| -> Result<_> {
+        let reader = scope.spawn(|| -> std::io::Result<()> {
+            if let Some(total) = total {
+                use std::io::{BufRead, BufReader};
+                for line in BufReader::new(stdout).split(b'\n') {
+                    observe_header(&line?, &total);
+                }
+            } else {
+                stdout.read_to_end(&mut output)?;
+            }
+            Ok(())
+        });
+        let err_reader = scope.spawn(|| stderr.read_to_end(&mut errors));
+        let status = loop {
+            if crate::util::interrupted() {
+                let _ = child.kill();
+                child.wait()?;
+                bail!("update cancelled");
+            }
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        };
+        reader.join().unwrap()?;
+        err_reader.join().unwrap()?;
+        Ok(status)
+    })?;
+    Ok(std::process::Output {
+        status,
+        stdout: output,
+        stderr: errors,
+    })
 }
 
 fn cli_common(url: &str, headers: &[(&str, &str)], timeout: Duration) -> String {
@@ -592,6 +725,7 @@ fn cli_request(
     headers: &[(&str, &str)],
     body: Option<&str>,
     timeout: Duration,
+    cancellable: bool,
 ) -> Result<Response> {
     let mut cfg = cli_common(url, headers, timeout);
     cfg.push_str("include\n");
@@ -606,7 +740,7 @@ fn cli_request(
             cfg.push_str(&format!("data-raw = {}\n", cfg_quote(b)));
         }
     }
-    let out = run_curl(&cfg, None)?;
+    let out = run_curl(&cfg, None, cancellable)?;
     if !out.status.success() {
         // Transport failure: partial stdout must never be parsed as a
         // complete response. (We do not set `fail`, so HTTP error statuses
@@ -636,7 +770,7 @@ fn cli_download(
     if total.is_some() {
         cfg.push_str("no-buffer\ndump-header = \"-\"\n");
     }
-    let out = run_curl(&cfg, total)?;
+    let out = run_curl(&cfg, total, true)?;
     if !out.status.success() {
         bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
     }
@@ -976,6 +1110,7 @@ mod tests {
             &ua,
             None,
             Duration::from_secs(20),
+            true,
         )
         .unwrap();
         assert_eq!(r.status, 200);
@@ -985,6 +1120,7 @@ mod tests {
             &ua,
             None,
             Duration::from_secs(20),
+            true,
         )
         .unwrap();
         assert!(r.status == 302 && r.location.unwrap().contains("/releases/tag/v"));
@@ -1084,6 +1220,7 @@ mod tests {
                 &ua,
                 None,
                 Duration::from_secs(30),
+                true,
             )
             .unwrap();
             assert_eq!(r.status, 200);

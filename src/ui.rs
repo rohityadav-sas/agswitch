@@ -255,13 +255,26 @@ fn transfer_line(
     format!("{prefix}   {amount} / {}   {rate}", transfer_size(total))
 }
 
+pub fn interactive_download() -> bool {
+    !dumb_terminal() && io::stderr().is_terminal() && io::stdout().is_terminal()
+}
+
+fn download_frame(line: &str, previous: &str, done: bool) -> Option<String> {
+    if !done && line == previous {
+        return None;
+    }
+    // Overwrite first. Clearing before writing exposes a blank frame over RDP.
+    let end = if done { "\n" } else { "" };
+    Some(format!("\r{line}\x1b[K{end}"))
+}
+
 /// Use the real file size for both curl backends. Wake immediately at EOF
 /// so even a fast download gets a final frame without a polling delay.
 pub fn download_progress(
     path: &std::path::Path,
     transfer: impl FnOnce(Option<Arc<std::sync::atomic::AtomicU64>>) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    if dumb_terminal() || !io::stderr().is_terminal() || !io::stdout().is_terminal() {
+    if !interactive_download() {
         return transfer(None);
     }
     let total = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -273,6 +286,7 @@ pub fn download_progress(
             let started = Instant::now();
             let mut last = started;
             let mut prev = 0;
+            let mut previous_line = String::new();
             let mut done = false;
             for frame in 0.. {
                 let bytes = std::fs::metadata(path).map_or(0, |m| m.len());
@@ -294,9 +308,11 @@ pub fn download_progress(
                     done,
                     width,
                 );
-                let _ = write!(io::stderr(), "\r\x1b[K{line}");
+                if let Some(output) = download_frame(&line, &previous_line, done) {
+                    let _ = io::stderr().lock().write_all(output.as_bytes());
+                    previous_line = line;
+                }
                 if done {
-                    let _ = writeln!(io::stderr());
                     break;
                 }
                 match rx.recv_timeout(Duration::from_millis(150)) {
@@ -313,6 +329,24 @@ pub fn download_progress(
         let _ = tx.send(result.is_ok());
         result
     })
+}
+
+#[test]
+fn download_redraw_overwrites_before_erasing_the_tail() {
+    assert_eq!(
+        download_frame("Connecting…", "", false).unwrap(),
+        "\rConnecting…\x1b[K"
+    );
+    assert_eq!(
+        download_frame("100%", "100%", true).unwrap(),
+        "\r100%\x1b[K\n"
+    );
+}
+
+#[test]
+fn unchanged_download_frames_are_silent() {
+    assert!(download_frame("65% waiting", "65% waiting", false).is_none());
+    assert!(download_frame("65% waiting", "65% 128 KB/s", false).is_some());
 }
 
 #[test]

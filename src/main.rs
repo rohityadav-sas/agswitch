@@ -815,6 +815,8 @@ fn cmd_remove(account: &str, yes: bool) -> Result<()> {
 }
 
 fn cmd_update() -> Result<()> {
+    // The checksum and startup checks continue after the bar reaches 100%.
+    let _cursor = ui::interactive_download().then(ui::hide_cursor);
     let outcome = update::run()?;
     if outcome.updated {
         ui::status(

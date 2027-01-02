@@ -119,14 +119,8 @@ fn ua() -> String {
 
 fn latest_tag() -> Result<String> {
     let url = format!("https://github.com/{GITHUB_REPO}/releases/latest");
-    let response = crate::http::request(
-        "HEAD",
-        &url,
-        &[("User-Agent", &ua())],
-        None,
-        Duration::from_secs(60),
-    )
-    .context("checking GitHub for the latest release")?;
+    let response = crate::http::update_request("HEAD", &url, &[("User-Agent", &ua())])
+        .context("checking GitHub for the latest release")?;
     let status = response.status;
     ensure!(
         (200..400).contains(&status),
@@ -229,6 +223,11 @@ fn ensure_writable(exe: &Path) -> Result<()> {
     Ok(())
 }
 
+fn check_cancelled() -> Result<()> {
+    ensure!(!crate::util::interrupted(), "update cancelled");
+    Ok(())
+}
+
 fn download_once(url: &str, path: &Path) -> Result<()> {
     crate::http::download(
         url,
@@ -241,13 +240,19 @@ fn download_once(url: &str, path: &Path) -> Result<()> {
 fn download(url: &str, path: &Path) -> Result<()> {
     let mut last = None;
     for attempt in 0..3 {
-        match download_once(url, path) {
+        check_cancelled()?;
+        let result = download_once(url, path);
+        check_cancelled()?;
+        match result {
             Ok(()) => return Ok(()),
             Err(error) => {
                 last = Some(error);
                 let _ = fs::remove_file(path);
                 if attempt < 2 {
-                    std::thread::sleep(Duration::from_secs(2));
+                    for _ in 0..20 {
+                        check_cancelled()?;
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
                 }
             }
         }
@@ -270,7 +275,10 @@ pub fn run() -> Result<UpdateOutcome> {
         "self-update is only supported on Linux and Windows x86_64. \
          Build from source for other platforms.",
     )?;
-    let tag = latest_tag()?;
+    check_cancelled()?;
+    let tag = latest_tag();
+    check_cancelled()?;
+    let tag = tag?;
     let latest = tag.trim_start_matches('v').to_string();
     if !is_newer(&latest, CURRENT) {
         return Ok(UpdateOutcome {
@@ -294,12 +302,10 @@ pub fn run() -> Result<UpdateOutcome> {
         eprintln!("  Downloading ag v{latest}");
         download(&format!("{base}/{asset}"), &temp)?;
 
-        let sums_resp = crate::http::request(
+        let sums_resp = crate::http::update_request(
             "GET",
             &format!("{base}/SHA256SUMS"),
             &[("User-Agent", &ua())],
-            None,
-            Duration::from_secs(60),
         )
         .context("downloading SHA256SUMS")?;
         ensure!(
@@ -307,6 +313,7 @@ pub fn run() -> Result<UpdateOutcome> {
             "downloading SHA256SUMS failed (HTTP {})",
             sums_resp.status
         );
+        check_cancelled()?;
         let sums = sums_resp.body;
         let expected = expected_sha(&sums, asset)
             .with_context(|| format!("SHA256SUMS has no entry for {asset}"))?;
@@ -333,10 +340,14 @@ pub fn run() -> Result<UpdateOutcome> {
                 .context("starting the downloaded ag executable before installation")?;
             check_startup(probe.status.success(), &probe.stdout, &latest)
                 .with_context(|| format!("Windows startup check returned {}", probe.status))?;
+            check_cancelled()?;
             crate::windows::replace_exe(&temp, &exe)?;
         }
         #[cfg(unix)]
-        fs::rename(&temp, &exe).context("replacing the running executable")?;
+        {
+            check_cancelled()?;
+            fs::rename(&temp, &exe).context("replacing the running executable")?;
+        }
         if let Ok(dir_file) = File::open(dir) {
             let _ = dir_file.sync_all();
         }
@@ -345,6 +356,7 @@ pub fn run() -> Result<UpdateOutcome> {
 
     if result.is_err() {
         let _ = fs::remove_file(&temp);
+        check_cancelled()?;
     }
     result?;
 
@@ -358,6 +370,59 @@ pub fn run() -> Result<UpdateOutcome> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_download_aborts_a_stalled_connection_without_retrying() {
+        // The Ctrl+C flag is process-wide. Keep other parallel tests isolated.
+        const CHILD: &str = "AG_TEST_STALLED_UPDATE";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "update::tests::interrupted_download_aborts_a_stalled_connection_without_retrying"])
+                .env(CHILD, "1")
+                .env("NO_PROXY", "*")
+                .env("no_proxy", "*")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stdout)
+            );
+            return;
+        }
+
+        // Accept the connection but never complete the TLS handshake.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("https://{}/asset", listener.local_addr().unwrap());
+        let path = exclusive_temp(&std::env::temp_dir(), "ag-test-update").unwrap();
+        let target = path.clone();
+        let worker = std::thread::spawn(move || download(&url, &target));
+        listener.set_nonblocking(true).unwrap();
+        let start = std::time::Instant::now();
+        let _connection = loop {
+            if let Ok(connection) = listener.accept() {
+                break connection;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5), "no connection");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        crate::util::INTERRUPTED.store(true, std::sync::atomic::Ordering::SeqCst);
+        let interrupted = std::time::Instant::now();
+        while !worker.is_finished() {
+            assert!(
+                interrupted.elapsed() < Duration::from_secs(4),
+                "transfer did not stop"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let error = worker.join().unwrap().unwrap_err();
+        let _ = fs::remove_file(path);
+        assert_eq!(error.to_string(), "update cancelled");
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
 
     #[test]
     fn startup_requires_success_and_the_requested_version() {

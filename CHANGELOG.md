@@ -1,5 +1,16 @@
 # Changelog
 
+## 3.6.7 - 2027-01-02
+
+### Fixed
+
+- `ag update` now overwrites the progress line before clearing any leftover
+  text, skips unchanged frames and hides the cursor during interactive
+  updates. This reduces flicker in Windows terminals and over Remote Desktop.
+- Ctrl+C now cancels release checks, downloads, retries and checksum
+  requests. Cancelling before installation keeps the existing executable
+  and removes the partial download.
+
 ## 3.6.6 - 2027-01-02
 
 ### Changed
