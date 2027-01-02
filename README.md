@@ -46,7 +46,7 @@ Open Antigravity Desktop or Antigravity IDE once. Run `ag add` to sign in, then 
 
 ```sh
 ag add          # add a Google account
-ag add -m       # add several accounts in a row (press q to finish)
+ag add -m       # open the next sign-in automatically (Ctrl+C to stop)
 ag              # see available weekly and 5-hour limits for saved accounts
 ag 2            # switch by number, email, or unique email prefix
 ag next         # switch to the next account in order

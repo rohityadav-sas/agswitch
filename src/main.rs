@@ -70,7 +70,7 @@ Examples:
   ag rohit@gmail.com    switch by email
   ag next               switch to the next account in order
   ag add                add a Google account
-  ag add -m             add multiple accounts (q to finish)
+  ag add -m             automatically add more accounts (Ctrl+C to stop)
   ag remove 2           remove account 2 (alias: rm)
   ag update             update ag to the latest release")
     };
@@ -99,7 +99,7 @@ Add a Google account
 Usage: ag add [OPTIONS]
 
 Options:
-  -m, --many  Add multiple accounts in a row (press q to finish)
+  -m, --many  Open the next sign-in automatically after success (Ctrl+C to stop)
   -h, --help  Print help";
 
 const HELP_REMOVE: &str = "\
@@ -695,7 +695,10 @@ fn cmd_add(many: bool) -> Result<()> {
     // propagation from a failed sign-in.
     let _guard = ui::ProgressGuard;
     let config = accounts::config_only()?;
-    loop {
+    if many {
+        ui::hint("Next sign-in opens automatically. Press Ctrl+C to stop.");
+    }
+    run_add_loop(many, || {
         let account =
             auth::add_account(&config, None, true).context("adding the Google account failed")?;
         let account_email = account.email.clone();
@@ -745,6 +748,10 @@ fn cmd_add(many: bool) -> Result<()> {
             ui::hint("wanted a new account? pick a different one in the browser");
         }
 
+        if many && util::interrupted() {
+            return Ok(());
+        }
+
         // One-go completion: accounts Google flags for verification need the
         // in-app sign-in plus the browser validation step before the quota
         // API accepts them. Healthy accounts return immediately.
@@ -756,6 +763,10 @@ fn cmd_add(many: bool) -> Result<()> {
                 );
             }
             Ok(accounts::VerificationOutcome::AlreadyHealthy) => {}
+            Err(e) if many => {
+                return Err(e)
+                    .with_context(|| format!("{} was saved but verification failed", saved.email));
+            }
             Err(e) => {
                 ui::status(
                     ui::Level::Warn,
@@ -765,29 +776,22 @@ fn cmd_add(many: bool) -> Result<()> {
             }
         }
 
-        if !many || !io::stdin().is_terminal() {
-            break;
-        }
-        let prompt = format!(
-            "{} {}",
-            "↵".blue().bold(),
-            "add another · q to finish ".dimmed()
-        );
-        let answer = util::prompt_line(&prompt)?;
-        if answer.is_none() {
-            let mut stdout = io::stdout().lock();
-            let _ = writeln!(stdout);
-        }
-        if !many_continue(answer.as_deref()) {
-            break;
-        }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
-/// Whether `ag add --many` should add another account. EOF and `q` stop.
-fn many_continue(answer: Option<&str>) -> bool {
-    answer.is_some_and(|answer| !answer.eq_ignore_ascii_case("q"))
+fn run_add_loop(many: bool, mut add_one: impl FnMut() -> Result<()>) -> Result<()> {
+    if !many {
+        return add_one();
+    }
+    while !util::interrupted() {
+        let result = add_one();
+        if util::interrupted() {
+            break;
+        }
+        result?;
+    }
+    Ok(())
 }
 
 fn cmd_remove(account: &str, yes: bool) -> Result<()> {
@@ -839,12 +843,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn many_prompt_stops_on_eof_and_q() {
-        assert!(!many_continue(None));
-        assert!(!many_continue(Some("q")));
-        assert!(!many_continue(Some("Q")));
-        assert!(many_continue(Some("")));
-        assert!(many_continue(Some("y")));
+    fn many_repeats_without_input_until_first_failure() {
+        let mut attempts = 0;
+        let result = run_add_loop(true, || {
+            attempts += 1;
+            match attempts {
+                1 | 2 => Ok(()),
+                3 => bail!("verification failed"),
+                _ => panic!("opened another tab after failure"),
+            }
+        });
+        assert_eq!(attempts, 3);
+        assert_eq!(result.unwrap_err().to_string(), "verification failed");
+    }
+
+    #[test]
+    fn single_add_stops_after_one_success() {
+        let mut attempts = 0;
+        run_add_loop(false, || {
+            attempts += 1;
+            assert_eq!(attempts, 1);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(attempts, 1);
     }
 
     #[test]

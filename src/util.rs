@@ -37,7 +37,6 @@ pub trait Styled {
     fn green(&self) -> String;
     fn yellow(&self) -> String;
     fn red(&self) -> String;
-    fn blue(&self) -> String;
 }
 
 impl<T: std::fmt::Display + ?Sized> Styled for T {
@@ -59,10 +58,6 @@ impl<T: std::fmt::Display + ?Sized> Styled for T {
 
     fn red(&self) -> String {
         self.styled("31")
-    }
-
-    fn blue(&self) -> String {
-        self.styled("34")
     }
 }
 

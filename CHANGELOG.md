@@ -1,5 +1,14 @@
 # Changelog
 
+## 3.6.6 - 2027-01-02
+
+### Changed
+
+- `ag add -m` and `ag add --many` now open the next Google sign-in tab
+  automatically after each account is saved and verified. Press Ctrl+C to
+  stop. A sign-in, save or verification failure also stops the loop.
+  Regular `ag add` still adds one account.
+
 ## 3.6.5 - 2027-01-02
 
 ### Added

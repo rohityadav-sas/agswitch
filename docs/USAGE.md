@@ -153,8 +153,9 @@ reporting success. Complete both the browser verification and any in-app
 sign-in prompt. If the wait times out, finish verification in the browser
 and run `ag add` again.
 
-`ag add --many` prompts `↵ add another · q to finish` after each account. Press
-Enter to add another, or `q` (or Ctrl-D) to finish.
+`ag add --many` opens the next sign-in tab automatically after each account
+is saved and verified. Press Ctrl+C to stop. The loop also stops if sign-in,
+saving or verification fails.
 
 ## Removing accounts
 
