@@ -94,19 +94,33 @@ jobs:
           rustup default "$WINDOWS_TOOLCHAIN"
           echo "CARGO_HOME=$USERPROFILE\.cargo" >> "$GITHUB_ENV"
           rustc -Vv
-      - uses: Swatinem/rust-cache@v2
+      # Only the pinned compiler matters. Avoid probing other installed
+      # toolchains, and keep test and release dependencies separate.
+      - &windows-deps
+        id: deps
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: ${{ github.job }}-deps-${{ env.WINDOWS_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.cargo/config.toml') }}
+          restore-keys: ${{ github.job }}-deps-${{ env.WINDOWS_TOOLCHAIN }}-
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       - name: Reject silent downloads in Windows PowerShell
         shell: powershell
         run: ./scripts/test-windows-startup.ps1
+      - name: Exclude workspace outputs from cache
+        if: steps.deps.outputs.cache-hit != 'true'
+        run: cargo clean -p agswitch
 
   build-windows:
     name: Build Windows x86_64
     runs-on: windows-latest
     steps:
       - *windows-setup
-      - uses: Swatinem/rust-cache@v2
+      - *windows-deps
       - run: cargo build --release --locked
       - name: Smoke test and package
         run: |
@@ -127,6 +141,9 @@ jobs:
         with:
           name: ag-windows-x86_64
           path: ag-windows-x86_64.exe
+      - name: Exclude workspace outputs from cache
+        if: steps.deps.outputs.cache-hit != 'true'
+        run: cargo clean -p agswitch --release
 
   msrv:
     name: MSRV (1.88)
