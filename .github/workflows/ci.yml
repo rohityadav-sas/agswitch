@@ -76,28 +76,23 @@ jobs:
     name: Windows x86_64
     runs-on: windows-latest
     steps:
-      # rustup needs no source files. Start it before checkout, then verify
-      # the requested toolchain before restoring compiler-specific caches.
-      - &start-windows-rust
-        name: Start minimal Rust installation
+      # Fetch only the event commit from this public repository. Keep both
+      # operations in one step so the runner waits for the installer.
+      - &windows-setup
+        name: Fetch source and install the release compiler in parallel
+        shell: bash
         run: |
-          $argsList = @('toolchain', 'install', $env:WINDOWS_TOOLCHAIN, '--profile', 'minimal', '--no-self-update')
-          if ($env:GITHUB_JOB -eq 'windows') { $argsList += @('--component', 'clippy') }
-          $process = Start-Process rustup -ArgumentList $argsList -PassThru -WindowStyle Hidden `
-            -RedirectStandardOutput "$env:RUNNER_TEMP/rustup.out" -RedirectStandardError "$env:RUNNER_TEMP/rustup.err"
-          "INSTALL_PID=$($process.Id)" >> $env:GITHUB_ENV
-          "CARGO_HOME=$HOME\.cargo" >> $env:GITHUB_ENV
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - &finish-windows-rust
-        name: Activate Windows release compiler
-        run: |
-          $process = Get-Process -Id $env:INSTALL_PID -ErrorAction SilentlyContinue
-          if ($process -and !$process.WaitForExit(120000)) { throw 'Rust installation timed out' }
-          Get-Content "$env:RUNNER_TEMP/rustup.err", "$env:RUNNER_TEMP/rustup.out"
-          rustup default $env:WINDOWS_TOOLCHAIN
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          set -euo pipefail
+          components=()
+          if [[ "$GITHUB_JOB" == windows ]]; then components+=(--component clippy); fi
+          rustup toolchain install "$WINDOWS_TOOLCHAIN" --profile minimal --no-self-update "${components[@]}" &
+          installer=$!
+          git init -q
+          git fetch -q --no-tags --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout -q --detach "$GITHUB_SHA"
+          wait "$installer"
+          rustup default "$WINDOWS_TOOLCHAIN"
+          echo "CARGO_HOME=$USERPROFILE\.cargo" >> "$GITHUB_ENV"
           rustc -Vv
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --locked --all-targets -- -D warnings
@@ -110,11 +105,7 @@ jobs:
     name: Build Windows x86_64
     runs-on: windows-latest
     steps:
-      - *start-windows-rust
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - *finish-windows-rust
+      - *windows-setup
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --locked
       - name: Smoke test and package
