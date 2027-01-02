@@ -522,6 +522,7 @@ fn main() {
     // through interactive code; the wrapped hook preserves default output.
     let previous_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        ui::restore_cursor();
         ui::clear_progress();
         previous_hook(info);
     }));
@@ -600,6 +601,9 @@ fn cmd_list(cli: &Cli) -> Result<()> {
         return output(&accounts::offline_views()?);
     }
     let interactive = !cli.json && io::stdout().is_terminal();
+    // Keep the cursor hidden across frames, including the initial cache lookup.
+    // Ctrl+C follows the same return path as other refresh errors.
+    let _cursor = interactive.then(ui::hide_cursor);
     let mut rendered_lines: usize = 0;
     let mut spinner_frame: usize = 0;
 

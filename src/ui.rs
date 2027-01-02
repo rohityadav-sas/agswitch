@@ -45,6 +45,33 @@ pub fn hint(msg: impl Display) {
     let _ = writeln!(stdout, "  {}", msg.to_string().dimmed());
 }
 
+// The panic hook also needs to restore the cursor in panic=abort builds.
+static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
+
+pub struct HiddenCursor;
+
+pub fn hide_cursor() -> HiddenCursor {
+    let mut out = io::stdout().lock();
+    CURSOR_HIDDEN.store(true, Ordering::SeqCst);
+    let _ = out.write_all(b"\x1b[?25l");
+    let _ = out.flush();
+    HiddenCursor
+}
+
+pub fn restore_cursor() {
+    if CURSOR_HIDDEN.swap(false, Ordering::SeqCst) {
+        let mut out = io::stdout().lock();
+        let _ = out.write_all(b"\x1b[?25h");
+        let _ = out.flush();
+    }
+}
+
+impl Drop for HiddenCursor {
+    fn drop(&mut self) {
+        restore_cursor();
+    }
+}
+
 struct SpinnerState {
     message: Arc<Mutex<String>>,
     stop: Arc<AtomicBool>,

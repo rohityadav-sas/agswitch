@@ -1,5 +1,13 @@
 # Changelog
 
+## 3.6.4 - 2027-01-02
+
+### Fixed
+
+- The terminal cursor stays hidden while `ag` and `ag -r` refresh the
+  interactive dashboard. It reappears when the refresh finishes, fails,
+  or is interrupted with Ctrl+C. Cached, JSON and piped output are unchanged.
+
 ## 3.6.3 - 2027-01-02
 
 ### Fixed
