@@ -76,13 +76,29 @@ jobs:
     name: Windows x86_64
     runs-on: windows-latest
     steps:
+      # rustup needs no source files. Start it before checkout, then verify
+      # the requested toolchain before restoring compiler-specific caches.
+      - &start-windows-rust
+        name: Start minimal Rust installation
+        run: |
+          $argsList = @('toolchain', 'install', $env:WINDOWS_TOOLCHAIN, '--profile', 'minimal', '--no-self-update')
+          if ($env:GITHUB_JOB -eq 'windows') { $argsList += @('--component', 'clippy') }
+          $process = Start-Process rustup -ArgumentList $argsList -PassThru -WindowStyle Hidden `
+            -RedirectStandardOutput "$env:RUNNER_TEMP/rustup.out" -RedirectStandardError "$env:RUNNER_TEMP/rustup.err"
+          "INSTALL_PID=$($process.Id)" >> $env:GITHUB_ENV
+          "CARGO_HOME=$HOME\.cargo" >> $env:GITHUB_ENV
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ env.WINDOWS_TOOLCHAIN }}
-          components: clippy
+      - &finish-windows-rust
+        name: Activate Windows release compiler
+        run: |
+          $process = Get-Process -Id $env:INSTALL_PID -ErrorAction SilentlyContinue
+          if ($process -and !$process.WaitForExit(120000)) { throw 'Rust installation timed out' }
+          Get-Content "$env:RUNNER_TEMP/rustup.err", "$env:RUNNER_TEMP/rustup.out"
+          rustup default $env:WINDOWS_TOOLCHAIN
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          rustc -Vv
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
@@ -94,12 +110,11 @@ jobs:
     name: Build Windows x86_64
     runs-on: windows-latest
     steps:
+      - *start-windows-rust
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ env.WINDOWS_TOOLCHAIN }}
+      - *finish-windows-rust
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --locked
       - name: Smoke test and package
