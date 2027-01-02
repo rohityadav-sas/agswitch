@@ -563,6 +563,20 @@ pub fn switch_metadata_locked() -> Result<Vault> {
     }
 }
 
+/// Preserve the full index and its numbering, but only unlock the requested
+/// credentials. write_vault_locked retains hashes for unloaded entries.
+pub fn load_refresh_accounts(vault: &mut Vault, emails: &[String]) -> Result<()> {
+    for email in emails {
+        let account = vault
+            .find_email_mut(email)
+            .with_context(|| format!("{email} is no longer saved"))?;
+        if account.credential.is_null() {
+            account.credential = read_account_credential(email)?.unwrap_or_else(|| json!({}));
+        }
+    }
+    Ok(())
+}
+
 pub fn load_switch_accounts(vault: &mut Vault, target: usize, active: Option<&str>) -> Result<()> {
     load_selected(vault, target, active, read_account_credential)
 }

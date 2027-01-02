@@ -8,6 +8,9 @@
 ```bash
 ag                  # quota table (refreshes quotas older than 1 minute)
 ag -r               # force refresh every quota now
+ag -r 1,4,7         # refresh only these accounts
+ag best             # switch to the account with the most usable quota
+ag repair           # repair broken sign-ins one at a time
 ag --cached         # read the last local snapshot offline
 ag --json -s        # print a quota-sorted JSON array
 ag next --ready     # switch to another account with usable cached quota
@@ -90,6 +93,19 @@ accounts without a visible quota group showing positive headroom in every
 window. It follows the same order and wraps around. If no other account
 qualifies, it exits with an error and leaves the active account unchanged.
 
+### Choosing the best account
+
+`ag best` refreshes stale quotas and switches to the account with the most
+usable quota. Use `ag best -r` to check all accounts first, even those with
+recent data. It compares the lower of the weekly and five-hour percentages
+in the first quota group. If only one window is present, that window counts.
+It uses the full values before rounding and ignores additional groups.
+
+Accounts with errors, missing or stale limits, exhausted windows or a
+sign-in requirement are skipped. A tie favors the active account, then
+saved order. If no account qualifies, the command leaves the session alone
+and exits with an error.
+
 ## Offline and JSON output
 
 `ag --cached` reads only the local account index and quota cache. It skips
@@ -127,6 +143,26 @@ also work with `--json`.
 
 When output is piped, `ag` waits for the refresh to finish and prints the final
 table once without ANSI styling (`NO_COLOR` is also honored).
+
+### Refreshing selected accounts
+
+`ag -r 2` refreshes account 2 without switching. Use a comma-separated list
+such as `ag -r 2,5,work` to mix saved numbers, email addresses and unique
+prefixes. The command checks the entire list before refreshing and ignores
+duplicates. Only selected rows appear, with their original account numbers.
+Sorting and JSON output work as usual, for example `ag -r 2,5 -s --json`.
+
+### Repairing saved sign-ins
+
+`ag repair` refreshes all accounts first. It opens Google sign-in only for
+accounts with missing credentials, missing refresh tokens or a required
+sign-in. Sign in as the displayed email. Each successful repair is saved
+in place before the next tab opens. No Enter key is needed.
+
+Ctrl+C, a failed sign-in or a different email stops the sequence. Completed
+repairs are kept. If Google requests additional verification, follow the
+browser and Antigravity prompts. Temporary quota errors are reported and
+skipped. Run `ag repair` again to resume.
 
 ## Adding accounts
 
@@ -317,7 +353,9 @@ Neither command removes Antigravity, signs it out or revokes Google access.
 | --- | --- |
 | `--cached` | Read local account metadata and quota cache offline |
 | `--json` | Print the account list as a JSON array |
-| `-r`, `--refresh` | Force quota refresh instead of using cache up to 1 minute old |
+| `-r`, `--refresh` | Force refresh for all accounts or a comma-separated selection |
+| `best [-r]` | Choose the account with the most usable quota |
+| `repair` | Check saved accounts and repair broken sign-ins |
 | `-s`, `--sort [quota]` | Sort by remaining quota (highest first by default) |
 | `--asc` / `--desc` | Override the default sort direction |
 | `next [--ready] [-s [quota]] [--asc\|--desc]` | Switch to the next account in order |

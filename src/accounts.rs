@@ -172,12 +172,36 @@ fn active_update(
 }
 
 pub fn load_context() -> Result<AppContext> {
+    load_context_for(None)
+}
+
+pub fn selected_context(list: &str) -> Result<(AppContext, Vec<String>)> {
+    let (vault, selected) = {
+        let _lock = util::lock_exclusive()?;
+        let mut vault = store::switch_metadata_locked()?;
+        let selected = refresh_selection(&vault, list)?;
+        store::load_refresh_accounts(&mut vault, &selected)?;
+        (vault, selected)
+    };
+    Ok((load_context_for(Some((vault, &selected)))?, selected))
+}
+
+fn load_context_for(selection: Option<(Vault, &[String])>) -> Result<AppContext> {
     util::ensure_layout()?;
     let config = store::load_config()?;
     let active = store::read_active_credential()?;
     let credential_email = active.as_ref().and_then(|c| c.email());
+    let check_active = selection.as_ref().is_none_or(|(_, list)| {
+        credential_email
+            .as_ref()
+            .is_none_or(|email| list.iter().any(|s| s.eq_ignore_ascii_case(email)))
+    });
+    let read = || match selection {
+        Some((vault, _)) => Ok(vault),
+        None => store::read_vault(),
+    };
     // Keep IDE discovery separate from desktop restart/kill logic.
-    let (mut vault, session) = if active.is_some() {
+    let (mut vault, session) = if active.is_some() && check_active {
         std::thread::scope(|scope| -> Result<_> {
             let session = scope.spawn(|| {
                 credential_email
@@ -185,11 +209,11 @@ pub fn load_context() -> Result<AppContext> {
                     .and_then(|email| LocalSession::matching_ide(&crate::ide::ide_daemons(), email))
                     .or_else(|| util::current_daemon().as_ref().and_then(LocalSession::load))
             });
-            let vault = store::read_vault()?;
+            let vault = read()?;
             Ok((vault, session.join().ok().flatten()))
         })?
     } else {
-        (store::read_vault()?, None)
+        (read()?, None)
     };
     let mut state = store::load_state()?;
     let reported_email = session.as_ref().map(|ls| ls.email.clone());
@@ -200,6 +224,7 @@ pub fn load_context() -> Result<AppContext> {
     );
 
     if let (Some(cred), Some(email)) = (&active, &credential_email)
+        && check_active
         && !identity_mismatch
     {
         let ls_name = session.as_ref().and_then(|ls| ls_name(&ls.status));
@@ -572,17 +597,32 @@ fn refresh_workers(jobs: usize, force: bool) -> usize {
     jobs.min(if force { 32 } else { 8 })
 }
 
+// Resolve the entire list before starting any quota requests. Follow the
+// selected identities, not their positions, if the vault changes mid-refresh.
+fn refresh_selection(vault: &Vault, list: &str) -> Result<Vec<String>> {
+    let mut selected = Vec::new();
+    for query in list.split(',') {
+        if query.trim().starts_with('-') {
+            bail!("invalid account reference: {query}");
+        }
+        let index = resolve_index(&vault.accounts, query)?;
+        let email = &vault.accounts[index].email;
+        if !selected.contains(email) {
+            selected.push(email.clone());
+        }
+    }
+    Ok(selected)
+}
+
 /// Optimistically show cached views and stream quota updates as each account
 /// finishes fetching in parallel. Inside the TTL, check only the active
 /// IDE account against its hub. Forced refreshes ask for fresh data for all.
-pub fn refresh_views_streaming<F>(
+pub fn refresh_views_streaming(
     ctx: &AppContext,
     force: bool,
-    mut on_update: F,
-) -> Result<RefreshOutput>
-where
-    F: FnMut(&[AccountView], usize),
-{
+    selection: Option<&[String]>,
+    on_update: &mut dyn FnMut(&[AccountView], usize),
+) -> Result<RefreshOutput> {
     let config = &ctx.config;
     let now = util::now_ts();
     let ttl = config.cache_ttl().as_secs() as i64;
@@ -591,9 +631,13 @@ where
     let snapshot_state = &ctx.state;
     let snapshot_active_email = &ctx.active_email;
 
+    let selected = |email: &str| {
+        selection.is_none_or(|list| list.iter().any(|e| e.eq_ignore_ascii_case(email)))
+    };
     let mut jobs: Vec<Job> = snapshot_vault
         .accounts
         .iter()
+        .filter(|account| selected(&account.email))
         .filter_map(|account| {
             let cache = snapshot_state.get_cache(&account.email);
             let stale = force
@@ -620,6 +664,7 @@ where
         .collect();
 
     let mut live_views = cached_views(ctx);
+    live_views.retain(|view| selected(&view.email));
     if jobs.is_empty() {
         on_update(&live_views, 0);
         return Ok(RefreshOutput { views: live_views });
@@ -729,7 +774,13 @@ where
     }
     let saving = Instant::now();
     let _lock = util::lock_exclusive()?;
-    let mut vault = store::read_vault_locked()?;
+    let mut vault = if let Some(emails) = selection {
+        let mut vault = store::switch_metadata_locked()?;
+        store::load_refresh_accounts(&mut vault, emails)?;
+        vault
+    } else {
+        store::read_vault_locked()?
+    };
     let mut state = store::load_state()?;
     let active = store::read_active_credential()?;
     // Identity priority: the freshly-read active credential, then the
@@ -748,9 +799,10 @@ where
     // A switch may have finished while local or cloud requests were in flight.
     // Verify the session before applying any of this refresh's changes.
     let ls_sync = ctx.session.as_ref().filter(|ls| {
-        active_email
-            .as_deref()
-            .is_some_and(|e| e.eq_ignore_ascii_case(&ls.email))
+        selected(&ls.email)
+            && active_email
+                .as_deref()
+                .is_some_and(|e| e.eq_ignore_ascii_case(&ls.email))
             && active.as_ref().map(|c| &c.value) == ctx.active.as_ref().map(|c| &c.value)
             && state.last_switch_ts == ctx.state.last_switch_ts
             && vault
@@ -869,13 +921,14 @@ where
     store::save_state(&state)?;
     drop(_lock);
 
-    let views = views_from(
+    let mut views = views_from(
         &vault,
         &state,
         active_email.as_deref(),
         active.as_ref(),
         true,
     );
+    views.retain(|view| selected(&view.email));
     if timing {
         eprintln!(
             "[quota] {} accounts, {worker_count} workers, last job started at {} ms, refresh {} ms, save {} ms",
@@ -887,6 +940,41 @@ where
     }
     on_update(&views, 0);
     Ok(RefreshOutput { views })
+}
+
+/// Compare the first group's real time windows at full precision. A second
+/// group or an individual model estimate cannot compensate for an empty window.
+pub fn best_account(views: &[AccountView], since: i64) -> Result<&AccountView> {
+    let mut best: Option<(&AccountView, f64)> = None;
+    for view in views {
+        if view.error.is_some()
+            || view.reauth_required
+            || view.fetched_at.is_none_or(|ts| ts < since)
+        {
+            continue;
+        }
+        let Some(group) = view.quota.as_ref().and_then(|q| q.groups.first()) else {
+            continue;
+        };
+        let Some(score) = group
+            .buckets
+            .iter()
+            .filter(|b| matches!(b.period(), Some("weekly" | "5h")))
+            .map(|b| b.remaining)
+            .reduce(f64::min)
+        else {
+            continue;
+        };
+        if score > 0.0
+            && best.is_none_or(|(prev, top)| {
+                score > top || (score == top && view.active && !prev.active)
+            })
+        {
+            best = Some((view, score));
+        }
+    }
+    best.map(|(view, _)| view)
+        .context("no healthy account has available quota; run ag -r to check")
 }
 
 /// Pick the next account email in order (wrapping around from last to first).
@@ -1384,6 +1472,114 @@ pub fn switch_to(
     )
 }
 
+/// A working access token can mask a missing renewal grant until it expires.
+/// A temporary API failure by itself does not justify replacing credentials.
+pub fn needs_repair(view: &AccountView, saved: &SavedAccount) -> bool {
+    view.reauth_required
+        || !saved
+            .credential()
+            .is_ok_and(|c| c.refresh_token().is_some())
+}
+
+// Recheck the exact saved account on both sides of the browser interaction.
+fn repair_vault_locked(expected: &SavedAccount) -> Result<Vault> {
+    let mut vault = store::switch_metadata_locked()?;
+    store::load_refresh_accounts(&mut vault, std::slice::from_ref(&expected.email))?;
+    let index = exact_index(&vault, &expected.email)?;
+    if vault.accounts[index].credential != expected.credential {
+        bail!("saved credentials changed during repair; run ag repair again");
+    }
+    Ok(vault)
+}
+
+pub fn prepare_repair(expected: &SavedAccount) -> Result<()> {
+    // Missing credentials have no refresh job to record their failure. Keep
+    // that status visible offline if the browser flow is interrupted.
+    let _lock = util::lock_exclusive()?;
+    repair_vault_locked(expected)?;
+    let mut state = store::load_state()?;
+    let cache = state.cache_for(&expected.email);
+    if !cache.reauth_required {
+        cache.reauth_required = true;
+        cache.last_error =
+            Some("sign-in required: missing saved credentials or refresh token".into());
+        store::save_state(&state)?;
+    }
+    Ok(())
+}
+
+fn check_replacement(expected: &SavedAccount, replacement: &SavedAccount) -> Result<Credential> {
+    let cred = replacement.credential()?;
+    if !replacement.email.eq_ignore_ascii_case(&expected.email) || !cred.belongs_to(&expected.email)
+    {
+        bail!(
+            "expected {}, received a different Google identity; nothing was saved",
+            expected.email
+        );
+    }
+    if cred.refresh_token().is_none() || cred.access_token().is_none() {
+        bail!("Google did not return a usable sign-in");
+    }
+    Ok(cred)
+}
+
+/// Never hold the vault lock during browser interaction or a network request.
+pub fn repair_account(
+    expected: &SavedAccount,
+    replacement: SavedAccount,
+    config: &Config,
+    progress: &dyn Fn(&str),
+) -> Result<()> {
+    let email = &expected.email;
+    let cred = check_replacement(expected, &replacement)?;
+    let quota = match ApiClient::new(config)?.quota(&cred, None) {
+        Ok(quota) => Some(quota),
+        Err(QuotaError::ValidationRequired { .. }) => None,
+        Err(error) => bail!("could not verify the new sign-in: {error}"),
+    };
+    {
+        let _lock = util::lock_exclusive()?;
+        let mut vault = repair_vault_locked(expected)?;
+        let current = vault
+            .find_email_mut(email)
+            .context("account is no longer saved")?;
+        if util::interrupted() {
+            bail!("repair interrupted");
+        }
+        current.set_credential(&cred);
+        if replacement.name.is_some() {
+            current.name = replacement.name;
+        }
+        store::write_vault_locked(&vault)?;
+        if let Some(quota) = quota {
+            let mut state = store::load_state()?;
+            let cache = state.cache_for(email);
+            cache.reauth_required = false;
+            cache.last_error = None;
+            cache.token_expires_at = cred.expires_at();
+            cache.quota = Some(quota);
+            cache.fetched_at = Some(util::now_ts());
+            return store::save_state(&state);
+        }
+    }
+    complete_account_verification(email, config, progress)?;
+    let ctx = load_context()?;
+    let out = refresh_views_streaming(
+        &ctx,
+        true,
+        Some(std::slice::from_ref(email)),
+        &mut |_, _| {},
+    )?;
+    if out
+        .views
+        .first()
+        .is_none_or(|v| v.error.is_some() || v.reauth_required)
+    {
+        bail!("sign-in saved but verification could not be confirmed");
+    }
+    Ok(())
+}
+
 /// Outcome of `complete_account_verification`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VerificationOutcome {
@@ -1584,8 +1780,9 @@ pub fn complete_account_verification(
     let account = vault
         .find_email(email)
         .with_context(|| format!("{email} is not saved"))?;
-    let account_cred = account.credential()?;
-    let cred = poll_credential(email, &account_cred, config)?;
+    // Start with the newly saved sign-in. The active session may still
+    // hold the expired grant that prompted this repair.
+    let cred = account.credential()?;
     let url = validation_url_for(&cred, config)
         .map_err(|e| anyhow::anyhow!("could not check verification status: {e}"))?;
     let Some(url) = url else {
@@ -2255,6 +2452,152 @@ pub(crate) mod tests {
             "email":email,"credential":{"token":{"access_token":"original"}}
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn refresh_selection_validates_all_targets_and_deduplicates_aliases() {
+        let mut vault = Vault::default();
+        vault.upsert(saved("alice@test.dev"));
+        vault.upsert(saved("albert@test.dev"));
+        vault.upsert(saved("bob@test.dev"));
+        assert_eq!(
+            refresh_selection(&vault, "3, Alice,1,bob@test.dev").unwrap(),
+            ["bob@test.dev", "alice@test.dev"]
+        );
+        for input in ["", "1,", "1,,3", "0", "-1", "1,4", "al", "1,unknown"] {
+            assert!(refresh_selection(&vault, input).is_err(), "{input}");
+        }
+    }
+
+    #[test]
+    fn selective_refresh_keeps_original_numbers_and_filters_invalid_credentials() {
+        let mut vault = Vault::default();
+        vault.upsert(saved("one@test.dev"));
+        let mut missing = saved("two@test.dev");
+        missing.credential = Value::Null;
+        vault.upsert(missing);
+        let ctx = AppContext {
+            config: fixture_config(),
+            vault,
+            state: State::default(),
+            active: None,
+            active_email: None,
+            session: None,
+        };
+        let ids = refresh_selection(&ctx.vault, "2").unwrap();
+        let mut frames = 0;
+        let result = refresh_views_streaming(&ctx, true, Some(&ids), &mut |rows, pending| {
+            assert_eq!(pending, 0);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].number, 2);
+            frames += 1;
+        })
+        .unwrap();
+        assert_eq!(frames, 1);
+        assert!(result.views[0].reauth_required);
+    }
+
+    fn candidate(number: usize, weekly: f64, five: Option<f64>) -> AccountView {
+        let mut buckets = vec![serde_json::json!({"id":"wk","name":"Weekly","remaining":weekly})];
+        if let Some(five) = five {
+            buckets.push(serde_json::json!({"id":"5h","name":"5h","remaining":five}));
+        }
+        AccountView {
+            number,
+            fetched_at: Some(100),
+            saved: true,
+            quota: Some(
+                serde_json::from_value(serde_json::json!({"groups":[
+                    {"name":"Primary", "buckets":buckets},
+                    {"name":"Extra", "buckets":[{"id":"wk","name":"Weekly","remaining":1.0}]}
+                ]}))
+                .unwrap(),
+            ),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn best_uses_limiting_window_and_precise_quota_then_prefers_active() {
+        let mut views = vec![
+            candidate(1, 1.0, Some(0.1)),
+            candidate(2, 0.918, None),
+            candidate(3, 0.919, None),
+            candidate(4, 0.919, None),
+        ];
+        assert_eq!(best_account(&views, 100).unwrap().number, 3);
+        views[3].active = true;
+        assert_eq!(best_account(&views, 100).unwrap().number, 4);
+        views[3].error = Some("failed".into());
+        views[2].reauth_required = true;
+        assert_eq!(best_account(&views, 100).unwrap().number, 2);
+    }
+
+    #[test]
+    fn best_rejects_stale_exhausted_missing_and_non_window_data() {
+        let mut views = vec![
+            candidate(1, 1.0, Some(0.0)),
+            candidate(2, 0.0, None),
+            candidate(3, 1.0, None),
+            candidate(4, 1.0, None),
+            candidate(5, 1.0, None),
+        ];
+        views[2].fetched_at = Some(99);
+        views[3].quota = None;
+        views[4].quota.as_mut().unwrap().groups[0].buckets[0].name = "Estimate".into();
+        assert!(best_account(&views, 100).is_err());
+        assert!(best_account(&[], 100).is_err());
+    }
+
+    #[test]
+    fn repair_skips_transient_errors_but_catches_missing_grants() {
+        let mut account = saved("a@test.dev");
+        let mut view = AccountView::default();
+        assert!(needs_repair(&view, &account));
+        account.credential["token"]["refresh_token"] = "grant".into();
+        assert!(!needs_repair(&view, &account));
+        view.error = Some("timeout".into());
+        assert!(!needs_repair(&view, &account));
+        view.reauth_required = true;
+        assert!(needs_repair(&view, &account));
+    }
+
+    #[test]
+    fn repair_checks_both_identities_and_requires_a_renewable_grant() {
+        let old = saved("a@test.dev");
+        let mut new = saved("A@test.dev");
+        assert!(check_replacement(&old, &new).is_err());
+        new.credential["token"]["refresh_token"] = "new".into();
+        new.credential["id_token_email"] = "a@test.dev".into();
+        assert!(check_replacement(&old, &new).is_ok());
+        new.credential["id_token_email"] = "other@test.dev".into();
+        assert!(check_replacement(&old, &new).is_err());
+        new.email = "other@test.dev".into();
+        assert!(check_replacement(&old, &new).is_err());
+    }
+
+    #[test]
+    fn repair_distinguishes_revocation_from_temporary_errors() {
+        let config = fixture_config();
+        let api = ApiClient::new(&config).unwrap();
+        for (status, code, needs_login) in
+            [(400, "invalid_grant", true), (503, "unavailable", false)]
+        {
+            let mut replies = vec![("/token", status, serde_json::json!({"error":code}))];
+            if !needs_login {
+                replies.push(("retrieveUserQuotaSummary", 401, serde_json::json!({})));
+            }
+            let result = crate::http::fixture::run(replies, || {
+                refresh_one(
+                    imported_job(0.into()),
+                    &config,
+                    &api,
+                    Instant::now() + Duration::from_secs(3),
+                )
+            });
+            assert_eq!(result.reauth, needs_login);
+            assert!(result.error.is_some());
+        }
     }
 
     #[test]

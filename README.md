@@ -49,12 +49,15 @@ ag add          # add a Google account
 ag add -m       # open the next sign-in automatically (Ctrl+C to stop)
 ag              # see available weekly and 5-hour limits for saved accounts
 ag 2            # switch by number, email, or unique email prefix
+ag best         # choose the account with the most usable quota
+ag repair       # sign in again to accounts with broken credentials
 ag next         # switch to the next account in order
 ag next --ready # skip exhausted accounts and those needing sign-in
 ag --cached     # show the last local snapshot offline
 ag --json       # output the account list as JSON
 ag -s           # sort by highest available quota (--asc for lowest)
 ag -r           # force refresh every account's quota
+ag -r 1,4,7     # refresh only these accounts without switching
 ag remove 2     # remove a saved account
 ag export       # create an encrypted ag-accounts.agx backup
 ag import       # merge saved accounts from ag-accounts.agx

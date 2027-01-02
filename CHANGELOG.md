@@ -1,5 +1,17 @@
 # Changelog
 
+## 3.7.0 - 2027-01-02
+
+### Added
+
+- `ag best` switches to the healthy account with the most usable quota,
+  keeping the current account on a tie. Use `ag best -r` for a full refresh.
+- `ag -r 1,4,7` refreshes only selected accounts without switching. Saved
+  numbers, emails and unique prefixes work with sorting and JSON output.
+- `ag repair` checks saved sign-ins and opens consecutive browser tabs for
+  broken credentials. It verifies the email before saving each repair and
+  preserves account order. Press Ctrl+C to stop.
+
 ## 3.6.7 - 2027-01-02
 
 ### Fixed

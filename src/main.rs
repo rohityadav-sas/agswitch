@@ -36,6 +36,8 @@ Usage: ag [OPTIONS] [ACCOUNT]
        ag <COMMAND>
 
 Commands:
+  best    Switch to the account with the most usable quota
+  repair  Sign in again to accounts with broken credentials
   next    Switch to the next account in order
   add     Add a Google account
   remove  Remove a saved account [aliases: rm]
@@ -51,7 +53,7 @@ Arguments:
 Options:
       --cached       Read only local account metadata and cached quotas
       --json         Print the account list as JSON
-  -r, --refresh      Force refresh quotas even if cache is less than 1 minute old
+  -r, --refresh      Force refresh all quotas or a comma-separated account list
   -s, --sort [<BY>]  Sort order for listing (defaults to quota descending) [possible values: quota]
       --asc          Sort ascending
       --desc         Sort descending
@@ -61,6 +63,9 @@ Options:
 Examples:
   ag                    list accounts (auto-refreshes after 1m)
   ag -r                 force refresh all quotas
+  ag -r 1,4,7           refresh only selected accounts without switching
+  ag best               switch to the highest usable quota
+  ag repair             repair saved sign-ins in sequence
   ag --cached --json    read the last saved quota snapshot as JSON
   ag next --ready       switch to another account with available quota
   ag -s                 sort by highest available quota
@@ -80,6 +85,19 @@ Examples:
 const HELP_MAIN: &str = main_help!("\n  uninstall  Remove ag (use --purge to delete saved data)");
 #[cfg(not(any(target_os = "linux", windows)))]
 const HELP_MAIN: &str = main_help!("");
+
+const HELP_BEST: &str = "Switch to the account with the most usable quota
+
+Usage: ag best [-r|--refresh]
+
+Refresh stale quotas first. Use -r to force a fresh check of all accounts.
+Keep the active account on a tie.";
+
+const HELP_REPAIR: &str = "Check saved accounts and repair broken sign-ins in sequence
+
+Usage: ag repair
+
+Sign in as the requested account in each browser tab. Press Ctrl+C to stop.";
 
 const HELP_NEXT: &str = "\
 Switch to the next account in order
@@ -135,6 +153,8 @@ struct Cli {
 }
 
 enum Command {
+    Best,
+    Repair,
     Next {
         ready: bool,
     },
@@ -234,9 +254,22 @@ impl Cli {
                 #[cfg(windows)]
                 "uninstall" => return uninstall::parse(&args[1..]),
                 "export" | "import" => return parse_transfer(first, &args[1..]),
-                "update" => return parse_update(&args[1..]),
+                "update" => return parse_simple(Command::Update, HELP_UPDATE, &args[1..]),
+                "repair" => return parse_simple(Command::Repair, HELP_REPAIR, &args[1..]),
+                "best" => {
+                    if args.len() == 2 && matches!(args[1].as_str(), "-r" | "--refresh") {
+                        return Ok(Self {
+                            command: Some(Command::Best),
+                            refresh: true,
+                            ..Self::default()
+                        });
+                    }
+                    return parse_simple(Command::Best, HELP_BEST, &args[1..]);
+                }
                 "help" => {
                     let text = match args.get(1).map(String::as_str) {
+                        Some("best") => HELP_BEST,
+                        Some("repair") => HELP_REPAIR,
                         Some("next") => HELP_NEXT,
                         Some("add") => HELP_ADD,
                         Some("remove" | "rm") => HELP_REMOVE,
@@ -347,7 +380,8 @@ impl Cli {
             ));
         }
         if cli.account.is_some()
-            && (cli.cached || cli.json || cli.refresh || cli.sort.is_some() || cli.asc || cli.desc)
+            && !cli.refresh
+            && (cli.cached || cli.json || cli.sort.is_some() || cli.asc || cli.desc)
         {
             return Err(ParseExit::Error(
                 "listing options cannot be used with an account to switch to \
@@ -481,16 +515,20 @@ fn parse_uninstall(args: &[String]) -> std::result::Result<Cli, ParseExit> {
     })
 }
 
-fn parse_update(args: &[String]) -> std::result::Result<Cli, ParseExit> {
+fn parse_simple(
+    command: Command,
+    help: &'static str,
+    args: &[String],
+) -> std::result::Result<Cli, ParseExit> {
     // Every arm returns, so checking the first argument decides the outcome.
     if let Some(arg) = args.first() {
         match arg.as_str() {
-            "-h" | "--help" => return Err(ParseExit::Help(HELP_UPDATE)),
+            "-h" | "--help" => return Err(ParseExit::Help(help)),
             other => return Err(ParseExit::Error(format!("unexpected argument '{other}'"))),
         }
     }
     Ok(Cli {
-        command: Some(Command::Update),
+        command: Some(command),
         ..Cli::default()
     })
 }
@@ -555,6 +593,8 @@ fn resolve_order(sort: SortBy, asc: bool, desc: bool) -> SortOrder {
 fn run(mut cli: Cli) -> Result<()> {
     if let Some(command) = cli.command.take() {
         return match command {
+            Command::Best => cmd_best(cli.refresh),
+            Command::Repair => cmd_repair(),
             Command::Next { ready } => {
                 let sort = cli.sort.unwrap_or(SortBy::Default);
                 cmd_next(sort, resolve_order(sort, cli.asc, cli.desc), ready)
@@ -571,7 +611,9 @@ fn run(mut cli: Cli) -> Result<()> {
         };
     }
 
-    if let Some(account) = cli.account.as_deref() {
+    if !cli.refresh
+        && let Some(account) = cli.account.as_deref()
+    {
         return cmd_switch(SwitchTarget::Query(account));
     }
 
@@ -634,13 +676,24 @@ fn cmd_list(cli: &Cli) -> Result<()> {
     // Only the interactive dashboard can replace this provisional frame.
     // Normal initialization below still reports any index or cache errors.
     if interactive
+        && cli.account.is_none()
         && let Ok(views) = accounts::offline_views()
         && views.iter().any(|view| view.quota.is_some())
     {
         render_frame(&views, views.len());
     }
-    let ctx = accounts::load_context()?;
-    let out = accounts::refresh_views_streaming(&ctx, cli.refresh, render_frame)?;
+    let (ctx, selection) = if let Some(list) = cli.account.as_deref() {
+        let (ctx, selected) = accounts::selected_context(list)?;
+        (ctx, Some(selected))
+    } else {
+        (accounts::load_context()?, None)
+    };
+    let out = accounts::refresh_views_streaming(
+        &ctx,
+        cli.refresh,
+        selection.as_deref(),
+        &mut render_frame,
+    )?;
 
     if !interactive {
         output(&out.views)?;
@@ -681,6 +734,88 @@ fn cmd_switch(account: SwitchTarget<'_>) -> Result<()> {
     let outcome = accounts::switch_to(account, &config, &progress)?;
     ui::clear_progress();
     render::print_switch(&outcome);
+    Ok(())
+}
+
+fn cmd_best(force: bool) -> Result<()> {
+    let _guard = ui::ProgressGuard;
+    ui::progress_line("Checking available quota...");
+    let ctx = accounts::load_context()?;
+    let now = util::now_ts();
+    let since = if force {
+        now
+    } else {
+        now.saturating_sub(ctx.config.cache_ttl().as_secs() as i64 - 1)
+    };
+    let out = accounts::refresh_views_streaming(&ctx, force, None, &mut |_, _| {})?;
+    let best = accounts::best_account(&out.views, since)?;
+    ui::clear_progress();
+    if util::interrupted() {
+        bail!("interrupted by user");
+    }
+    if best.active
+        && store::read_active_credential()?
+            .and_then(|c| c.email())
+            .is_some_and(|e| e.eq_ignore_ascii_case(&best.email))
+    {
+        ui::status(
+            ui::Level::Ok,
+            format!(
+                "#{} {} already has the most usable quota",
+                best.number, best.email
+            ),
+        );
+        return Ok(());
+    }
+    cmd_switch(SwitchTarget::SelectedEmail(&best.email))
+}
+
+fn cmd_repair() -> Result<()> {
+    let _guard = ui::ProgressGuard;
+    ui::progress_line("Checking saved sign-ins...");
+    let ctx = accounts::load_context()?;
+    let out = accounts::refresh_views_streaming(&ctx, true, None, &mut |_, _| {})?;
+    ui::clear_progress();
+    let mut repaired = 0;
+    let mut unchecked = 0;
+    for view in &out.views {
+        if util::interrupted() {
+            bail!("repair interrupted");
+        }
+        let email = &view.email;
+        let expected = ctx
+            .vault
+            .find_email(email)
+            .context("account changed during repair; run ag repair again")?;
+        if !accounts::needs_repair(view, expected) {
+            if view.error.is_some() {
+                unchecked += 1;
+                ui::status(
+                    ui::Level::Warn,
+                    format!("#{} could not be checked. Skipping.", view.number),
+                );
+            }
+            continue;
+        }
+        accounts::prepare_repair(expected)?;
+        ui::hint(format!(
+            "Sign in as #{} {email} (Ctrl+C to stop)",
+            view.number
+        ));
+        let replacement = auth::add_account(&ctx.config, Some(email), true)
+            .with_context(|| format!("sign-in failed for {email}"))?;
+        accounts::repair_account(expected, replacement, &ctx.config, &progress_fn())
+            .with_context(|| format!("could not repair {email}"))?;
+        ui::clear_progress();
+        ui::status(ui::Level::Ok, format!("Repaired #{} {email}", view.number));
+        repaired += 1;
+    }
+    if unchecked > 0 {
+        bail!("repaired {repaired}. Could not check {unchecked} account(s). Run ag -r for details");
+    }
+    if repaired == 0 {
+        ui::hint("No saved accounts need sign-in.");
+    }
     Ok(())
 }
 
@@ -959,10 +1094,34 @@ mod tests {
     }
 
     #[test]
+    fn cli_best_repair_and_selective_refresh() {
+        for flag in ["-r", "--refresh"] {
+            let cli = Cli::try_parse_from(["ag", "best", flag]).ok().unwrap();
+            assert!(matches!(cli.command, Some(Command::Best)) && cli.refresh);
+            let cli = Cli::try_parse_from(["ag", flag, "2,5", "--json", "-s"])
+                .ok()
+                .unwrap();
+            assert!(cli.refresh && cli.json && cli.account.as_deref() == Some("2,5"));
+        }
+        assert!(matches!(
+            Cli::try_parse_from(["ag", "repair"]).ok().unwrap().command,
+            Some(Command::Repair)
+        ));
+        for command in ["best", "repair"] {
+            assert!(matches!(
+                Cli::try_parse_from(["ag", command, "--help"]),
+                Err(ParseExit::Help(_))
+            ));
+            assert!(Cli::try_parse_from(["ag", command, "unexpected"]).is_err());
+        }
+        assert!(Cli::try_parse_from(["ag", "-r", "1", "--cached"]).is_err());
+    }
+
+    #[test]
     fn cli_rejects_listing_flags_with_an_account() {
         for args in [
             ["ag", "-s", "1"],
-            ["ag", "-r", "1"],
+            ["ag", "--cached", "1"],
             ["ag", "--asc", "1"],
             ["ag", "1", "-s"],
             ["ag", "-s", "rohit@gmail.com"],
