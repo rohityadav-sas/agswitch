@@ -85,7 +85,7 @@ ag next -s quota    # switch to the next account in quota order
 wrapping from the last account back to the first. It sorts the cached quota
 table, so run `ag` or `ag -r` first if you want it ordered by fresh quota data.
 
-`ag next --ready` skips the active account, accounts that need sign-in, and
+`ag next --ready` skips the active account, accounts with refresh or sign-in errors, and
 accounts without a visible quota group showing positive headroom in every
 window. It follows the same order and wraps around. If no other account
 qualifies, it exits with an error and leaves the active account unchanged.
@@ -203,6 +203,13 @@ Delete extra copies once you have verified the transfer.
 - Import appends accounts in backup order and skips emails already saved
   on the destination. It leaves the current Antigravity login unchanged.
   Run `ag -r` to refresh quotas, then switch as usual.
+- For built-in consumer sign-ins, `ag` uses the original sign-in format to
+  select the OAuth client, even after moving between Linux and Windows.
+  If an earlier import reported `unauthorized_client`, try `ag -r` again
+  with the updated CLI. You can keep the existing import.
+- A quota of 100% describes usage only. An access token can still return quota
+  after its renewal fails. Check any refresh warning beside the percentage
+  before switching. A revoked sign-in requires `ag add`.
 - The destination uses its own system credential store. If you configured
   a custom OAuth client, configure the same client there. Google can
   expire or revoke access. Use `ag add` to sign in again when needed.

@@ -1,5 +1,21 @@
 # Changelog
 
+## 3.6.2 - 2027-01-02
+
+### Fixed
+
+- Fixed `unauthorized_client` errors when refreshing accounts transferred
+  between Linux and Windows. For built-in consumer sign-ins, `ag` now
+  selects the OAuth client using the original sign-in format. Run `ag -r`
+  to retry an existing import without importing the backup again.
+- The dashboard now shows token renewal failures even when Google still
+  returns quota. `ag next --ready` skips accounts with refresh errors.
+- Desktop sync preserves newer saved credentials. Token renewal keeps the
+  existing refresh token if Google returns an empty replacement and avoids
+  a second renewal when a newly issued access token is rejected.
+- Import clears stale quota and sign-in errors for newly added accounts
+  while preserving cached data for skipped duplicates.
+
 ## 3.6.1 - 2027-01-01
 
 ### Fixed

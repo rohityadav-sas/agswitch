@@ -17,11 +17,13 @@ use crate::util::{self, Styled};
 
 const CLIENT_ID_SUFFIX: &str = ".apps.googleusercontent.com";
 const CLIENT_SECRET_PREFIX: &str = "GOCSPX-";
+const LEGACY_PROJECT: &str = "1071006060591-";
+const UNIFIED_PROJECT: &str = "884354919052-";
 #[cfg(unix)]
-const CLIENT_PROJECT: &str = "1071006060591-";
+const CLIENT_PROJECT: &str = LEGACY_PROJECT;
 // Antigravity Desktop 2.43 uses Unified Google Login for the Windows credential.
 #[cfg(windows)]
-const CLIENT_PROJECT: &str = "884354919052-";
+const CLIENT_PROJECT: &str = UNIFIED_PROJECT;
 static CLIENT_ID_CACHE: OnceLock<Option<String>> = OnceLock::new();
 static CLIENT_SECRET_CACHE: OnceLock<Option<String>> = OnceLock::new();
 const UA: &str = concat!("agswitch/", env!("CARGO_PKG_VERSION"));
@@ -127,38 +129,34 @@ pub fn detected_client_secrets() -> Vec<String> {
     out
 }
 
-static WORKING_SECRET: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+// A dashboard can refresh grants for two clients at once. Keep their
+// remembered configuration separate, and always honor explicit settings.
+static WORKING_SECRETS: std::sync::Mutex<std::collections::BTreeMap<String, String>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
 
-/// Ordered secret candidates for token requests: an explicitly configured
-/// secret (config file / env) first, then detected ones, with the last
-/// secret that Google accepted tried first.
-fn token_secret_candidates(config: &crate::model::Config) -> Vec<String> {
-    let explicit = config
+fn token_secret_candidates(config: &crate::model::Config, id: &str) -> Vec<String> {
+    if let Some(explicit) = config
         .client_secret
         .clone()
-        .filter(|value| !value.trim().is_empty())
-        .or_else(|| std::env::var("AGSWITCH_CLIENT_SECRET").ok());
-    let mut out: Vec<String> = Vec::new();
-    let mut push = |secret: &str| {
-        if !secret.is_empty() && !out.iter().any(|s| s == secret) {
-            out.push(secret.to_string());
-        }
-    };
-    if let Some(working) = WORKING_SECRET.lock().ok().and_then(|w| w.clone()) {
-        push(&working);
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("AGSWITCH_CLIENT_SECRET").ok())
+        .filter(|s| !s.trim().is_empty())
+    {
+        return vec![explicit];
     }
-    if let Some(secret) = &explicit {
-        push(secret);
+    let mut candidates = detected_client_secrets();
+    if let Ok(known) = WORKING_SECRETS.lock()
+        && let Some(secret) = known.get(id)
+        && let Some(i) = candidates.iter().position(|s| s == secret)
+    {
+        candidates[..=i].rotate_right(1);
     }
-    for secret in detected_client_secrets() {
-        push(&secret);
-    }
-    out
+    candidates
 }
 
-fn mark_working_secret(secret: &str) {
-    if let Ok(mut working) = WORKING_SECRET.lock() {
-        *working = Some(secret.to_string());
+fn mark_working_secret(id: &str, secret: &str) {
+    if let Ok(mut known) = WORKING_SECRETS.lock() {
+        known.insert(id.to_owned(), secret.to_owned());
     }
 }
 
@@ -378,61 +376,114 @@ fn missing_client() -> &'static str {
     }
 }
 
-pub fn refresh_token(config: &crate::model::Config, refresh_token: &str) -> RefreshOutcome {
-    let id = config.oauth_client_id();
-    let candidates = token_secret_candidates(config);
-    if id.is_empty() || candidates.is_empty() {
-        return RefreshOutcome::Error(missing_client().into());
-    }
-    let mut last_error = String::new();
-    for secret in &candidates {
-        if crate::util::interrupted() {
-            return RefreshOutcome::Error("interrupted by user".into());
-        }
-        let body = encode_form(&[
-            ("client_id", id.as_str()),
-            ("client_secret", secret.as_str()),
-            ("refresh_token", refresh_token),
-            ("grant_type", "refresh_token"),
-        ]);
-        let (status, text) = match crate::http::request(
-            "POST",
-            TOKEN_URL,
-            &[
-                ("Content-Type", "application/x-www-form-urlencoded"),
-                ("User-Agent", UA),
-            ],
-            Some(body.as_str()),
-            Duration::from_secs(30),
-        ) {
-            Ok(r) => (r.status, r.body),
-            Err(e) => return RefreshOutcome::Error(format!("token refresh failed: {e}")),
-        };
-        if (200..300).contains(&status) {
-            return match serde_json::from_str::<TokenResponse>(&text) {
-                Ok(t) => {
-                    mark_working_secret(secret);
-                    RefreshOutcome::Refreshed(TokenData {
-                        access_token: t.access_token,
-                        expires_in: t.expires_in.unwrap_or(3599),
-                        refresh_token: t.refresh_token,
-                        id_token: t.id_token,
-                    })
+// OAuth grants stay bound to the client used at sign-in across platforms.
+// The Windows session store can set unified even for an imported legacy
+// grant. Only retry the other installed consumer client on a client error.
+fn refresh_clients(cred: &Credential, ids: &[String]) -> Vec<String> {
+    let primary = if cred.auth_method() != "consumer" {
+        CLIENT_PROJECT
+    } else if cred.value.get("unified").and_then(Value::as_bool) == Some(true) {
+        UNIFIED_PROJECT
+    } else {
+        LEGACY_PROJECT
+    };
+    let other = if primary == UNIFIED_PROJECT {
+        LEGACY_PROJECT
+    } else {
+        UNIFIED_PROJECT
+    };
+    [primary, other]
+        .into_iter()
+        .filter(|project| *project == primary || cred.auth_method() == "consumer")
+        .filter_map(|project| ids.iter().find(|id| id.starts_with(project)).cloned())
+        .collect()
+}
+
+pub fn refresh_token(config: &crate::model::Config, cred: &Credential) -> RefreshOutcome {
+    let Some(refresh_token) = cred.refresh_token() else {
+        return RefreshOutcome::ReauthRequired("no refresh token saved".into());
+    };
+    let clients = match config.configured_client_id() {
+        Some(id) => vec![id],
+        None => refresh_clients(cred, &detected_tokens().0),
+    };
+    refresh_with_clients(config, refresh_token, &clients)
+}
+
+fn refresh_with_clients(
+    config: &crate::model::Config,
+    refresh_token: &str,
+    clients: &[String],
+) -> RefreshOutcome {
+    let mut last_error = missing_client().to_string();
+    'client: for id in clients {
+        let candidates = token_secret_candidates(config, id);
+        for secret in &candidates {
+            if crate::util::interrupted() {
+                return RefreshOutcome::Error("interrupted by user".into());
+            }
+            let body = encode_form(&[
+                ("client_id", id.as_str()),
+                ("client_secret", secret.as_str()),
+                ("refresh_token", refresh_token),
+                ("grant_type", "refresh_token"),
+            ]);
+            let (status, text) = match crate::http::request(
+                "POST",
+                TOKEN_URL,
+                &[
+                    ("Content-Type", "application/x-www-form-urlencoded"),
+                    ("User-Agent", UA),
+                ],
+                Some(body.as_str()),
+                Duration::from_secs(30),
+            ) {
+                Ok(r) => (r.status, r.body),
+                Err(e) => return RefreshOutcome::Error(format!("token request failed: {e}")),
+            };
+            if (200..300).contains(&status) {
+                return match serde_json::from_str::<TokenResponse>(&text) {
+                    Ok(t)
+                        if t.access_token.trim().is_empty()
+                            || t.expires_in.is_some_and(|n| n <= 0) =>
+                    {
+                        RefreshOutcome::Error(
+                            "Google returned an empty or expired access token".into(),
+                        )
+                    }
+                    Ok(t) => {
+                        mark_working_secret(id, secret);
+                        RefreshOutcome::Refreshed(TokenData {
+                            access_token: t.access_token,
+                            expires_in: t.expires_in.unwrap_or(3599),
+                            refresh_token: t.refresh_token,
+                            id_token: t.id_token,
+                        })
+                    }
+                    Err(e) => RefreshOutcome::Error(format!("parsing token response: {e}")),
+                };
+            }
+            let (reauth, msg) = parse_error(&text);
+            // A wrong guessed secret is not fatal: try the next candidate.
+            match error_code(&text).as_str() {
+                "invalid_client" => {
+                    last_error = msg;
+                    continue;
                 }
-                Err(e) => RefreshOutcome::Error(format!("parsing token response: {e}")),
+                // Windows marks every installed session unified, even if the
+                // original grant was issued to the legacy client.
+                "unauthorized_client" => {
+                    last_error = msg;
+                    continue 'client;
+                }
+                _ => {}
+            }
+            return if reauth {
+                RefreshOutcome::ReauthRequired(msg)
+            } else {
+                RefreshOutcome::Error(msg)
             };
         }
-        let (reauth, msg) = parse_error(&text);
-        // A wrong guessed secret is not fatal: try the next candidate.
-        if error_code(&text) == "invalid_client" {
-            last_error = msg;
-            continue;
-        }
-        return if reauth {
-            RefreshOutcome::ReauthRequired(msg)
-        } else {
-            RefreshOutcome::Error(msg)
-        };
     }
     RefreshOutcome::Error(last_error)
 }
@@ -467,10 +518,7 @@ pub fn ensure_fresh(credential: &mut Credential, config: &crate::model::Config) 
     if credential.access_token().is_some() && !credential.is_expiring(Duration::from_secs(120)) {
         return RefreshOutcome::StillValid;
     }
-    let Some(refresh) = credential.refresh_token().map(str::to_string) else {
-        return RefreshOutcome::ReauthRequired("no refresh token saved".into());
-    };
-    match refresh_token(config, &refresh) {
+    match refresh_token(config, credential) {
         RefreshOutcome::Refreshed(t) => {
             credential.set_tokens(
                 &t.access_token,
@@ -479,14 +527,6 @@ pub fn ensure_fresh(credential: &mut Credential, config: &crate::model::Config) 
                 t.id_token.as_deref(),
             );
             RefreshOutcome::Refreshed(t)
-        }
-        // Unknown expiry must not block switching on a transient refresh
-        // failure: the token may still be valid, and callers verify the
-        // result (quota 401 handling / exact-email switch verification).
-        RefreshOutcome::Error(_)
-            if credential.expires_at().is_none() && credential.access_token().is_some() =>
-        {
-            RefreshOutcome::StillValid
         }
         other => other,
     }
@@ -781,7 +821,7 @@ fn exchange_code(
     redirect_uri: &str,
 ) -> Result<TokenData> {
     let id = config.oauth_client_id();
-    let candidates = token_secret_candidates(config);
+    let candidates = token_secret_candidates(config, &id);
     if id.is_empty() || candidates.is_empty() {
         bail!(missing_client());
     }
@@ -808,7 +848,7 @@ fn exchange_code(
         )
         .context("exchanging authorization code")?;
         if (200..300).contains(&r.status) {
-            mark_working_secret(secret);
+            mark_working_secret(&id, secret);
             text = r.body;
             break;
         }
@@ -871,6 +911,68 @@ fn fetch_userinfo(access_token: &str) -> Result<UserInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_mismatch_retries_but_revocation_and_server_errors_stop() {
+        use crate::http::fixture::run;
+        let config = crate::model::Config {
+            client_secret: Some("fixture".into()),
+            ..Default::default()
+        };
+        let clients = ["first".to_string(), "second".to_string()];
+        let refresh = || refresh_with_clients(&config, "fixture", &clients);
+        let success = (TOKEN_URL, 200, json!({"access_token":"new"}));
+        assert!(matches!(
+            run(
+                [
+                    (TOKEN_URL, 401, json!({"error":"unauthorized_client"})),
+                    success
+                ],
+                refresh
+            ),
+            RefreshOutcome::Refreshed(_)
+        ));
+        assert!(matches!(
+            run(
+                [(TOKEN_URL, 400, json!({"error":"invalid_grant"}))],
+                refresh
+            ),
+            RefreshOutcome::ReauthRequired(_)
+        ));
+        for reply in [
+            (TOKEN_URL, 503, json!({"error":"unavailable"})),
+            (TOKEN_URL, 200, json!({"access_token":""})),
+            (
+                TOKEN_URL,
+                200,
+                json!({"access_token":"expired","expires_in":0}),
+            ),
+        ] {
+            assert!(matches!(run([reply], refresh), RefreshOutcome::Error(_)));
+        }
+    }
+
+    #[test]
+    fn imported_grants_prefer_their_source_client_after_refresh() {
+        let legacy = format!("{LEGACY_PROJECT}test{CLIENT_ID_SUFFIX}");
+        let unified = format!("{UNIFIED_PROJECT}test{CLIENT_ID_SUFFIX}");
+        let ids = vec![unified.clone(), legacy.clone(), "unrelated".into()];
+        let mut cred =
+            Credential::from_value(json!({"token":{}, "auth_method":"consumer"})).unwrap();
+        cred.set_tokens("updated", 3600, None, None);
+        assert_eq!(
+            refresh_clients(&cred, &ids),
+            [legacy.clone(), unified.clone()]
+        );
+        cred.value["unified"] = true.into();
+        assert_eq!(refresh_clients(&cred, &ids), [unified, legacy]);
+
+        assert!(refresh_clients(&cred, &["unrelated".into()]).is_empty());
+        cred.value["auth_method"] = "business".into();
+        let business = refresh_clients(&cred, &ids);
+        assert_eq!(business.len(), 1);
+        assert!(business[0].starts_with(CLIENT_PROJECT));
+    }
 
     #[test]
     fn detection_skips_incomplete_or_unrelated_backends() {

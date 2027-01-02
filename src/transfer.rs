@@ -170,6 +170,15 @@ fn merge(vault: &mut Vault, accounts: Vec<SavedAccount>) -> Result<usize> {
     Ok(vault.accounts.len() - before)
 }
 
+fn invalidate_imported(state: &mut crate::model::State, added: &[SavedAccount]) -> bool {
+    let before = state.accounts.len();
+    for account in added {
+        state.accounts.remove(&normalize_email(&account.email));
+        state.accounts.remove(&account.email.trim().to_lowercase());
+    }
+    state.accounts.len() != before
+}
+
 pub fn import(path: &Path) -> Result<()> {
     ensure!(
         path.metadata()
@@ -188,7 +197,14 @@ pub fn import(path: &Path) -> Result<()> {
     let mut vault = store::switch_metadata_locked()?;
     let added = merge(&mut vault, accounts)?;
     if added > 0 {
+        // A restored account can still have an old quota/error cache on this
+        // PC. Invalidate only new rows, leaving skipped duplicates untouched.
+        let mut state = store::load_state()?;
         store::write_import_locked(&vault, added)?;
+        if invalidate_imported(&mut state, &vault.accounts[vault.accounts.len() - added..]) {
+            store::save_state(&state)
+                .context("accounts imported, but clearing old quota data failed. Run ag -r")?;
+        }
     }
     println!(
         "Imported {added} accounts. Skipped {} already saved. Active session unchanged.",
@@ -241,6 +257,15 @@ mod tests {
             account("three@test.invalid"),
         ];
         assert_eq!(merge(&mut vault, incoming.clone())?, 2);
+        let mut state = crate::model::State::default();
+        state.cache_for("TWO@test.invalid").reauth_required = true;
+        state.cache_for("one@test.invalid").fetched_at = Some(12);
+        assert!(invalidate_imported(&mut state, &vault.accounts[1..]));
+        assert!(state.get_cache("two@test.invalid").is_none());
+        assert_eq!(
+            state.get_cache("one@test.invalid").unwrap().fetched_at,
+            Some(12)
+        );
         assert_eq!(merge(&mut vault, incoming)?, 0);
         assert_eq!(
             vault.accounts[0].credential["token"]["refresh_token"],

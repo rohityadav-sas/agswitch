@@ -48,11 +48,17 @@ impl Credential {
     }
 
     pub fn access_token(&self) -> Option<&str> {
-        self.token()?.get("access_token")?.as_str()
+        self.token()?
+            .get("access_token")?
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
     }
 
     pub fn refresh_token(&self) -> Option<&str> {
-        self.token()?.get("refresh_token")?.as_str()
+        self.token()?
+            .get("refresh_token")?
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
     }
 
     pub fn auth_method(&self) -> &str {
@@ -121,7 +127,7 @@ impl Credential {
         self.value["token"]["token_type"] = json!("Bearer");
         self.value["token"]["expires_in"] = json!(expires_in.max(1));
         self.value["token"]["expiry"] = json!(util::format_rfc3339(expiry, 0));
-        if let Some(rt) = refresh_token {
+        if let Some(rt) = refresh_token.filter(|s| !s.trim().is_empty()) {
             self.value["token"]["refresh_token"] = json!(rt);
         }
         if self.value.get("auth_method").is_none() {
@@ -501,11 +507,15 @@ impl Config {
             .clone()
             .unwrap_or_else(util::app_version)
     }
-    pub fn oauth_client_id(&self) -> String {
+    pub fn configured_client_id(&self) -> Option<String> {
         self.client_id
             .clone()
             .filter(|value| !value.trim().is_empty())
             .or_else(|| std::env::var("AGSWITCH_CLIENT_ID").ok())
+            .filter(|id| !id.trim().is_empty())
+    }
+    pub fn oauth_client_id(&self) -> String {
+        self.configured_client_id()
             .or_else(crate::auth::detected_client_id)
             .unwrap_or_default()
     }

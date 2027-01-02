@@ -326,6 +326,13 @@ pub fn visible_group_names(views: &[&AccountView]) -> Vec<String> {
 
 fn cache_age(view: &AccountView) -> String {
     if !view.refreshing
+        && view.quota.is_some()
+        && let Some(error) = &view.error
+        && (view.reauth_required || error.starts_with("token refresh failed:"))
+    {
+        return format!("  ({})", util::truncate_display(error, 72)).red();
+    }
+    if !view.refreshing
         && view.error.is_some()
         && view.quota.is_some()
         && let Some(ts) = view.fetched_at
@@ -1364,6 +1371,13 @@ mod tests {
         let mut v = view(1, "a@example.com", 0.4);
         v.fetched_at = Some(util::now_ts() - 125);
         assert!(cache_age(&v).is_empty());
+        v.error = Some("token refresh failed: unauthorized_client".into());
+        for lines in [
+            table_lines(&[&v], 0, &build_group_cache(&[&v])),
+            compact_lines(&[&v], false, 0, &build_group_cache(&[&v])),
+        ] {
+            assert!(lines.join(" ").contains("unauthorized_client"));
+        }
         v.error = Some("offline".into());
         for lines in [
             table_lines(&[&v], 0, &build_group_cache(&[&v])),

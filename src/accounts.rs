@@ -112,6 +112,65 @@ fn active_identity(
     )
 }
 
+// The active Windows session is always marked unified. Copying it back
+// must not relabel the original grant or replace a newer vault token.
+fn sync_active(account: &mut SavedAccount, active: &Credential) -> bool {
+    if account.credential == active.value || !active.belongs_to(&account.email) {
+        return false;
+    }
+    let mut updated = active.clone();
+    if let Ok(old) = account.credential() {
+        if old.refresh_token().is_some() && active.refresh_token().is_none() {
+            return false;
+        }
+        if old
+            .expires_at()
+            .is_some_and(|expiry| active.expires_at().is_none_or(|t| t <= expiry))
+        {
+            return false;
+        }
+        if old.refresh_token().is_some() && old.refresh_token() == active.refresh_token() {
+            if let Some(flag) = old.value.get("unified") {
+                updated.value["unified"] = flag.clone();
+            } else if let Some(obj) = updated.value.as_object_mut() {
+                obj.remove("unified");
+            }
+        }
+    }
+    if updated.value == account.credential {
+        return false;
+    }
+    account.set_credential(&updated);
+    true
+}
+
+fn active_update(
+    existing: Option<&SavedAccount>,
+    email: &str,
+    credential: &Credential,
+    name: Option<&str>,
+) -> Option<SavedAccount> {
+    if let Some(previous) = existing {
+        let mut account = previous.clone();
+        let changed = sync_active(&mut account, credential);
+        if account.name.is_none() && name.is_some() {
+            account.name = name.map(str::to_owned);
+        } else if !changed {
+            return None;
+        }
+        Some(account)
+    } else {
+        Some(SavedAccount {
+            email: email.to_owned(),
+            name: name.map(str::to_owned),
+            credential: credential.value.clone(),
+            added_at: util::now_rfc3339(),
+            last_used_at: None,
+            order: i64::MAX,
+        })
+    }
+}
+
 pub fn load_context() -> Result<AppContext> {
     util::ensure_layout()?;
     let config = store::load_config()?;
@@ -144,58 +203,11 @@ pub fn load_context() -> Result<AppContext> {
         && !identity_mismatch
     {
         let ls_name = session.as_ref().and_then(|ls| ls_name(&ls.status));
-        let existing = vault.find_email(email);
-        let vault_expiry = existing
-            .and_then(|a| a.credential().ok())
-            .and_then(|c| c.expires_at());
-        let keyring_is_newer = match vault_expiry {
-            Some(vault_exp) => cred.expires_at().map(|k| k > vault_exp).unwrap_or(false),
-            None => true,
-        };
-        let needs = match existing {
-            None => true,
-            Some(a) => {
-                (keyring_is_newer && a.credential != cred.value)
-                    || (a.name.is_none() && ls_name.is_some())
-            }
-        };
-        if needs {
-            let email = email.clone();
-            let credential = cred.clone();
+        if active_update(vault.find_email(email), email, cred, ls_name.as_deref()).is_some() {
             let (_, updated) = store::update_vault(|vault| {
-                let existing = vault.find_email(&email).cloned();
-                let vault_expiry = existing
-                    .as_ref()
-                    .and_then(|a| a.credential().ok())
-                    .and_then(|c| c.expires_at());
-                let keyring_is_newer = match vault_expiry {
-                    Some(vault_exp) => credential
-                        .expires_at()
-                        .map(|keyring_exp| keyring_exp > vault_exp)
-                        .unwrap_or(false),
-                    None => true,
-                };
-                let needs = match &existing {
-                    None => true,
-                    Some(a) => {
-                        (keyring_is_newer && a.credential != credential.value)
-                            || (a.name.is_none() && ls_name.is_some())
-                    }
-                };
-                if needs {
-                    let mut account = SavedAccount {
-                        email: email.clone(),
-                        name: ls_name.clone(),
-                        credential: credential.value.clone(),
-                        added_at: util::now_rfc3339(),
-                        last_used_at: None,
-                        order: existing.as_ref().map(|a| a.order).unwrap_or(i64::MAX),
-                    };
-                    if let Some(previous) = &existing {
-                        account.added_at = previous.added_at.clone();
-                        account.last_used_at = previous.last_used_at.clone();
-                        account.order = previous.order;
-                    }
+                if let Some(account) =
+                    active_update(vault.find_email(email), email, cred, ls_name.as_deref())
+                {
                     vault.upsert(account);
                 }
                 Ok(())
@@ -347,7 +359,11 @@ enum RefreshResult {
 }
 
 fn refresh_job(job: Job, ctx: &AppContext, force: bool, api: &ApiClient) -> RefreshResult {
-    if let Some(ls) = &ctx.session
+    if ctx
+        .state
+        .get_cache(&job.email)
+        .is_none_or(|c| !c.reauth_required && c.last_error.is_none())
+        && let Some(ls) = &ctx.session
         && let Some(quota) = ls.quota_for(&job, force)
         && !quota.model_only()
     {
@@ -366,10 +382,12 @@ fn refresh_one(job: Job, config: &Config, api: &ApiClient, deadline: Instant) ->
     let mut error = None;
     let mut reauth = false;
     let mut name = None;
-    let mut fresh_failed = false;
     let now = util::now_ts();
 
-    match auth::ensure_fresh(&mut cred, config) {
+    let renewal = auth::ensure_fresh(&mut cred, config);
+    let can_retry_401 = matches!(renewal, RefreshOutcome::StillValid);
+    let fresh_failed = matches!(renewal, RefreshOutcome::Error(_));
+    match renewal {
         RefreshOutcome::StillValid => {}
         RefreshOutcome::Refreshed(t) => {
             if let Some(idt) = t.id_token.as_deref()
@@ -383,12 +401,10 @@ fn refresh_one(job: Job, config: &Config, api: &ApiClient, deadline: Instant) ->
         }
         RefreshOutcome::ReauthRequired(msg) => {
             reauth = true;
-            fresh_failed = true;
             error = Some(format!("sign-in required: {msg}"));
         }
         RefreshOutcome::Error(msg) => {
-            fresh_failed = true;
-            error = Some(msg);
+            error = Some(format!("token refresh failed: {msg}"));
         }
     }
     let mut credential_valid = cred.belongs_to(&job.email);
@@ -430,20 +446,18 @@ fn refresh_one(job: Job, config: &Config, api: &ApiClient, deadline: Instant) ->
         match api.quota(&cred, project.as_deref()) {
             Ok(q) => {
                 quota = Some(q);
-                error = None;
+                if !fresh_failed {
+                    error = None;
+                }
             }
-            Err(QuotaError::Unauthorized) => {
-                if fresh_failed {
-                    // ensure_fresh already attempted (and failed) a refresh
-                    // moments ago; do not burn a second identical attempt.
-                    if cred.refresh_token().is_none() {
-                        reauth = true;
-                        error = Some("access token expired and no refresh token is saved".into());
-                    }
-                } else if Instant::now() >= deadline {
+            // A quota response cannot prove renewal succeeded. Preserve the
+            // original failure, and never renew a newly issued token twice.
+            Err(_) if fresh_failed => {}
+            Err(QuotaError::Unauthorized) if can_retry_401 => {
+                if Instant::now() >= deadline {
                     error = Some("refresh timed out".into());
-                } else if let Some(rt) = cred.refresh_token().map(str::to_string) {
-                    match auth::refresh_token(config, &rt) {
+                } else if cred.refresh_token().is_some() {
+                    match auth::refresh_token(config, &cred) {
                         RefreshOutcome::Refreshed(t) => {
                             cred.set_tokens(
                                 &t.access_token,
@@ -482,7 +496,9 @@ fn refresh_one(job: Job, config: &Config, api: &ApiClient, deadline: Instant) ->
                             reauth = true;
                             error = Some(format!("sign-in required: {msg}"));
                         }
-                        RefreshOutcome::Error(msg) => error = Some(msg),
+                        RefreshOutcome::Error(msg) => {
+                            error = Some(format!("token refresh failed: {msg}"))
+                        }
                         RefreshOutcome::StillValid => {}
                     }
                 } else {
@@ -581,6 +597,7 @@ where
         .filter_map(|account| {
             let cache = snapshot_state.get_cache(&account.email);
             let stale = force
+                || cache.is_some_and(|c| c.last_error.is_some() && !c.reauth_required)
                 || ctx
                     .session
                     .as_ref()
@@ -898,6 +915,7 @@ pub fn next_account_email(
         .find(|v| {
             !v.active
                 && !v.reauth_required
+                && v.error.is_none()
                 && render::quota_rank(v, &names).is_some_and(|rank| rank.0 > 0)
         })
         .map(|v| v.email.clone())
@@ -1068,6 +1086,7 @@ pub fn switch_to(
         .map(|e| e.eq_ignore_ascii_case(&target_email))
         .unwrap_or(false);
 
+    store::load_switch_accounts(&mut vault, idx, active_email.as_deref())?;
     if already_active {
         let ide = crate::ide::Ide::discover(config.ui_reload);
         ide.notify();
@@ -1079,10 +1098,8 @@ pub fn switch_to(
         let app_pid = util::find_app_pid();
         let app_args = app_pid.map(util::app_args).unwrap_or_default();
         mark_onboarding(config, &mut state, &target_email, &app_args);
-        if let Some(cred) = &active
-            && vault.accounts[idx].credential != cred.value
-        {
-            vault.accounts[idx].set_credential(cred);
+        if let Some(cred) = &active {
+            sync_active(&mut vault.accounts[idx], cred);
         }
         ide.verify(&target_email)?;
         finish_switch(&mut vault, &mut state, &target_email)?;
@@ -1100,7 +1117,6 @@ pub fn switch_to(
     }
 
     let mut state = store::load_state()?;
-    store::load_switch_accounts(&mut vault, idx, active_email.as_deref())?;
     progress(&format!("Preparing {target_email}..."));
     let mut target = vault.accounts[idx].credential()?;
     if let Some(saved_email) = target.email()
@@ -1180,16 +1196,7 @@ pub fn switch_to(
     if let (Some(active_cred), Some(email)) = (&active_cred, &email)
         && let Some(account) = vault.find_email_mut(email)
     {
-        let keyring_expiry = active_cred.expires_at();
-        let vault_expiry = account.credential().ok().and_then(|c| c.expires_at());
-        let keyring_is_newer = match vault_expiry {
-            Some(vault_exp) => keyring_expiry.map(|k| k > vault_exp).unwrap_or(false),
-            None => true,
-        };
-        if keyring_is_newer && account.credential != active_cred.value {
-            account.credential = active_cred.value.clone();
-            changed = true;
-        }
+        changed |= sync_active(account, active_cred);
     }
 
     // Persist renewed credentials before the swap. Otherwise finish_switch
@@ -2011,6 +2018,101 @@ fn remove_confirmed(
 pub(crate) mod tests {
     use super::*;
 
+    fn imported_job(expiry: Value) -> Job {
+        let credential = Credential::from_value(serde_json::json!({
+            "id_token_email":"a@test.dev",
+            "token":{"expiry":expiry, "access_token":"active", "refresh_token":"fixture"}
+        }))
+        .unwrap();
+        Job {
+            email: "a@test.dev".into(),
+            credential,
+            cached_tier: Some(TierData::default()),
+            tier_fetched_at: Some(util::now_ts()),
+        }
+    }
+
+    fn fixture_config() -> Config {
+        Config {
+            client_id: Some("custom".into()),
+            client_secret: Some("fixture".into()),
+            ua_version_override: Some("test".into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn unauthorized_quota_renews_at_most_once_and_preserves_the_grant() {
+        use serde_json::json;
+        let config = fixture_config();
+        let api = ApiClient::new(&config).unwrap();
+        for expired in [true, false] {
+            let mut replies = vec![];
+            if !expired {
+                replies.push(("retrieveUserQuotaSummary", 401, json!({})));
+            }
+            replies.push((
+                "/token",
+                200,
+                json!({"access_token":"new","refresh_token":""}),
+            ));
+            replies.push(("retrieveUserQuotaSummary", 401, json!({})));
+            let job = imported_job(json!(if expired { 0 } else { util::now_ts() + 3600 }));
+            let result = crate::http::fixture::run(replies, || {
+                refresh_one(job, &config, &api, Instant::now() + Duration::from_secs(5))
+            });
+            assert!(result.error.is_some());
+            assert!(result.credential.access_token() == Some("new"));
+            assert!(result.credential.refresh_token() == Some("fixture"));
+        }
+    }
+
+    #[test]
+    fn successful_quota_does_not_hide_failure_to_renew_imported_session() {
+        use serde_json::json;
+        let config = fixture_config();
+        let api = ApiClient::new(&config).unwrap();
+        let quota = json!({"groups":[{"displayName":"Gemini","buckets":[{"bucketId":"gemini-weekly","remainingFraction":1.0}]}]});
+        for expiry in [Value::Null, json!(util::now_ts() + 30)] {
+            for status in [200, 401, 403] {
+                let job = imported_job(expiry.clone());
+                let result = crate::http::fixture::run(
+                    [
+                        ("/token", 400, json!({"error":"unauthorized_client"})),
+                        ("retrieveUserQuotaSummary", status, quota.clone()),
+                    ],
+                    || refresh_one(job, &config, &api, Instant::now() + Duration::from_secs(5)),
+                );
+                assert_eq!(result.quota.is_some(), status == 200);
+                assert!(result.error.unwrap().contains("unauthorized_client"));
+                assert!(!result.reauth);
+            }
+        }
+    }
+
+    #[test]
+    fn session_sync_keeps_newer_vault_tokens_and_original_grant_type() {
+        let mut account = saved("a@test.dev");
+        account.credential["token"] =
+            serde_json::json!({"expiry":200,"refresh_token":"grant","access_token":"newer"});
+        let mut active = account.credential().unwrap();
+        active.value["unified"] = true.into();
+        active.value["token"]["expiry"] = 100.into();
+        let named = active_update(Some(&account), &account.email, &active, Some("Alice")).unwrap();
+        assert_eq!(named.name.as_deref(), Some("Alice"));
+        assert_eq!(named.credential, account.credential);
+        active.value["token"]["expiry"] = 300.into();
+        assert!(sync_active(&mut account, &active));
+        assert!(account.credential.get("unified").is_none());
+        assert_eq!(account.credential().unwrap().expires_at(), Some(300));
+        active.value["token"]["expiry"] = 400.into();
+        active.value["token"]["refresh_token"] = Value::Null;
+        assert!(!sync_active(&mut account, &active));
+        active.value["token"]["refresh_token"] = "different".into();
+        assert!(sync_active(&mut account, &active));
+        assert_eq!(account.credential["unified"], true);
+    }
+
     #[test]
     fn forced_refresh_scales_to_a_full_dashboard_but_stays_bounded() {
         assert_eq!(refresh_workers(0, true), 0);
@@ -2306,6 +2408,9 @@ pub(crate) mod tests {
             next_account_email(&views, SortBy::Default, SortOrder::Asc, true).unwrap(),
             "1@example.com"
         );
+        views[0].error = Some("token refresh failed: unauthorized_client".into());
+        assert!(next_account_email(&views, SortBy::Default, SortOrder::Asc, true).is_err());
+        views[0].error = None;
         views[0].reauth_required = true;
         assert!(next_account_email(&views, SortBy::Quota, SortOrder::Desc, true).is_err());
     }

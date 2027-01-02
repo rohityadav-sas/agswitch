@@ -35,6 +35,37 @@ fn validate_headers(headers: &[(&str, &str)]) -> Result<()> {
     Ok(())
 }
 
+// Script token and quota responses on one test thread. Unexpected
+// requests fail the test rather than contacting the real service.
+#[cfg(test)]
+pub(crate) mod fixture {
+    use super::Response;
+    use std::{cell::RefCell, collections::VecDeque};
+    type Replies = VecDeque<(&'static str, u16, serde_json::Value)>;
+    thread_local! { static REPLIES: RefCell<Option<Replies>> = const {RefCell::new(None)}; }
+
+    pub fn run<T>(responses: impl Into<Replies>, f: impl FnOnce() -> T) -> T {
+        assert!(REPLIES.replace(Some(responses.into())).is_none());
+        let result = f();
+        assert!(REPLIES.take().unwrap().is_empty());
+        result
+    }
+
+    pub(super) fn reply(url: &str) -> Option<Response> {
+        REPLIES.with_borrow_mut(|responses| {
+            let (suffix, status, body) =
+                responses.as_mut()?.pop_front().expect("unexpected request");
+            assert!(url.ends_with(suffix));
+            Some(Response {
+                status,
+                body: body.to_string(),
+                location: None,
+                retry_after: None,
+            })
+        })
+    }
+}
+
 pub fn request(
     method: &str,
     url: &str,
@@ -43,6 +74,10 @@ pub fn request(
     timeout: Duration,
 ) -> Result<Response> {
     validate_headers(headers)?;
+    #[cfg(test)]
+    if let Some(response) = fixture::reply(url) {
+        return Ok(response);
+    }
     if url.starts_with("http://") {
         return local(method, url, headers, body, timeout);
     }

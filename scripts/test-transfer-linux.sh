@@ -39,7 +39,10 @@ def run(command, path, answers, expected, ok=True):
     assert expected in output and (p.exitstatus==0)==ok, (expected,output)
     assert password not in output and 'dummy-' not in output
 def credential(user):
-    return json.dumps(dict(id_token_email=user,token=dict(refresh_token='dummy-'+user,access_token='fake')))
+    data=dict(id_token_email=user,token=dict(refresh_token='dummy-'+user,access_token='fake'))
+    if user.startswith('two'):
+        data.update(unified=True,auth_method='consumer')
+    return json.dumps(data)
 put('gemini','antigravity','leave-me-alone')
 if source:
     local.parent.mkdir(parents=True)
@@ -62,12 +65,17 @@ else:
     run('import',damaged,[password],'damaged backup',False)
     assert not local.exists()
     # A local keyring entry missing from the index must not be overwritten.
+    state=Path('.cache/agswitch/state.json')
+    state.parent.mkdir(parents=True,exist_ok=True)
+    state.write_text(json.dumps({'accounts':{'two@test.invalid':{'reauth_required':True}}}))
     put('agswitch','account:two@test.invalid','local-orphan')
     run('import',backup,[password],'unindexed credential',False)
     assert get('agswitch','account:two@test.invalid')=='local-orphan'
+    assert 'two@test.invalid' in json.loads(state.read_text())['accounts']
     assert not local.exists()
     subprocess.run(['secret-tool','clear','service','agswitch','username','account:two@test.invalid'],check=True)
     run('import',backup,[password],'Imported 2')
+    assert 'two@test.invalid' not in json.loads(state.read_text())['accounts']
     for e in ['one@test.invalid','two@test.invalid']:
         assert json.loads(get('agswitch','account:'+e))==json.loads(credential(e))
     changed=credential('one@test.invalid').replace('dummy-', 'new-')
