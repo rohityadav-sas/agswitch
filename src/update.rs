@@ -196,6 +196,8 @@ fn exclusive_temp(dir: &Path, prefix: &str) -> Result<std::path::PathBuf> {
         crate::util::fill_random(&mut suffix)?;
         let hex: String = suffix.iter().map(|b| format!("{b:02x}")).collect();
         let path = dir.join(format!(".{prefix}-{}-{hex}", std::process::id()));
+        #[cfg(windows)]
+        let path = path.with_extension("exe");
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -251,6 +253,15 @@ fn download(url: &str, path: &Path) -> Result<()> {
         }
     }
     Err(last.expect("download attempted at least once"))
+}
+
+#[cfg(any(windows, test))]
+fn check_startup(success: bool, stdout: &[u8], expected: &str) -> Result<()> {
+    ensure!(
+        success && std::str::from_utf8(stdout).is_ok_and(|s| s.trim() == format!("ag {expected}")),
+        "downloaded executable failed to report ag {expected}; keeping the current installation"
+    );
+    Ok(())
 }
 
 /// Check for and install the latest release if newer than the current version.
@@ -315,7 +326,15 @@ pub fn run() -> Result<UpdateOutcome> {
         // `temp` lives in the same directory as `exe`, so rename(2) atomically
         // replaces the running binary.
         #[cfg(windows)]
-        crate::windows::replace_exe(&temp, &exe)?;
+        {
+            let probe = std::process::Command::new(&temp)
+                .arg("--version")
+                .output()
+                .context("starting the downloaded ag executable before installation")?;
+            check_startup(probe.status.success(), &probe.stdout, &latest)
+                .with_context(|| format!("Windows startup check returned {}", probe.status))?;
+            crate::windows::replace_exe(&temp, &exe)?;
+        }
         #[cfg(unix)]
         fs::rename(&temp, &exe).context("replacing the running executable")?;
         if let Ok(dir_file) = File::open(dir) {
@@ -339,6 +358,15 @@ pub fn run() -> Result<UpdateOutcome> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_requires_success_and_the_requested_version() {
+        assert!(check_startup(true, b"ag 3.6.2\r\n", "3.6.2").is_ok());
+        assert!(check_startup(false, b"ag 3.6.2", "3.6.2").is_err());
+        for bad in ["", "ag 3.6.1", "ag 3.6.20", "other 3.6.2"] {
+            assert!(check_startup(true, bad.as_bytes(), "3.6.2").is_err());
+        }
+    }
 
     #[test]
     fn compares_versions() {

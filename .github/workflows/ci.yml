@@ -88,10 +88,21 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       - run: cargo build --release --locked
+      - name: Reject silent downloads in Windows PowerShell
+        shell: powershell
+        run: ./scripts/test-windows-startup.ps1
       - name: Smoke test and package
         run: |
-          ./target/release/ag.exe --version
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # The hosted runner has developer DLLs that can hide loader failures.
+          $image = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes((Resolve-Path target/release/ag.exe).Path))
+          if ($image -match '(?:vcruntime|msvcp|concrt)\d+(?:_[a-z0-9]+)*d?\.dll') {
+            throw "Windows release requires $($Matches[0])"
+          }
+          $expected = (Get-Content Cargo.toml | Select-String '^version = "([^"]+)"$' | Select-Object -First 1).Matches[0].Groups[1].Value
+          $version = ./target/release/ag.exe --version
+          if ($LASTEXITCODE -ne 0 -or [string]$version -cne "ag $expected") {
+            throw "ag --version failed or returned unexpected output"
+          }
           ./target/release/ag.exe --cached --json
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Copy-Item target/release/ag.exe ag-windows-x86_64.exe

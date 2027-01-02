@@ -1,5 +1,16 @@
 # Changelog
 
+## 3.6.3 - 2027-01-02
+
+### Fixed
+
+- Windows releases now link the Visual C++ runtime statically. This fixes
+  silent startup failures on PCs missing `VCRUNTIME140.dll`. If v3.6.2
+  exits without printing a version, rerun the PowerShell installer.
+- The Windows installer and `ag update` now check that the downloaded
+  executable starts and reports its version before replacing the installed
+  copy. Release checks also reject external Visual C++ runtime dependencies.
+
 ## 3.6.2 - 2027-01-02
 
 ### Fixed

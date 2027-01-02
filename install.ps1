@@ -13,7 +13,7 @@
     }
     $bin = [IO.Directory]::CreateDirectory($bin).FullName
     $dest = Join-Path $bin 'ag.exe'
-    $temp = Join-Path $bin ('.ag-' + [guid]::NewGuid().ToString('N') + '.tmp')
+    $temp = Join-Path $bin ('.ag-' + [guid]::NewGuid().ToString('N') + '.exe')
     try {
         Write-Host 'Downloading ag for Windows x64...'
         $sums = Invoke-RestMethod -Uri "$base/SHA256SUMS" -UseBasicParsing
@@ -22,6 +22,12 @@
         Invoke-WebRequest -Uri "$base/$asset" -UseBasicParsing -OutFile $temp
         if ((Get-FileHash -LiteralPath $temp -Algorithm SHA256).Hash -ne $entries[0].Substring(0, 64)) {
             throw 'SHA-256 mismatch. The download was not installed.'
+        }
+        # A checksum can match even when Windows cannot load the executable.
+        $version = & $temp --version
+        $code = $LASTEXITCODE
+        if ($code -ne 0 -or [string]$version -cnotmatch '^ag [0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?$') {
+            throw ('Downloaded ag failed its startup check (exit 0x{0:X8}). Existing installation unchanged.' -f $code)
         }
         if ([IO.File]::Exists($dest)) {
             [IO.File]::Replace($temp, $dest, [NullString]::Value)
@@ -43,5 +49,5 @@
     }
     if (($env:Path -split ';') -notcontains $bin) { $env:Path = "$bin;$env:Path" }
     Write-Host "Installed $dest"
-    & $dest --version
+    Write-Host $version
 }
