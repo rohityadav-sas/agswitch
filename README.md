@@ -22,7 +22,7 @@ curl -fsSL https://raw.githubusercontent.com/rohityadav-sas/agswitch/main/instal
 irm https://raw.githubusercontent.com/rohityadav-sas/agswitch/main/install.ps1 | iex
 ```
 
-Open Antigravity Desktop or, on Windows, Antigravity IDE once. Run `ag add` to sign in, then `ag` to check your quota.
+Open Antigravity Desktop or Antigravity IDE once. Run `ag add` to sign in, then `ag` to check your quota.
 
 [Manual downloads](https://github.com/rohityadav-sas/agswitch/releases/latest) · [Troubleshooting](docs/USAGE.md#troubleshooting)
 
