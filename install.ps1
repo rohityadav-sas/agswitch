@@ -37,8 +37,15 @@
             $pct = if ($Done) { 100 } else { [math]::Min(99.0, [math]::Floor(100.0 * $received / $length)) }
             $blocks = if ($width -lt 65) { 10 } else { 20 }
             $filled = [int][math]::Floor($pct * $blocks / 100)
-            $solid = ([string][char]0x25b0) * $filled
-            $empty = ([string][char]0x25b1) * ($blocks - $filled)
+            # Windows PowerShell can encode these glyphs as question marks.
+            # Leave the caller's console code page unchanged.
+            if ([Console]::Error.Encoding.CodePage -eq 65001) {
+                $solid = ([string][char]0x25b0) * $filled
+                $empty = ([string][char]0x25b1) * ($blocks - $filled)
+            } else {
+                $solid = '#' * $filled
+                $empty = '-' * ($blocks - $filled)
+            }
             $amount = if ($width -ge 51) { "   $(Format-Size $received) / $(Format-Size $length)" }
             $line = '  {0}{1}  {2,3}%{3}   {4}' -f $solid, $empty, $pct, $amount, $rate
         }
